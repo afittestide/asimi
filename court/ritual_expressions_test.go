@@ -3742,11 +3742,11 @@ func TestSealEdict_HandsLandingToRitual(t *testing.T) {
 	assert.False(t, hasFlag, "the merge_handled flag is gone; the ritual is the single path")
 }
 
-// TestBuildToolRegistry_WiresEdictSealer covers the production wiring site: the
-// Court's freshly built registry must hand the registered transition_edict tool
-// a Sealer (the Court itself). Without that field the tool's seal path stamps
-// the ruler's seal and never lands the worktree — a silent no-op.
-func TestBuildToolRegistry_WiresEdictSealer(t *testing.T) {
+// TestBuildToolRegistry_TransitionEdictCannotSeal covers the production wiring
+// site after e1087: the registered transition_edict tool carries no Sealer and
+// refuses "sealed" — sealing is the Ruler's act, and a minister calling the
+// tool must never stamp the ruler's seal or trigger merge-worktree.
+func TestBuildToolRegistry_TransitionEdictCannotSeal(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".agents", "worktrees", "e531"), 0o755))
 
@@ -3772,18 +3772,17 @@ func TestBuildToolRegistry_WiresEdictSealer(t *testing.T) {
 			transition = tt
 		}
 	}
-	require.NotNil(t, transition.Sealer, "transition_edict must be registered with the Court as its Sealer")
+	require.NotNil(t, transition)
 
-	out, err := transition.Call(context.Background(), `{"edict_id":531,"status":"sealed"}`)
-	require.NoError(t, err)
-	assert.Contains(t, out, "merge-worktree ritual", "the tool result reports landing handed to the ritual: %s", out)
-	assert.NotContains(t, out, "merge_failure", "no inline merge_failure is reported: %s", out)
+	_, err := transition.Call(context.Background(), `{"edict_id":531,"status":"sealed"}`)
+	require.Error(t, err, "transition_edict must refuse to seal")
+	assert.Contains(t, err.Error(), "Ruler", "the refusal must name the Ruler's act: %v", err)
 
-	// The seal is still recorded; the landing is the ritual's job.
+	// No seal was stamped and no merge ran — the worktree stays untouched.
 	seals, err := s.GetEdictSeals(s.EdictKey(531))
 	require.NoError(t, err)
-	require.Len(t, seals, 1)
-	assert.Equal(t, "ruler", seals[0].MinisterID)
+	assert.Empty(t, seals, "a refused sealing call must stamp no ruler seal")
+	assert.Empty(t, mock.commands, "a refused sealing call must trigger no merge-worktree")
 }
 
 // RitualRunner.ignoreCopyGlobs must fall back to the built-in safe allowlist

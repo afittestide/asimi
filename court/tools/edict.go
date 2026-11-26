@@ -266,15 +266,11 @@ func (t ListEdictsTool) ParameterSchema() map[string]any {
 	}
 }
 
-// TransitionEdictTool transitions an edict to a new status (e.g., unblock or reject).
+// TransitionEdictTool transitions an edict to a new status (unblock or reject).
 type TransitionEdictTool struct {
 	DB       *gorm.DB
 	Username string
 	Project  string
-	// Sealer, when set, lands the ruler seal through the Court so sealing
-	// also squash-merges and removes the edict's worktree. Without it a
-	// sealing call records the seal but leaves the work unmerged.
-	Sealer EdictSealer
 }
 
 func (t TransitionEdictTool) Name() string {
@@ -282,7 +278,7 @@ func (t TransitionEdictTool) Name() string {
 }
 
 func (t TransitionEdictTool) Description() string {
-	return "Transitions an edict to a new status. Use this to unblock (active) or reject (cancelled) blocked edicts after review."
+	return "Transitions an edict to a new status. Use this to unblock (active) or reject (cancelled) blocked edicts after review. Sealing is the Ruler's act (grantRulerSealCmd or an explicit :seal) and can never be requested here."
 }
 
 func (t TransitionEdictTool) Call(ctx context.Context, input string) (string, error) {
@@ -306,12 +302,17 @@ func (t TransitionEdictTool) Call(ctx context.Context, input string) (string, er
 		return "", fmt.Errorf("database connection not initialized")
 	}
 
-	// Validate status
+	// Validate status. Sealing is deliberately absent: a minister must never
+	// grant the Ruler's seal (e1087) — the "sealed" transition triggered
+	// merge-worktree with a ruler seal a minister never had the right to
+	// give.
 	switch params.Status {
-	case "active", "cancelled", "blocked", "sealed":
+	case "active", "cancelled":
 		// valid
+	case "sealed":
+		return "", fmt.Errorf("invalid status: sealed — sealing is the Ruler's act; use the Ruler's own seal command")
 	default:
-		return "", fmt.Errorf("invalid status: %s (valid: active, cancelled, blocked, sealed)", params.Status)
+		return "", fmt.Errorf("invalid status: %s (valid: active, cancelled)", params.Status)
 	}
 
 	// Verify edict exists
@@ -341,36 +342,21 @@ func (t TransitionEdictTool) Call(ctx context.Context, input string) (string, er
 			Update("cancelled_at", now).Error; err != nil {
 			return "", fmt.Errorf("cancel edict: %w", err)
 		}
-	case "sealed":
-		if t.Sealer != nil {
-			// Seal through the Court; landing the edict's worktree is handed
-			// to the merge-worktree ritual (triggered by the ruler seal), so
-			// this call returns as soon as the seal is stamped and the event
-			// published. A terminal landing failure surfaces durably via
-			// EventWorktreeMergeFailed.
-			if err := t.Sealer.SealEdict(params.EdictID, "transitioned_by: transition_edict"); err != nil {
-				return "", fmt.Errorf("seal edict: %w", err)
-			}
-			result := map[string]any{
-				"edict_id":        params.EdictID,
-				"previous_status": string(currentStatus),
-				"new_status":      params.Status,
-				"landing":         "handed to merge-worktree ritual",
-			}
-			if params.Reason != "" {
-				result["reason"] = params.Reason
-			}
-			resultJSON, _ := json.Marshal(result)
-			return string(resultJSON), nil
+	case "active":
+		// "active" is the derived default once nothing blocks the edict; a
+		// pending zhengming row is what makes it blocked. Unblocking here
+		// means confirming there is nothing to unblock — an affirmative read,
+		// not a state write.
+		result := map[string]any{
+			"edict_id":        params.EdictID,
+			"previous_status": string(currentStatus),
+			"new_status":      params.Status,
 		}
-		if err := sealService.GrantSeal(key, "ruler", "earth", storage.JSON{"transitioned_by": "transition_edict"}); err != nil {
-			return "", fmt.Errorf("seal edict: %w", err)
+		if params.Reason != "" {
+			result["reason"] = params.Reason
 		}
-	case "active", "blocked":
-		// These are derived states - cannot be directly set
-		// "active" is the default when no ruler seal and no pending zhengming
-		// "blocked" requires a pending zhengming request
-		return "", fmt.Errorf("cannot directly set status to %s - this is a derived state", params.Status)
+		resultJSON, _ := json.Marshal(result)
+		return string(resultJSON), nil
 	}
 
 	result := map[string]any{
@@ -416,8 +402,8 @@ func (t TransitionEdictTool) ParameterSchema() map[string]any {
 			},
 			"status": map[string]any{
 				"type":        "string",
-				"enum":        []string{"active", "cancelled", "blocked", "sealed"},
-				"description": "New status: active (unblock), cancelled (reject), blocked, or sealed",
+				"enum":        []string{"active", "cancelled"},
+				"description": "New status: active (unblock) or cancelled (reject). Sealing is the Ruler's act and is not available here",
 			},
 			"reason": map[string]any{
 				"type":        "string",

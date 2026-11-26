@@ -1087,6 +1087,15 @@ func handleGatesCommand(model *TUIModel, args []string) tea.Cmd {
 	// reallocates the backing array, so a stored pointer would go stale and
 	// the snapshot's enrichment would write into the old array.
 	seen := make(map[string]int)
+	// stale lists snapshot entries with no live waiter (neither a parked
+	// waiter in the Court's dispatch map nor a live ritual for the edict).
+	// The view must not surface what triage would retire.
+	stale := make(map[string]bool)
+	for _, z := range model.court.TakeSnapshot().Zhengming {
+		if z.Stale {
+			stale[z.RequestID] = true
+		}
+	}
 
 	// Gates held in the UI, per tab's prompt.
 	for target, p := range model.prompts {
@@ -1095,6 +1104,12 @@ func handleGatesCommand(model *TUIModel, args []string) tea.Cmd {
 		}
 		active := p.ActiveAnsweringRequest()
 		for _, requestID := range p.OpenRulerRequests() {
+			if stale[requestID] {
+				// An orphan row this prompt still holds — nobody is waiting
+				// on the Court side. The Court will retire it via triage;
+				// the list must not offer it for answering.
+				continue
+			}
 			if i, ok := seen[requestID]; ok {
 				// Already listed via another prompt — keep the earlier entry,
 				// but remember the channel it is held on.
@@ -1115,8 +1130,15 @@ func handleGatesCommand(model *TUIModel, args []string) tea.Cmd {
 	}
 
 	// Requests the Court still holds as pending that no prompt is showing.
-	if snap := model.court.TakeSnapshot(); len(snap.Zhengming) > 0 {
+	// Stale entries (no live waiter, no live ritual) are dropped here too:
+	// :gates must never offer a request nobody can receive an answer for.
+	snap := model.court.TakeSnapshot()
+	if len(snap.Zhengming) > 0 {
 		for _, z := range snap.Zhengming {
+			if z.Stale {
+				stale[z.RequestID] = true
+				continue
+			}
 			if i, ok := seen[z.RequestID]; ok {
 				// The prompt knows this gate; enrich the entry with the
 				// Court's own record (edict, minister, age, summary).

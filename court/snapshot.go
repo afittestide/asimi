@@ -35,8 +35,13 @@ type ZhengmingEntry struct {
 	Questions  []string  `msgpack:"questions,omitempty"`
 	Priority   string    `msgpack:"priority,omitempty"`
 	Status     string    `msgpack:"status,omitempty"`
-	CreatedAt  time.Time `msgpack:"created_at"`
-	TimeoutAt  time.Time `msgpack:"timeout_at"`
+	// Stale marks a request with neither a live waiter in the Court's
+	// zhengming dispatch map nor a live ritual for its edict — nobody will
+	// ever receive an answer to it. The :gates view prunes stale entries on
+	// entry (e1087); retiring the underlying row is triage's path.
+	Stale     bool      `msgpack:"stale,omitempty"`
+	CreatedAt time.Time `msgpack:"created_at"`
+	TimeoutAt time.Time `msgpack:"timeout_at"`
 }
 
 // Snapshot captures the current state of the court for dashboard display.
@@ -131,7 +136,7 @@ func (s *Court) TakeSnapshot() Snapshot {
 				}
 				questions = append(questions, text)
 			}
-			snap.Zhengming = append(snap.Zhengming, ZhengmingEntry{
+			entry := ZhengmingEntry{
 				RequestID:  z.RequestID,
 				EdictID:    z.EdictID,
 				MinisterID: z.MinisterID,
@@ -140,7 +145,12 @@ func (s *Court) TakeSnapshot() Snapshot {
 				Status:     string(z.Status),
 				CreatedAt:  z.CreatedAt,
 				TimeoutAt:  z.TimeoutAt,
-			})
+			}
+			// The same two authoritative signals zhengmingBlocksAscent uses:
+			// a live waiter, or a live ritual for the request's edict. A row
+			// with neither is an orphan no answer can reach.
+			entry.Stale = !s.zhengmingBlocksAscent(&z)
+			snap.Zhengming = append(snap.Zhengming, entry)
 		}
 	}
 

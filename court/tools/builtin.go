@@ -45,9 +45,6 @@ type ToolRegistrationOpts struct {
 	// MinisterIDs lists all registered minister IDs, used to build
 	// dynamic descriptions for tools like consult_minister.
 	MinisterIDs []string
-	// EdictSealer, when set, lands a ruler seal through the Court so
-	// transition_edict's "sealed" transition also merges the worktree.
-	EdictSealer EdictSealer
 
 	// ZhengmingDisposer, when set, lets a minister close a pending
 	// zhengming prompt on the Court's authority (e1010) instead of direct SQL.
@@ -128,7 +125,7 @@ func registerIntentTools(r *ToolRegistry, opts ToolRegistrationOpts) {
 
 	r.Register(InsertLingTool{Ctx: opts.Ctx, Igniter: opts.LingIgniter}, intentWrite)
 	r.Register(UpdateLingStatusTool{Ctx: opts.Ctx}, intentWrite)
-	r.Register(TransitionEdictTool{DB: opts.Ctx.DB, Username: opts.Ctx.Username, Project: opts.Ctx.Project, Sealer: opts.EdictSealer}, intentWrite)
+	r.Register(TransitionEdictTool{DB: opts.Ctx.DB, Username: opts.Ctx.Username, Project: opts.Ctx.Project}, intentWrite)
 	if opts.ZhengmingDisposer != nil {
 		r.Register(DismissZhengmingTool{Ctx: opts.Ctx, Disposer: opts.ZhengmingDisposer}, intentWrite)
 	}

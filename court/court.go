@@ -565,10 +565,6 @@ func (s *Court) buildToolRegistry() *tools.ToolRegistry {
 		RitualLauncher:     ritualLauncher,
 		LingIgniter:        s,
 		MinisterIDs:        ministerIDs,
-		// The Court implements tools.EdictSealer: wiring it here makes the
-		// transition_edict "sealed" path land the edict's worktree instead of
-		// recording a seal that never merges (edict 955).
-		EdictSealer: s,
 		// The Court implements tools.ZhengmingDisposer so a minister can close
 		// a superseded prompt without direct SQL (e1010).
 		ZhengmingDisposer: s,

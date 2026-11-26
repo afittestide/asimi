@@ -143,7 +143,9 @@ type MinisterConsultant interface {
 // sealing is never a silent no-op and un-merge worktrees can be left dangling.
 // A terminal landing failure is reported
 // durably via EventWorktreeMergeFailed by the ritual's failure path.
-// Implemented by the Court.
+// Implemented by the Court. The Ruler's own paths (:seal, grantRulerSealCmd)
+// call it directly; no minister tool holds it (e1087 — a minister must never
+// seal).
 type EdictSealer interface {
 	SealEdict(edictID uint, notes string) error
 }

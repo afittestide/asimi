@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,10 +101,13 @@ func TestTransitionEdictTool_InvalidStatus(t *testing.T) {
 	}
 }
 
-func TestTransitionEdictTool_BlockedToSealed(t *testing.T) {
+// TestTransitionEdictTool_SealedRejected pins e1087's guardrail: sealing is
+// the Ruler's act, so transition_edict must refuse "sealed" outright, with a
+// message naming the Ruler's own path. (It replaces the old
+// BlockedToSealed test, which asserted the treasonous behaviour.)
+func TestTransitionEdictTool_SealedRejected(t *testing.T) {
 	db := setupEdictTestDB(t)
 
-	// Create an edict (not blocked)
 	edict := storage.Edict{
 		ID:       1,
 		Username: "testuser",
@@ -116,26 +120,27 @@ func TestTransitionEdictTool_BlockedToSealed(t *testing.T) {
 
 	tool := TransitionEdictTool{DB: db, Username: "testuser", Project: "testproject"}
 
-	// Test that we can seal a non-blocked edict
-	result, err := tool.Call(context.Background(), fmt.Sprintf(`{"edict_id": %d, "status": "sealed"}`, edict.ID))
-	if err != nil {
-		t.Fatalf("Expected no error when sealing edict, got: %v", err)
+	_, err := tool.Call(context.Background(), fmt.Sprintf(`{"edict_id": %d, "status": "sealed"}`, edict.ID))
+	if err == nil {
+		t.Fatal("Expected error when a minister tries to seal via transition_edict")
 	}
-	if result == "" {
-		t.Fatal("Expected non-empty result")
+	if !strings.Contains(err.Error(), "Ruler") {
+		t.Errorf("error must name the Ruler's act, got: %v", err)
 	}
 
-	// Verify edict is now sealed
+	// No seal was stamped.
 	sealService := storage.NewSealService(db)
-	if err := sealService.GrantSeal(edict.Key(), "ruler", "intent", storage.JSON{}); err != nil {
-		t.Fatalf("failed to grant ruler intent seal: %v", err)
-	}
-	status, err := sealService.GetEdictStatus(edict.Key())
+	hasSeal, err := sealService.HasSeal(edict.Key(), "ruler", "earth")
 	if err != nil {
-		t.Fatalf("Failed to get edict status: %v", err)
+		t.Fatalf("has seal: %v", err)
 	}
-	if status != storage.EdictSealed {
-		t.Errorf("Expected status to be sealed, got: %s", status)
+	if hasSeal {
+		t.Error("a rejected sealing call must not stamp the ruler's earth seal")
+	}
+
+	// "blocked" is also gone — it is a derived state, not a transition.
+	if _, err := tool.Call(context.Background(), fmt.Sprintf(`{"edict_id": %d, "status": "blocked"}`, edict.ID)); err == nil {
+		t.Fatal("Expected error for blocked (a derived state)")
 	}
 }
 
@@ -722,10 +727,15 @@ func TestTransitionEdictTool_SealedAfterSupersededPromptRetired(t *testing.T) {
 		t.Fatalf("status = blocked after retirement, want unblocked")
 	}
 
-	// Ascent succeeds without manual SQL.
+	// Ascent succeeds without manual SQL. Sealing is the Ruler's act (e1087):
+	// transition_edict refuses "sealed", so the seal is stamped through the
+	// Ruler's own path (GrantSeal on the ruler/earth realm, as :seal does).
 	tool := TransitionEdictTool{DB: db, Username: "testuser", Project: "testproject"}
-	if _, err := tool.Call(context.Background(), fmt.Sprintf(`{"edict_id": %d, "status": "sealed"}`, edict.ID)); err != nil {
-		t.Fatalf("sealing a retired-prompt edict failed: %v", err)
+	if _, err := tool.Call(context.Background(), fmt.Sprintf(`{"edict_id": %d, "status": "sealed"}`, edict.ID)); err == nil {
+		t.Fatalf("transition_edict must refuse to seal (the Ruler's act)")
+	}
+	if err := sealService.GrantSeal(edict.Key(), "ruler", "earth", storage.JSON{"notes": "ruler sealed after retirement"}); err != nil {
+		t.Fatalf("ruler seal: %v", err)
 	}
 
 	status, err = sealService.GetEdictStatus(edict.Key())

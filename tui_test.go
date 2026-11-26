@@ -11218,6 +11218,103 @@ func gateViewFixture(t *testing.T, requestIDs ...string) (*TUIModel, *mockCourtC
 	return model, mock
 }
 
+// TestGatesCommandPrunesStaleRequests pins e1087's A1: a pending request with
+// neither a live waiter in the Court nor a live ritual for its edict is an
+// orphan nobody can receive an answer for — :gates must not list it, whether
+// the Court's snapshot knows it or a local prompt still holds it.
+func TestGatesCommandPrunesStaleRequests(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{snapshot: court.Snapshot{Zhengming: []court.ZhengmingEntry{
+		{RequestID: "live-gate", EdictID: 42, MinisterID: "forge",
+			Priority: string(storage.PriorityNormal), CreatedAt: time.Now().Add(-time.Minute)},
+		{RequestID: "orphan-gate", EdictID: 43, MinisterID: "secretary",
+			Priority:   string(storage.PriorityNormal),
+			Stale:      true, // no live waiter, no live ritual
+			CreatedAt:  time.Now().AddDate(0, -3, -17), // the 3.5-month-old orphan
+			Questions:  []string{"stale?"},
+		},
+	}}}
+	model.tabs.DismissWelcome()
+	model.tabs.Add("forge", "minister", "forge")
+	model.tabs.SwitchToTabType("minister")
+	// The local prompt also holds the orphan — the view must still prune it.
+	model.setPendingZhengming("forge", "orphan-gate")
+	model.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "orphan-gate",
+		ChannelID:  "forge",
+		MinisterID: "secretary",
+		Questions:  storage.ZhengmingQuestions{{Text: "stale?", Summary: "stale?", Options: []string{"A"}}},
+	})
+
+	cmd := handleGatesCommand(model, nil)
+	require.NotNil(t, cmd)
+	msg, ok := cmd().(gatesLoadedMsg)
+	require.True(t, ok)
+	var listed []string
+	for _, g := range msg.gates {
+		listed = append(listed, g.RequestID)
+	}
+	assert.Equal(t, []string{"live-gate"}, listed,
+		"a stale gate must never reach the Ruler, and a live gate must stay listed")
+}
+
+// TestGateAnswerRendersRulerReturnedLine pins e1087's A2: answering a gate
+// from the :gates view frames the truth for the resumed session — the Ruler
+// returned after XY days, answered, and awaits a summary. The line names the
+// elapsed days, carries the answer verbatim, and opens the edict tab so the
+// Ruler sees where work streams.
+func TestGateAnswerRendersRulerReturnedLine(t *testing.T) {
+	model, _ := gateViewFixture(t, "gate-a")
+	// The request was created three days ago.
+	old := time.Now().AddDate(0, 0, -3)
+	stored := &storage.Zhengming{
+		RequestID: "gate-a", EdictID: 42, Username: "test", Project: "test",
+		MinisterID: "forge",
+		Questions:  storage.ZhengmingQuestions{{Text: "Proceed?", Summary: "Proceed?", Options: []string{"Yes", "No"}}},
+		Priority:   storage.PriorityNormal,
+		Status:     storage.ZhengmingPending,
+		SessionID:  "sess-42",
+		CreatedAt:  old,
+	}
+	model.court = &mockCourtClient{
+		snapshot: court.Snapshot{Zhengming: []court.ZhengmingEntry{{
+			RequestID: "gate-a", EdictID: 42, MinisterID: "forge",
+			Priority: string(storage.PriorityNormal), CreatedAt: old,
+		}}},
+		getZhengmingFn: func(string) (*storage.Zhengming, error) { return stored, nil },
+	}
+
+	// Selecting the gate marks it as answered-from-the-view.
+	newModel, _ := model.handleCustomMessages(gateSelectedMsg{gate: GateItem{
+		RequestID: "gate-a", ChannelID: "forge", MinisterID: "forge",
+	}})
+	updated, ok := newModel.(TUIModel)
+	require.True(t, ok)
+
+	// The Ruler answers.
+	newModel, cmd := updated.handleCustomMessages(AnsweredMsg{RequestID: "gate-a", Answers: []string{"Yes, proceed"}})
+	final, ok := newModel.(TUIModel)
+	require.True(t, ok)
+	_ = cmd
+
+	// The edict tab opened and became active.
+	require.NotNil(t, final.tabs.TabByTarget("e42"),
+		"answering from the view must open the edict's tab")
+	assert.Equal(t, "e42", final.tabs.ActiveTab().Target)
+
+	// The ruler-returned line is in that tab's chat, with days and answer.
+	chat := final.tabs.ChatByTab("e42")
+	require.NotNil(t, chat)
+	require.NotEmpty(t, chat.Messages)
+	last := chat.Messages[len(chat.Messages)-1].Content
+	assert.Contains(t, last, "The ruler has returned after 3 days.",
+		"the line must state how much time has passed")
+	assert.Contains(t, last, "They gave their answer and await your summary: Yes, proceed.",
+		"the line must carry the answer verbatim and ask for a summary")
+	assert.NotContains(t, last, "resuming the session awaiting it",
+		"the old resume claim must be gone")
+}
+
 // TestGatesCommandShowsSelectionView pins requirement 1: :gates returns
 // gatesLoadedMsg and the TUI shows the gate selection view — the same mechanics
 // as :edicts, not a text dump on the current tab.

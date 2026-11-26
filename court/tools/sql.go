@@ -39,7 +39,7 @@ Most Court tables carry username and project columns; scope queries by both, e.g
 Note: the edicts primary key column is id (there is no edict_id column); other tables reference it via edict_id.
 
 Status values:
-- Edicts: active, blocked, sealed, cancelled (derived from seals/zhengming; use transition_edict, not direct SQL)
+- Edicts: active, blocked, sealed, cancelled (derived from seals/zhengming; use transition_edict to unblock or reject, never to seal — sealing is the Ruler's act)
 - Manifests: forged, live, quenched, rejected
 - Verdicts: passed, failed
 - Precedents: approved, rejected`

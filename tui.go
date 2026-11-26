@@ -3310,7 +3310,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var gateCmd tea.Cmd
 		if m.gateAnsweredRequests[msg.RequestID] {
 			delete(m.gateAnsweredRequests, msg.RequestID)
-			gateCmd = resumeGateSession(&m, msg.RequestID)
+			gateCmd = resumeGateSession(&m, msg.RequestID, msg.Answers)
 		}
 		go m.handleAnsweringComplete(msg)
 		if gateCmd != nil {
@@ -4981,10 +4981,14 @@ func deliverGateDialog(m *TUIModel, msg court.ZhengmingPendingMsg) tea.Cmd {
 	return nil
 }
 
-// resumeGateSession is the Ruler's amendment (2026-11-17): after all questions
-// are answered from the :gates view, a new tab opens where the asking session
-// is resumed so the Ruler watches the unblocked work continue.
-func resumeGateSession(m *TUIModel, requestID string) tea.Cmd {
+// resumeGateSession is the Ruler's amendment (2026-11-17, reworded e1087):
+// after all questions are answered from the :gates view, a new tab opens
+// where the asking session is resumed so the Ruler watches the unblocked work
+// continue. The resumed session learns the truth: time has passed, the Ruler
+// is back and answered, and a summary is what is awaited — answers is the
+// verbatim answer text (the DB row may not be written yet; the write happens
+// in a goroutine after this runs).
+func resumeGateSession(m *TUIModel, requestID string, answers []string) tea.Cmd {
 	req, err := m.court.GetZhengming(requestID)
 	if err != nil {
 		return handleGatesCommand(m, nil)
@@ -4997,7 +5001,12 @@ func resumeGateSession(m *TUIModel, requestID string) tea.Cmd {
 		m.tabs.SwitchToTarget(channelID)
 	}
 	if chat := m.tabs.ChatByTab(channelID); chat != nil {
-		chat.AddMessage(fmt.Sprintf("%sAnswer delivered from the gates view — resuming the session awaiting it…", systemPrefix))
+		days := int(time.Since(req.CreatedAt).Hours() / 24)
+		if days < 1 {
+			days = 1
+		}
+		chat.AddMessage(fmt.Sprintf("%sThe ruler has returned after %d days. They gave their answer and await your summary: %s.",
+			systemPrefix, days, strings.Join(answers, "; ")))
 	}
 
 	if req.SessionID == "" || m.sessionStore == nil {
