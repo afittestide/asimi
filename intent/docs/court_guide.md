@@ -213,7 +213,7 @@ Invoked when starting a new session. Reviews the current state of the working tr
 
 #### Swift Strike (S-size edicts)
 
-For small, focused changes. A tight loop between Forge and Judge:
+For small, focused changes. A tight loop of Rites, Forge, and Judge:
 
 ```yaml
 - name: swift-strike
@@ -221,6 +221,14 @@ For small, focused changes. A tight loop between Forge and Judge:
   background:
     - the edict details
   steps:
+    - name: documenting
+      minister: rites
+      act: |
+        Document the change for edict {{ .edict_id }}.
+        If it affects the users, add a line under `Unreleased` in CHANGELOG.md.
+        Pass if this is a chore with no effect on the user.
+      on_failure: retry
+
     - name: forge
       minister: forge
       act: |
