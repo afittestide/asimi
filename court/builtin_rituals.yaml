@@ -68,6 +68,7 @@
       required: true
   max_retries: 3
   background:
+    - the edict branch exists
     - a lock on the blessed branch
   steps:
     - name: landing

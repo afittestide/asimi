@@ -436,6 +436,12 @@ func TestMergeWorktreeRitual_LoadsWithTriggerAndOneStep(t *testing.T) {
 	assert.Equal(t, "landing", def.Steps[0].Name)
 	assert.Equal(t, "retry", def.Steps[0].OnFailure)
 
+	// The fail-fast guard (e1111) runs before the lock: an edict with no
+	// branch fails the ritual immediately, before any merge work or retry.
+	require.Len(t, def.Background, 2, "merge-worktree must guard the branch before taking the lock")
+	assert.Equal(t, "the edict branch exists", def.Background[0])
+	assert.Equal(t, "a lock on the blessed branch", def.Background[1])
+
 	require.Len(t, def.Triggers, 1)
 	assert.Equal(t, "seal_granted", def.Triggers[0].Event)
 	assert.Equal(t, map[string]string{"minister_id": "ruler", "realm": "earth"}, def.Triggers[0].Filter)

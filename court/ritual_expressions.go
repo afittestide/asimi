@@ -68,6 +68,7 @@ func NewStepDefRegistry() *StepDefRegistry {
 		{"the edict details", "get_edict", "edict"},
 		{"an edict's worktree", "prepare_worktree", "worktree"},
 		{"a lock on the blessed branch", "acquire_blessed_branch_lock", ""},
+		{"the edict branch exists", "check_edict_branch", "edict_branch_exists"},
 		{"the court status", "get_court_status", "court_status"},
 		{"the manifests", "get_manifests", "manifests"},
 		{"the verdicts", "get_verdicts", "verdicts"},
@@ -236,6 +237,8 @@ func (r *RitualRunner) runGiven(ctx context.Context, exec *RitualExecution, fn s
 		return r.prepareWorktree(ctx, exec)
 	case "acquire_blessed_branch_lock":
 		return r.acquireBlessedBranchLock(exec)
+	case "check_edict_branch":
+		return r.checkEdictBranch(ctx, exec)
 	case "get_court_status":
 		return r.getCourtStatus(givenKey)
 	case "get_manifests":
@@ -299,6 +302,36 @@ func (r *RitualRunner) prepareWorktree(ctx context.Context, exec *RitualExecutio
 	}
 	r.logger.Info("worktree prepared", "path", abs, "edict", exec.EdictID, "branch", branch)
 	return map[string]string{"path": abs, "branch": branch}, nil
+}
+
+// checkEdictBranch is the merge-worktree fail-fast guard (e1111): verify the
+// edict's branch resolves before any merge work starts. Running it as a
+// background given makes the ritual fail once, immediately — a background
+// failure has no retry loop and never routes the forge a model turn — instead
+// of burning retries on an edict that has nothing to merge.
+//
+// It must see the repo the merge itself will mutate, so the check runs on the
+// mutation runner, not the sandboxed execution runner (e984). System/gitless
+// ground no-ops exactly like mergeEdictWorktree, so those still ascend.
+func (r *RitualRunner) checkEdictBranch(ctx context.Context, exec *RitualExecution) (interface{}, error) {
+	root := exec.repoInfo.ProjectRoot
+	if root == "" || exec.repoInfo.Gitless() {
+		return map[string]string{"status": "no branch to check (system/gitless ground)"}, nil
+	}
+	if exec.EdictID == 0 {
+		return map[string]string{"status": "no branch to check (system event)"}, nil
+	}
+	branch := worktree.Branch(exec.EdictID)
+	runner := r.mutationRunnerFor(root)
+	if runner == nil {
+		return nil, fmt.Errorf("check_edict_branch: no runner configured")
+	}
+	if !worktree.RefExists(ctx, runner, root, "refs/heads/"+branch) {
+		return nil, fmt.Errorf(
+			"edict has no branch to merge: %s is not a ref in %s — nothing to land, the ritual must not retry",
+			branch, root)
+	}
+	return map[string]string{"status": "ok", "branch": branch}, nil
 }
 
 // acquireBlessedBranchLock takes the repo-scoped lease that serializes rituals

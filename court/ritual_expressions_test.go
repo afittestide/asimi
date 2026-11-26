@@ -3925,6 +3925,57 @@ func TestAcquireBlessedBranchLock_EmptyRootNoOp(t *testing.T) {
 	assert.Nil(t, exec.repoLease, "empty ProjectRoot takes no lease")
 }
 
+// TestCheckEdictBranch_MissingBranchFailsFast is the e1111 guard: an edict
+// whose branch does not resolve must fail the check immediately, with an
+// error that names the missing branch — so the merge-worktree ritual dies at
+// the background step, with no retry loop and no model turn.
+func TestCheckEdictBranch_MissingBranchFailsFast(t *testing.T) {
+	root := t.TempDir()
+	mock := &worktreeTestRunner{} // rev-parse --verify fails: no branch
+	r := mergeStepTestRunner(mock)
+
+	_, err := r.checkEdictBranch(context.Background(), mergeExec(root, 42))
+	require.Error(t, err, "a missing branch must fail the guard")
+	assert.Contains(t, err.Error(), "edict has no branch to merge")
+	assert.Contains(t, err.Error(), "asimi/e42", "the error names the missing branch")
+}
+
+// TestCheckEdictBranch_ExistingBranchPasses: a branch that resolves lets the
+// guard pass, running exactly one rev-parse against the repo root.
+func TestCheckEdictBranch_ExistingBranchPasses(t *testing.T) {
+	root := t.TempDir()
+	mock := &worktreeTestRunner{outputs: map[string]runners.Output{
+		"rev-parse --verify --quiet refs/heads/asimi/e42": {Output: "abc123\n", ExitCode: "0"},
+	}}
+	r := mergeStepTestRunner(mock)
+
+	res, err := r.checkEdictBranch(context.Background(), mergeExec(root, 42))
+	require.NoError(t, err)
+	m, ok := res.(map[string]string)
+	require.True(t, ok)
+	assert.Equal(t, "ok", m["status"])
+	assert.Len(t, mock.commands, 1, "the guard is exactly one rev-parse")
+	assert.Contains(t, mock.commands[0], "rev-parse --verify --quiet refs/heads/asimi/e42")
+}
+
+// TestCheckEdictBranch_GitlessNoOp: on system/gitless ground there is no
+// branch to check — the guard must let those rituals ascend, matching
+// mergeEdictWorktree's no-op.
+func TestCheckEdictBranch_GitlessNoOp(t *testing.T) {
+	mock := &worktreeTestRunner{}
+	r := mergeStepTestRunner(mock)
+
+	exec := mergeExec(t.TempDir(), 42)
+	exec.repoInfo.HasVCS = false // Gitless()
+	_, err := r.checkEdictBranch(context.Background(), exec)
+	require.NoError(t, err)
+
+	sysExec := &RitualExecution{ID: "sys", RitualName: mergeWorktreeRitual, EdictID: 0}
+	_, err = r.checkEdictBranch(context.Background(), sysExec)
+	require.NoError(t, err)
+	assert.Empty(t, mock.commands, "no git is run on system/gitless ground")
+}
+
 // TestAcquireBlessedBranchLock_GitlessNoOp: with no VCS there is nothing to
 // protect — mergeEdictWorktree is itself a no-op on gitless ground.
 func TestAcquireBlessedBranchLock_GitlessNoOp(t *testing.T) {

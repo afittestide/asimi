@@ -379,10 +379,10 @@ func DefaultBranch(ctx context.Context, r runners.Runner, root string) string {
 	if out, err := run(ctx, r, symRef, "resolve default branch"); err == nil {
 		if b := strings.TrimSpace(out.Output); b != "" {
 			b = strings.TrimPrefix(b, "origin/")
-			if refExists(ctx, r, root, "refs/heads/"+b) {
+			if RefExists(ctx, r, root, "refs/heads/"+b) {
 				return b
 			}
-			if refExists(ctx, r, root, "refs/remotes/origin/"+b) {
+			if RefExists(ctx, r, root, "refs/remotes/origin/"+b) {
 				return "origin/" + b
 			}
 		}
@@ -390,8 +390,9 @@ func DefaultBranch(ctx context.Context, r runners.Runner, root string) string {
 	return "main"
 }
 
-// refExists reports whether ref resolves in root.
-func refExists(ctx context.Context, r runners.Runner, root, ref string) bool {
+// RefExists reports whether ref resolves in root. It is exported so the
+// merge-worktree guard can fail fast on a missing edict branch.
+func RefExists(ctx context.Context, r runners.Runner, root, ref string) bool {
 	cmd := fmt.Sprintf("git -C %s rev-parse --verify --quiet %s", shellescape.Quote(root), shellescape.Quote(ref))
 	out, err := run(ctx, r, cmd, "check ref "+ref)
 	if err != nil {

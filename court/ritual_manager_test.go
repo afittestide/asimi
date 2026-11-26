@@ -2301,7 +2301,6 @@ func TestDispatchEvent_ForwardsWebhookPayloadToInputs(t *testing.T) {
 	assert.Contains(t, combined, `body={"zen":"keep it simple"}`)
 }
 
-
 // TestMergeWorktreeTerminalFailurePublishesEvent: when the merge-worktree
 // ritual exhausts its retries, the terminal failure path publishes
 // EventWorktreeMergeFailed carrying the failure reason.
@@ -2344,6 +2343,68 @@ func TestMergeWorktreeTerminalFailurePublishesEvent(t *testing.T) {
 	assert.Contains(t, fmt.Sprint(ev.Payload["reason"]), "CONFLICT")
 	assert.Equal(t, false, ev.Payload["merged"], "the work never landed, so merged must be explicit false")
 	assert.Equal(t, "asimi/e42", ev.Payload["branch"])
+}
+
+// TestMergeWorktreeNoBranchFailsFastAtGuard (e1111): an edict without a
+// branch must die at the background guard — one terminal failure event
+// carrying the guard's error — with the landing step never reached, so no
+// retry loop and no model turn is spent.
+func TestMergeWorktreeNoBranchFailsFastAtGuard(t *testing.T) {
+	db := setupEventTestDB(t)
+
+	root := t.TempDir()
+	registry := NewRitualRegistry()
+	require.NoError(t, registry.Register(&RitualDef{
+		Name: mergeWorktreeRitual,
+		Background: []string{
+			"the edict branch exists",
+			"a lock on the blessed branch",
+		},
+		Steps: []RitualStep{
+			{Name: "landing", Then: []string{"the edict is merged"}, OnFailure: "retry"},
+		},
+	}))
+	base := NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil)
+	rg := NewRitualGuard(RitualGuardOpts{Base: base})
+	rg.ritualRegistry = registry
+	rg.streamingCtx = func(string) context.Context { return context.Background() }
+	rg.SetNotify(func(any) {})
+	rg.recoveryMu.Lock()
+	rg.recoveryComplete = true
+	rg.recoveryMu.Unlock()
+
+	// rev-parse --verify fails on every call: branch asimi/e42 does not exist.
+	mutation := &worktreeTestRunner{}
+	rr := NewRitualRunner(registry, func(string) Minister { return nil }, rg.PublishEvent,
+		db, mutation, slog.Default(), repo.RepoInfo{ProjectRoot: root, HasVCS: true})
+	rr.mutationRunner = func(string) runners.Runner { return mutation }
+	rr.blessedBranchLock = rg.blessedBranchLock
+	rr.blessedWaiters = &rg.blessedWaiters
+	rg.ritualRunner = rr
+
+	key := storage.EdictKey{ID: 42, Username: "testuser", Project: "testproject"}
+	rg.startRitual(mergeWorktreeRitual, key, map[string]string{"edict_id": "42"})
+
+	require.Eventually(t, func() bool {
+		var n int64
+		db.Model(&storage.TianEvent{}).
+			Where("edict_id = ? AND event_type = ?", 42, storage.EventWorktreeMergeFailed).Count(&n)
+		return n == 1
+	}, 5*time.Second, 20*time.Millisecond, "the guard failure must publish exactly one terminal event")
+
+	var ev storage.TianEvent
+	require.NoError(t, db.Where("edict_id = ? AND event_type = ?", 42, storage.EventWorktreeMergeFailed).First(&ev).Error)
+	assert.Contains(t, fmt.Sprint(ev.Payload["reason"]), "edict has no branch to merge")
+
+	// Fail fast means fail once: the guard's rev-parse is the only command —
+	// the lock and the landing step never ran.
+	assert.Len(t, mutation.commands, 1, "no merge work after the guard fires")
+	assert.Contains(t, mutation.commands[0], "rev-parse --verify --quiet refs/heads/asimi/e42")
+
+	// No retry loop: the landing step state was never executed.
+	var state RitualStepState
+	require.NoError(t, db.Where("name = ?", "landing").First(&state).Error)
+	assert.Equal(t, "pending", state.Status, "the landing step is never entered")
 }
 
 // TestMergeWorktreeTerminalFailureReportsMergedCleanup: when the squash-merge
