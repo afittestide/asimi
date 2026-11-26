@@ -40,12 +40,13 @@ Use `just <recipe>` to manage the project:
 - lint                           # Run linting
 - measure                        # Measure run_shell_command tool performance
 - nvim                           # Start neovim with the asimi plugin loaded (interactive dev session)
-- prune-branches                 # Li 礼), so resolve those by hand.
+- prune-branches                 # Remove edict worktrees whose branch has nothing left to land, and their asimi/* branches. A dirty worktree is skipped (the git shim forbids force flags, Li 礼), so resolve those by hand.
 - run                            # Run with debug logging
 - serve-book *name               # Serve a guide book with live reload (mdbook serve), e.g. `just serve-book ruler`
 - test                           # Run the test suite, tee-ing output to `./heaven/tests/test-<datetime>.out`
 - test-atif                      # ASIMI_PROVIDER) — the test does not force a model.
 - test-coverage                  # Run tests with coverage
+- test-diagnose                  # Diagnose a test hang: run the suite serially (-p 1, no cache) and preserve goroutine dumps and SQLite sidecar state on timeout, under heaven/runs/diagnose-<datetime>/
 - test-intent                    # Run intent/gherkin BDD scenarios
 - test-performance               # Run performance benchmarks and guardrail tests
 - test-race *packages="./court/" # Run tests under the race detector, tee-ing output to `./heaven/tests/test-race-<datetime>.out`

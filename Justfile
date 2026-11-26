@@ -319,7 +319,7 @@ bootstrap:
     go install golang.org/x/tools/cmd/goimports@latest
     go install golang.org/x/vuln/cmd/govulncheck@latest
 
-# Run vulnerability scanning, save output to ./heaven/threats/<tool>-<datetime>.out
+# Run vulnerability scanning, save output to ./heaven/vulns/<tool>-<datetime>.out
 get-vuln:
     #!/usr/bin/env bash
     set -o pipefail
