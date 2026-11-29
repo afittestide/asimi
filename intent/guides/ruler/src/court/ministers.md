@@ -53,7 +53,10 @@ court record. It:
 - holds the **veto (封駁)** — it can reject a change that falls short.
 
 Every ruling the Chancellor makes is recorded as **precedent**, searchable case
-law that grows the law of your codebase. And at its seal it performs an
+law that grows the law of your codebase. During the `drafting` ritual, the
+Chancellor also reviews draft edict intent before it reaches the Ruler —
+recording `intent_review` precedents and granting the `(chancellor, intent)`
+seal when ready. And at its seal it performs an
 **omission sweep**: every `TODO`, `FIXME`, `XXX`, or `HACK` in the family of
 files under review must be *handled* (turned into a ling with a durable id) or
 *removed* (struck with a recorded reason). There is no holding pen, and removal

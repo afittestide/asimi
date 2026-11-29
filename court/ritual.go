@@ -42,7 +42,11 @@ const defaultStepIdleTimeout = 5 * time.Minute
 // stable, load-bearing identifier — the ritual is a builtin defined in
 // builtin_rituals.yaml — so a string comparison is acceptable here; a rename
 // must be accompanied by these two references.
-const mergeWorktreeRitual = "merge-worktree"
+const (
+	mergeWorktreeRitual = "merge-worktree"
+	draftingRitual      = "drafting"
+	printEdictRitual    = "print-edict"
+)
 
 // defaultStepHeartbeat is how often a running step refreshes its execution's
 // liveness timestamp in the DB. A step boundary (saveExecution) is the only
@@ -1137,10 +1141,10 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 	//
 	// The merge-worktree ritual is the one exception: it runs *because* the
 	// edict was just sealed, so a sealed status is its normal precondition.
-	if exec.EdictID != 0 && exec.RitualName != mergeWorktreeRitual {
+	if exec.EdictID != 0 {
 		sealService := storage.NewSealService(r.db)
 		if status, err := sealService.GetEdictStatus(execKey); err == nil {
-			if status == storage.EdictSealed || status == storage.EdictCancelled {
+			if exec.RitualName != mergeWorktreeRitual && (status == storage.EdictSealed || status == storage.EdictCancelled) {
 				r.logger.Info("aborting ritual: edict state changed",
 					"ritual", exec.RitualName,
 					"edict_id", exec.EdictID,
@@ -1148,6 +1152,15 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 				exec.State = RitualStateAborted
 				r.saveExecution(exec)
 				return fmt.Errorf("ritual aborted: edict %d is %s", exec.EdictID, status)
+			}
+			if status == storage.EdictDraft && exec.RitualName != draftingRitual && exec.RitualName != printEdictRitual {
+				r.logger.Info("aborting ritual: edict is still a draft",
+					"ritual", exec.RitualName,
+					"edict_id", exec.EdictID,
+					"edict_status", status)
+				exec.State = RitualStateAborted
+				r.saveExecution(exec)
+				return fmt.Errorf("ritual aborted: edict %d is %s (only %s is allowed before ruler intent approval)", exec.EdictID, status, draftingRitual)
 			}
 		}
 	}

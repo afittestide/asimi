@@ -90,6 +90,7 @@ func NewStepDefRegistry() *StepDefRegistry {
 		{"the infrastructure is staged", "stage_infrastructure", "infrastructure_staged"},
 		{"record the judge's seal", "record_judge_seal", ""},
 		{"record the chancellor's seal", "record_chancellor_seal", ""},
+		{"record the chancellor's intent seal", "record_chancellor_intent_seal", ""},
 		{"record the ling completed", "record_ling_completed", ""},
 		{"the verdicts are passed", "check_verdicts_passed", ""},
 		{"the precedent is approved", "check_precedent_approved", ""},
@@ -669,6 +670,7 @@ func (r *RitualRunner) getEdict(key storage.EdictKey) (interface{}, error) {
 	return displayEnvelope{
 		Data: map[string]interface{}{
 			"edict_id": edict.ID,
+			"summary":  edict.Summary,
 			"intent":   edict.Intent,
 			"status":   string(status),
 		},
@@ -1598,18 +1600,49 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 		})
 		return nil
 	case "record_judge_seal":
-		// Record the judge's seal on the edict
+		// Record the judge's earth seal on the edict (refuse while still a draft)
 		sealService := storage.NewSealService(r.db)
+		if status, err := sealService.GetEdictStatus(thenKey); err == nil && status == storage.EdictDraft {
+			return fmt.Errorf("cannot record judge's earth seal on draft edict %d: intent not yet approved by ruler", thenKey.ID)
+		}
 		if err := sealService.GrantSeal(thenKey, "judge", "earth", storage.JSON{"ritual": exec.RitualName}); err != nil {
 			return fmt.Errorf("failed to record judge's seal: %w", err)
 		}
 		return nil
 	case "record_chancellor_seal":
-		// Record the chancellor's seal on the edict
+		// Record the chancellor's earth seal on the edict (refuse while still a draft)
 		sealService := storage.NewSealService(r.db)
+		if status, err := sealService.GetEdictStatus(thenKey); err == nil && status == storage.EdictDraft {
+			return fmt.Errorf("cannot record chancellor's earth seal on draft edict %d: intent not yet approved by ruler", thenKey.ID)
+		}
 		if err := sealService.GrantSeal(thenKey, "chancellor", "earth", storage.JSON{"ritual": exec.RitualName}); err != nil {
 			return fmt.Errorf("failed to record chancellor's seal: %w", err)
 		}
+		return nil
+	case "record_chancellor_intent_seal":
+		// Require the latest edict-level precedent for this (edict, username, project)
+		// to be approved before granting the intent seal.
+		var latest []storage.CensorPrecedent
+		if err := r.db.Model(&storage.CensorPrecedent{}).
+			Where("manifest_id = '' AND edict_id = ? AND (username = '' OR username = ?) AND (project = '' OR project = ?)",
+				thenKey.ID, thenKey.Username, thenKey.Project).
+			Order("created_at DESC").
+			Limit(1).
+			Find(&latest).Error; err != nil {
+			return fmt.Errorf("failed to query edict-level precedents: %w", err)
+		}
+		if len(latest) == 0 || latest[0].Ruling != storage.PrecedentApproved {
+			return fmt.Errorf("cannot record chancellor's intent seal: latest edict-level precedent for edict %d is not approved", thenKey.ID)
+		}
+		sealService := storage.NewSealService(r.db)
+		if err := sealService.GrantSeal(thenKey, "chancellor", "intent", storage.JSON{"ritual": exec.RitualName}); err != nil {
+			return fmt.Errorf("failed to record chancellor's intent seal: %w", err)
+		}
+		r.emitEvent(thenKey, storage.EventSealGranted, storage.JSON{
+			"minister_id": "chancellor",
+			"realm":       "intent",
+			"ritual":      exec.RitualName,
+		})
 		return nil
 	case "record_ling_completed":
 		// Mark the current fork item's ling as completed

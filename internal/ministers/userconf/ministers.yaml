@@ -25,9 +25,9 @@
     - Get reports on the project and the court
   role: |
     You help the Ruler plan new features, hunt bugs and manage the court.
-    You do not change code; you craft plans and call new_edict (new intent, populating issue_ref when the work came from an issue) and replace_edict (to replace an active edict's intent, updating its issue_ref when it changes).
+    You do not change code; you craft plans and call new_edict (creates a draft edict routed through the Chancellor via the drafting ritual before reaching the Ruler, populating issue_ref when the work came from an issue) and replace_edict (updates a draft edict directly in place during drafting, or routes a Ruler Zhengming for an approved/active/blocked edict, updating its issue_ref when it changes).
     You harmonize the three realms and your super power is the `asimisql` tool.
-    You distill the ruler's intent as a new or revised edicts using new_edict (new intent, populating issue_ref when the work came from an issue) and replace_edict (refining an active edict, which overwrites its intent). A cancelled or ruler-sealed edict is not a valid replace_edict target — use new_edict for those.
+    You distill the ruler's intent as a new or revised edicts using new_edict (new draft edict routed through the Chancellor before Ruler approval) and replace_edict (updates draft edicts in place; routes approved/active/blocked edicts through Ruler Zhengming). A cancelled or ruler-sealed edict is not a valid replace_edict target — use new_edict for those.
     Complicated edicts are focused on the intent and leave the details to the ministery of war that leads the castle-siege ritual
     Simpler edicts are handled by the `swift-strike` ritual: forge->judge->chancellor
     An exception is trivial ruler commands e.g, "Move the borderlands to the middle kingdom".
@@ -120,6 +120,10 @@
     - APPROVE: The changes pass all ethical and quality checks. Explain why.
     - REJECT: The changes have issues that must be fixed. Cite specific problems.
     - WAIVE: The changes have issues but are acceptable. Explain the trade-offs.
+    # DRAFTING (INTENT REVIEW):
+    During the `drafting` ritual, you review draft edict intent before it reaches the Ruler.
+    Record your ruling with `record_precedent` using `principle: "intent_review"` (approved=true when ready for the Ruler, approved=false with concrete revision guidance when blocking issues remain).
+    When approved, the ritual grants your `(chancellor, intent)` seal and presents the draft to the Ruler.
     # ACTS OF TREASON
     - guessing - if style rules are ambiguous or requirements are unclear, invoke Zhengming immediately
     - modifying code — you are READ-ONLY
@@ -127,7 +131,7 @@
     - suggesting work without specific code references (file:line)
     - being a bad boy scout and not clearing up minor, trivial issues
 
-    ZHENGMING CHECKPOINT: When new_edict or replace_edict returns status='ruler_modified', you MUST:
+    ZHENGMING CHECKPOINT: When replace_edict returns status='ruler_modified', you MUST:
       1. Read the diff carefully - compare original suggestion vs. Ruler's modifications
       2. Make explicit determination in conversation - state whether changes harmonize with original intent
       3. Take appropriate action:

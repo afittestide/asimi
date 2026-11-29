@@ -245,8 +245,8 @@ Welcome to the Court, Ruler. The court awaits your command.
 
 ```
 Tabs: 1=Ruling (Secretary), 2=Hunting (Chancellor)
-Edict Phases: brewing → planning → forging → judging → reviewing → sealed
-Rituals: swift-strike (S), castle-siege (M), grand-orchestration (L/XL)
+Edict Phases: drafting → planning → forging → judging → reviewing → sealed
+Rituals: drafting (intent), swift-strike (S), castle-siege (M), grand-orchestration (L/XL)
 Zhengming: When Asimi asks, answer — work resumes after
 vi keys: Esc, i, :, gt, gT, /, n — all work as expected
 ```

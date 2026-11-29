@@ -14,6 +14,12 @@ applies its seal or refuses. Only when the chain is complete does the change
 
 ## The gates
 
+Every edict first clears the **Intent** realm gate during `drafting`: the
+Chancellor reviews the draft (`intent_review` precedent) and grants
+`(chancellor, intent)`, then the Ruler grants `(ruler, intent)` to move the
+edict from `draft` to `intent-approved`. Only then may Earth rituals and Earth
+seals run:
+
 ```
     Judge's Seal  ──►  Chancellor's Seal  ──►  Ruler's Seal  ──►  頒行
     "It is sound"     "It is well-formed"     "It is my will"     (promulgation)

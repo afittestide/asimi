@@ -3003,6 +3003,68 @@ func TestDispatchEvent_MergeWorktreeRequiresEarthRealm(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond, "ruler earth seal must start and complete merge-worktree")
 }
 
+func TestEventEdictDraftedTriggersDraftingRitual(t *testing.T) {
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}, &storage.Seal{}, &storage.CensorPrecedent{}))
+
+	draft := storage.Edict{ID: 88, Username: "testuser", Project: "testproject", Summary: "Draft", Intent: "Draft intent"}
+	require.NoError(t, db.Create(&draft).Error)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	chanCh := make(chan *Task, 2)
+	ch := &ritualTestMinister{MinisterBase: MinisterBase{logger: slog.Default()}, id: "chancellor", tasksCh: chanCh}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case task := <-chanCh:
+				_ = db.Create(&storage.CensorPrecedent{
+					PrecedentID:   "p-88",
+					EdictID:       draft.ID,
+					ManifestID:    "",
+					Principle:     "intent_review",
+					Ruling:        storage.PrecedentApproved,
+					Justification: "approved",
+					CreatedAt:     time.Now(),
+				}).Error
+				task.Done <- Result{Output: "approved"}
+			}
+		}
+	}()
+
+	ministers := map[string]Minister{"chancellor": ch}
+	base := NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil)
+	rg := NewRitualGuard(RitualGuardOpts{
+		Base:        base,
+		GetMinister: func(id string) Minister { return ministers[id] },
+	})
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	for _, r := range builtins {
+		rg.ritualRegistry.Register(r)
+	}
+	rg.streamingCtx = func(string) context.Context { return context.Background() }
+	rg.recoveryMu.Lock()
+	rg.recoveryComplete = true
+	rg.recoveryMu.Unlock()
+	rg.SetNotify(func(any) {})
+
+	rg.DispatchEvent(Event{
+		Type:     storage.EventEdictDrafted,
+		EdictKey: draft.Key(),
+		Payload:  map[string]interface{}{"id": draft.ID, "summary": draft.Summary, "intent": draft.Intent},
+	})
+
+	require.Eventually(t, func() bool {
+		var count int64
+		db.Model(&RitualExecution{}).Where("ritual_name = ? AND edict_id = ? AND state = ?", draftingRitual, draft.ID, RitualStateCompleted).Count(&count)
+		return count > 0 && !rg.ritualRunningFor(draft.ID)
+	}, 3*time.Second, 10*time.Millisecond, "EventEdictDrafted must trigger and complete the drafting ritual")
+}
+
 // TestDispatchEvent_PullRequestTriggersReviewContribution verifies the flat
 // webhook trigger wiring: pull_request deliveries with action opened and
 // synchronize start review-contribution with pr as input; closed, reopened,

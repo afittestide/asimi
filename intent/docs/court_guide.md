@@ -120,7 +120,7 @@ Classifying → Planning → Forging → Judging → Reviewing → Sealed
                                               (or Cancelled)
 ```
 
-- `brewing` — Chancellor determines the scope and approach
+- `drafting` — Draft edict is reviewed by the Chancellor (`draft` → `intent-approved` via the `drafting` ritual; Earth rituals and Earth seals are guarded against `draft` edicts)
 - `planning` — War breaks down the work into Lings
 - `forging` — Forge implements the code changes
 - `judging` — Judge runs tests and validates changes
@@ -549,8 +549,8 @@ When a step exhausts all `max_retries` attempts, the Court invokes the `report_f
 ### Secretary Tools
 
 **Edict Management:**
-- `new_edict(suggestion, summary, issue_ref?)` — Distill the Ruler's intent into a NEW edict. Routes an async Zhengming request; the tool itself writes nothing — the Ruler's approval creates the edict. If status is `ruler_modified`, nothing was saved: integrate the Ruler's modified text into the suggestion and call `new_edict` again — that is the designed loop. Pass `issue_ref` (e.g. `afittestide/asimi-cli#168`) so the edict is traceable to its issue.
-- `replace_edict(edict_id, suggestion, summary, issue_ref?)` — Replace an existing edict's intent. Routes an async Zhengming request; on approval the intent is OVERWRITTEN (no Clarification block) and the edict's seals invalidated. Eligibility rule: a cancelled or ruler-sealed edict is NOT a valid replacement target — a new intent needs `new_edict`. Same `ruler_modified` contract as `new_edict`.
+- `new_edict(suggestion, summary, issue_ref?)` — Create a NEW `draft` edict and publish `edict_drafted` (`EventEdictDrafted`) so the `drafting` ritual runs Chancellor intent review before prompting the Ruler. Pass `issue_ref` (e.g. `afittestide/asimi-cli#168`) so the edict is traceable to its issue.
+- `replace_edict(edict_id, suggestion, summary, issue_ref?)` — Replace an existing edict's intent. For a `draft` edict, updates the intent in place immediately (no Ruler Zhengming or `$EDITOR`) and invalidates stale intent seals. For an `intent-approved` / `active` / `blocked` edict, routes an async Zhengming request; on approval the intent is OVERWRITTEN and seals invalidated. Eligibility rule: a `cancelled` or `sealed` edict is NOT a valid replacement target — use `new_edict` instead.
 - `enact_ritual(ritual_name, edict_id)` — Start a ritual for an edict
 - `consult_minister(minister_id, task)` — Dispatch ad-hoc work to another minister
 
@@ -651,6 +651,7 @@ These events trigger minister actions via subscriptions. Ministers subscribe to 
 
 | Event | Emitted by | Subscribers | Action Triggered |
 |-------|-----------|-------------|------------------|
+| `edict_drafted` | Court (`CreateDraftEdict`) | Ritual Guard (`drafting` ritual) |
 | `edict_created` | Chancellor | War | Begin planning |
 | `manifest_committed` | Forge | Judge | Run tests |
 | `manifest_rejected` | Judge, Chancellor | Forge | Reforge changes |
@@ -857,7 +858,7 @@ Every minister embeds `MinisterBase`, which provides database access, session cr
 2. **`ConfigureModel(model, sessionConfig, repoInfo)`** — injects the LLM client and config into every minister via `SetMinisterConfig()`.
 3. **`Start(ctx)`** — loads rituals from embedded YAML + `.agents/rituals/`, launches each minister's `Run()` goroutine, starts the ritual guard polling loop, and invokes the `wakeup` ritual.
 4. **TUI sends a `Prompt`** to `chancellor.Prompts` channel.
-5. **Chancellor** creates an edict (`PhaseBrewing`), creates a `Session`, and streams the LLM response back to the TUI via notify callbacks.
+5. **Secretary / Court** creates a `draft` edict (`CreateDraftEdict` / `drafting` ritual), creates a `Session`, and streams the LLM response back to the TUI via notify callbacks.
 6. **LLM tool calls** (`enact_ritual`) dispatch work to ministers through ritual workflows.
 
 ### Threading Strategy
@@ -905,6 +906,7 @@ The Court maintains a central event registry. Ministers subscribe to event types
 
 | Event | Emitted by | Subscribers |
 |-------|-----------|-------------|
+| `edict_drafted` | Court (`CreateDraftEdict`) | Ritual Guard (`drafting` ritual) |
 | `edict_created` | Chancellor | War |
 | `phase_changed` | any minister | Chancellor |
 | `zhengming_raised` | any minister | Chancellor |

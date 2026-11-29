@@ -9,36 +9,21 @@ import (
 	"github.com/afittestide/asimi/storage"
 )
 
-// NewEdictTool routes a NEW edict suggestion to the Ruler via Zhengming
-// (an async request). The tool writes nothing itself: on approval the Court
-// creates a new edict; on rejection nothing is created. For suggestions over
-// 500 chars, the Ruler reviews them in $EDITOR first (via reviewInEditor).
-//
-// The ruler_modified contract (Ruler ruling, 2026-11-18): if the returned
-// status is "ruler_modified", NOTHING WAS SAVED. The Ruler's modified text
-// arrives WITH the result — integrate it into the suggestion and call
-// new_edict again with it. That is the designed loop, not a failure: a
-// handed-back modified text with no instruction is the defect.
-//
-// NotifyFn is a getter, not a snapshot: it returns the *current* notify each
-// time the tool runs. This matters in daemon mode where the live notify
-// channel is installed lazily by court.Subscribe() on each client connect, and
-// can be swapped out when a client reconnects. A snapshot captured at
-// Tools()-construction would be nil (or stale) and silently bypass the
-// editor branch.
+// NewEdictTool creates a new draft edict and routes it through the Drafting
+// ritual (Chancellor intent review) before presenting it to the Ruler.
+// It does not open $EDITOR or raise a Ruler Zhengming directly — the TUI
+// prompts the Ruler once the Chancellor grants the (chancellor, intent) seal.
 type NewEdictTool struct {
-	Ctx       ToolContext
-	Requester ZhengmingRequester
-	NotifyFn  func() func(any)
+	Ctx    ToolContext
+	Drafts DraftCreator
 }
 
 func (t NewEdictTool) Name() string { return "new_edict" }
 
 func (t NewEdictTool) Description() string {
-	return `Route a suggestion for a NEW edict to the Ruler via an async Zhengming request. ` +
-		`This tool writes nothing itself — the Ruler's approval is what creates the edict. ` +
-		`If status is "ruler_modified", nothing was saved: integrate the Ruler's modified text ` +
-		`into the suggestion and call new_edict again — that is the designed loop.`
+	return `Create a NEW draft edict and route it through the Chancellor (drafting ritual) ` +
+		`before presenting it to the Ruler for intent approval. ` +
+		`Returns {"status":"drafted","edict_id":N} immediately.`
 }
 
 func (t NewEdictTool) Call(ctx context.Context, input string) (string, error) {
@@ -58,42 +43,21 @@ func (t NewEdictTool) Call(ctx context.Context, input string) (string, error) {
 	if params.Summary == "" {
 		return "", fmt.Errorf("summary is required")
 	}
+	if t.Drafts == nil {
+		return "", fmt.Errorf("draft creator not configured")
+	}
 
-	questionText, err := suggestionWithMetadata(params.Suggestion, params.Evidence, params.IssueRef)
+	intent, err := suggestionWithMetadata(params.Suggestion, params.Evidence, params.IssueRef)
 	if err != nil {
 		return "", err
 	}
 
-	// Large suggestions get an $EDITOR review pass before they hit Zhengming.
-	// The Ruler can :wq to forward as-is, edit and :wq to bounce it back to
-	// the minister, or — when the host can establish it — :q! to reject
-	// outright. An unchanged document is a reviewed document: it falls
-	// through to Zhengming exactly as before.
-	modified, done, err := reviewSuggestionInEditor(ctx, t.NotifyFn, questionText, "edict_suggestion.md")
-	if err != nil || done {
-		if err != nil {
-			return "", err
-		}
-		return modified, nil
-	}
-
-	questions := storage.ZhengmingQuestions{{
-		Text:    questionText,
-		Summary: params.Summary,
-		Options: []string{AnswerApproveEdict, AnswerReject},
-	}}
-
-	key := storage.EdictKey{
-		ID:       0, // a new edict; replace_edict is the only path to an existing one
-		Username: t.Ctx.Username,
-		Project:  t.Ctx.Project,
-	}
-	requestID, err := t.Requester.RequestZhengming(ctx, key, questions, parsePriority(params.Priority), t.Ctx.MinisterID)
+	edict, err := t.Drafts.CreateDraftEdict(params.Summary, params.IssueRef, intent, SessionIDFromContext(ctx))
 	if err != nil {
-		return "", fmt.Errorf("failed to suggest new edict: %w", err)
+		return "", fmt.Errorf("failed to create draft edict: %w", err)
 	}
 
-	return fmt.Sprintf(`{"status":"suggested","request_id":"%s"}`, requestID), nil
+	return fmt.Sprintf(`{"status":"drafted","edict_id":%d}`, edict.ID), nil
 }
 
 func (t NewEdictTool) Format(input, result string, err error) string {

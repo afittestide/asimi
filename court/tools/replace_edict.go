@@ -28,15 +28,18 @@ type ReplaceEdictTool struct {
 	Ctx       ToolContext
 	Requester ZhengmingRequester
 	NotifyFn  func() func(any)
+	Drafts    DraftUpdater
 }
 
 func (t ReplaceEdictTool) Name() string { return "replace_edict" }
 
 func (t ReplaceEdictTool) Description() string {
-	return `Route a REPLACEMENT intent for an existing edict to the Ruler via an async Zhengming request. ` +
-		`On approval the edict's intent is overwritten (no Clarification block) and its seals invalidated. ` +
+	return `Replace the intent of an existing edict. ` +
+		`For a draft edict (not yet approved by the Ruler), updates the intent in place immediately ` +
+		`and returns {"status":"updated","edict_id":N} without interrupting the Ruler. ` +
+		`For an intent-approved, active, or blocked edict, routes the replacement to the Ruler via ` +
+		`an async Zhengming request (on approval the edict's intent is overwritten and its seals invalidated). ` +
 		`A cancelled or ruler-sealed edict is not a valid target — use new_edict for those. ` +
-		`This tool writes nothing itself — the Ruler's approval is what writes. ` +
 		`If status is "ruler_modified", nothing was saved: integrate the Ruler's modified text ` +
 		`into the suggestion and call replace_edict again — that is the designed loop.`
 }
@@ -74,13 +77,26 @@ func (t ReplaceEdictTool) Call(ctx context.Context, input string) (string, error
 	// zhengming is raised. A prompt the Court knows cannot land must never
 	// consume an approval. The guard reads the derived status; it does not
 	// re-query the columns by hand.
-	if err := ensureReplaceableTarget(t.Ctx, key); err != nil {
+	status, err := ensureReplaceableTarget(t.Ctx, key)
+	if err != nil {
 		return "", err
 	}
 
 	questionText, err := suggestionWithMetadata(params.Suggestion, params.Evidence, params.IssueRef)
 	if err != nil {
 		return "", err
+	}
+
+	// Draft edicts are updated in place without interrupting the Ruler so the
+	// Secretary can revise drafts cleanly inside the drafting ritual loop.
+	if status == storage.EdictDraft {
+		if t.Drafts == nil {
+			return "", fmt.Errorf("draft updater not configured")
+		}
+		if err := t.Drafts.UpdateDraftEdict(params.EdictID, questionText, params.Summary, params.IssueRef); err != nil {
+			return "", fmt.Errorf("failed to update draft edict: %w", err)
+		}
+		return fmt.Sprintf(`{"status":"updated","edict_id":%d}`, params.EdictID), nil
 	}
 
 	// Large suggestions get an $EDITOR review pass before they hit Zhengming
@@ -149,18 +165,18 @@ func (t ReplaceEdictTool) ParameterSchema() map[string]any {
 // caller's scope and is eligible for replacement: not cancelled, not
 // ruler-sealed. It sits alongside the scope check (does not duplicate it) and
 // uses the derived status from storage.SealService.
-func ensureReplaceableTarget(tctx ToolContext, key storage.EdictKey) error {
+func ensureReplaceableTarget(tctx ToolContext, key storage.EdictKey) (storage.EdictStatus, error) {
 	var count int64
 	tctx.DB.Model(&storage.Edict{}).
 		Where("id = ? AND username = ? AND project = ?", key.ID, key.Username, key.Project).
 		Count(&count)
 	if count == 0 {
-		return fmt.Errorf("edict %d not found for user %q project %q", key.ID, key.Username, key.Project)
+		return "", fmt.Errorf("edict %d not found for user %q project %q", key.ID, key.Username, key.Project)
 	}
 
 	status, err := storage.NewSealService(tctx.DB).GetEdictStatus(key)
 	if err != nil {
-		return fmt.Errorf("cannot determine status of edict %d: %w", key.ID, err)
+		return "", fmt.Errorf("cannot determine status of edict %d: %w", key.ID, err)
 	}
 	switch status {
 	case storage.EdictCancelled:
@@ -169,12 +185,12 @@ func ensureReplaceableTarget(tctx ToolContext, key storage.EdictKey) error {
 		if tctx.DB.First(&edict, "id = ? AND username = ? AND project = ?", key.ID, key.Username, key.Project).Error == nil && edict.CancelledAt != nil {
 			cancelledAt = edict.CancelledAt.Format(timeFormat)
 		}
-		return fmt.Errorf("edict %d is cancelled (since %s) and cannot be a replacement target — use new_edict instead",
+		return "", fmt.Errorf("edict %d is cancelled (since %s) and cannot be a replacement target — use new_edict instead",
 			key.ID, cancelledAt)
 	case storage.EdictSealed:
-		return fmt.Errorf("edict %d is ruler-sealed (ascended) and cannot be a replacement target — use new_edict instead", key.ID)
+		return "", fmt.Errorf("edict %d is ruler-sealed (ascended) and cannot be a replacement target — use new_edict instead", key.ID)
 	}
-	return nil
+	return status, nil
 }
 
 // timeFormat renders timestamps in error messages.

@@ -95,6 +95,7 @@ Asimi ships a set of rituals. These are the ones you will meet first:
 
 | Ritual | For | Steps |
 |--------|-----|-------|
+| **drafting** | Draft edict intent review (`edict_drafted` trigger) | drafting → reviewing |
 | **swift-strike** | Small, focused changes | forging → judging → reviewing |
 | **castle-siege** | Medium work needing a plan | strategizing → implementing (fork over lings) → judging → reviewing |
 | **merge-worktree** | Landing a sealed edict | landing |
@@ -103,6 +104,11 @@ Asimi ships a set of rituals. These are the ones you will meet first:
 | **fix-lint** | Repairing linter errors in parallel | lint → fix-all-files (fork) → commit-all |
 | **project-init** | Setting up a project for Asimi | establish-infrastructure → sandbox-ready → chancellor-reviews |
 | **review-contribution** | Reviewing a foreign contributor's GitHub PR | judging → censoring → posting |
+
+> **Draft guard:** Every new edict starts as `draft` and runs through `drafting`
+> (Chancellor intent review) before prompting you for `(ruler, intent)` approval.
+> Earth rituals (`swift-strike`, `castle-siege`, `merge-worktree`, etc.) abort up
+> front on `draft` edicts.
 
 ### The two you choose between most
 

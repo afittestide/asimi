@@ -47,7 +47,7 @@ the tab as their steps execute.
 The edict travels through phases as the ritual runs:
 
 ```
-brewing → planning → forging → judging → reviewing → sealed
+drafting → planning → forging → judging → reviewing → sealed
 ```
 
 - **forging** — the Forge implements the change.

@@ -1471,9 +1471,11 @@ func TestBackgroundGiven_EdictDetailsRendersMarkdown(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&storage.Edict{}))
 
 	intent := "# Goal\n\nRender the full intent\n\n- untruncated"
-	require.NoError(t, db.Create(&storage.Edict{
+	edict975 := storage.Edict{
 		ID: 975, Username: "testuser", Project: "testproject", Intent: intent,
-	}).Error)
+	}
+	require.NoError(t, db.Create(&edict975).Error)
+	require.NoError(t, storage.NewSealService(db).GrantSeal(edict975.Key(), "ruler", "intent", nil))
 
 	ritual := &RitualDef{
 		Name:       "bg-edict-test",
@@ -1512,7 +1514,7 @@ func TestBackgroundGiven_EdictDetailsRendersMarkdown(t *testing.T) {
 	data, ok := exec.Data["edict"].(map[string]interface{})
 	require.True(t, ok, "exec.Data[\"edict\"] must stay a plain map for templates")
 	assert.Equal(t, intent, data["intent"])
-	assert.Equal(t, "draft", data["status"])
+	assert.Equal(t, "active", data["status"])
 }
 
 // TestStepLevelGiven_EdictDetailsRendersMarkdown pins the step-level given
@@ -1524,9 +1526,11 @@ func TestStepLevelGiven_EdictDetailsRendersMarkdown(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&storage.Edict{}))
 
 	intent := "# Goal\n\nStep-level intent\n\n- untruncated"
-	require.NoError(t, db.Create(&storage.Edict{
+	edict975 := storage.Edict{
 		ID: 975, Username: "testuser", Project: "testproject", Intent: intent,
-	}).Error)
+	}
+	require.NoError(t, db.Create(&edict975).Error)
+	require.NoError(t, storage.NewSealService(db).GrantSeal(edict975.Key(), "ruler", "intent", nil))
 
 	ritual := &RitualDef{
 		Name: "step-given-edict-test",
@@ -2757,6 +2761,7 @@ func TestRitualMinisterStepRoutesThroughTaskPattern(t *testing.T) {
 	// Create edict for the test
 	edict := &storage.Edict{SessionID: "test-session", Intent: "Build REST API", Username: "testuser", Project: "testproject"}
 	require.NoError(t, db.Create(edict).Error)
+	require.NoError(t, storage.NewSealService(db).GrantSeal(edict.Key(), "ruler", "intent", nil))
 
 	ritual := &RitualDef{
 		Name:        "minister-task-test",
@@ -6528,6 +6533,213 @@ func TestIsRulerInterruptOnlyForRulerCause(t *testing.T) {
 	assert.False(t, isRulerInterrupt(context.Canceled, bareCtx))
 	assert.False(t, isRulerInterrupt(context.Canceled, nil))
 	assert.False(t, isRulerInterrupt(errors.New("plain"), rulerCtx))
+}
+
+func TestDraftGuard_AbortsEarthRitualsAllowsDrafting(t *testing.T) {
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}, &storage.Seal{}))
+
+	draft := storage.Edict{ID: 201, Username: "testuser", Project: "testproject", Summary: "Draft", Intent: "Draft intent"}
+	require.NoError(t, db.Create(&draft).Error)
+
+	registry := NewRitualRegistry()
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	for _, r := range builtins {
+		registry.Register(r)
+	}
+
+	runner := NewRitualRunner(registry, nil, nil, db, nil, nil, repo.RepoInfo{})
+
+	inputs := map[string]string{"edict_id": fmt.Sprintf("%d", draft.ID)}
+
+	// Earth rituals must abort up front on a draft edict.
+	for _, ritualName := range []string{"swift-strike", "castle-siege", "merge-worktree"} {
+		exec, err := runner.Start(context.Background(), ritualName, draft.Key(), inputs, nil)
+		require.NoError(t, err, "Start(%s)", ritualName)
+		err = runner.Run(context.Background(), exec)
+		require.Error(t, err, "Run(%s) must abort on draft edict", ritualName)
+		assert.Contains(t, err.Error(), "draft")
+		assert.Equal(t, RitualStateAborted, exec.State)
+	}
+
+	// Read-only print-edict is allowed through the draft guard.
+	if registry.Get(printEdictRitual) != nil {
+		execPrint, err := runner.Start(context.Background(), printEdictRitual, draft.Key(), inputs, nil)
+		require.NoError(t, err)
+		err = runner.Run(context.Background(), execPrint)
+		if err != nil {
+			assert.NotContains(t, err.Error(), "only drafting is allowed")
+		}
+	}
+
+	// drafting is allowed on a draft edict.
+	execDraft, err := runner.Start(context.Background(), "drafting", draft.Key(), inputs, nil)
+	require.NoError(t, err)
+	assert.Equal(t, RitualStatePending, execDraft.State)
+}
+
+func TestDraftingRitual_PopulatedAndTitleFirstFlows(t *testing.T) {
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}, &storage.Seal{}, &storage.CensorPrecedent{}))
+
+	registry := NewRitualRegistry()
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	for _, r := range builtins {
+		registry.Register(r)
+	}
+
+	// Helper to run a drafting ritual with scripted secretary and chancellor handlers.
+	runDrafting := func(t *testing.T, edict storage.Edict, onSec func(*Task) string, onChan func(*Task) string) *RitualExecution {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		secCh := make(chan *Task, 4)
+		chanCh := make(chan *Task, 4)
+		sec := &ritualTestMinister{MinisterBase: MinisterBase{logger: slog.Default()}, id: "secretary", tasksCh: secCh}
+		ch := &ritualTestMinister{MinisterBase: MinisterBase{logger: slog.Default()}, id: "chancellor", tasksCh: chanCh}
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case task := <-secCh:
+					out := onSec(task)
+					task.Done <- Result{Output: out}
+				}
+			}
+		}()
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case task := <-chanCh:
+					out := onChan(task)
+					task.Done <- Result{Output: out}
+				}
+			}
+		}()
+
+		court := &Court{ministers: map[string]Minister{"secretary": sec, "chancellor": ch}, logger: slog.Default()}
+		runner := NewRitualRunner(registry, court.GetMinister, nil, db, nil, nil, repo.RepoInfo{})
+		exec, err := runner.Start(ctx, draftingRitual, edict.Key(), map[string]string{"edict_id": fmt.Sprintf("%d", edict.ID)}, nil)
+		require.NoError(t, err)
+		require.NoError(t, runner.Run(ctx, exec))
+		return exec
+	}
+
+	// 0. Populated draft approved on first try: 0 secretary calls (Step 0 skipped completely).
+	popOk := storage.Edict{ID: 300, Username: "testuser", Project: "testproject", Summary: "Ready draft", Intent: "Complete intent"}
+	require.NoError(t, db.Create(&popOk).Error)
+	secCalls0 := 0
+	chanCalls0 := 0
+	runDrafting(t, popOk,
+		func(task *Task) string {
+			secCalls0++
+			return "unexpected"
+		},
+		func(task *Task) string {
+			chanCalls0++
+			assert.Contains(t, task.Work, "Complete intent")
+			require.NoError(t, db.Create(&storage.CensorPrecedent{
+				PrecedentID:   "p-300",
+				EdictID:       popOk.ID,
+				ManifestID:    "",
+				Principle:     "intent_review",
+				Ruling:        storage.PrecedentApproved,
+				Justification: "ready",
+				CreatedAt:     time.Now(),
+			}).Error)
+			return "approved"
+		},
+	)
+	assert.Equal(t, 0, secCalls0, "populated draft approved on first try must invoke secretary zero times")
+	assert.Equal(t, 1, chanCalls0)
+	hasSeal0, err := storage.NewSealService(db).HasSeal(popOk.Key(), "chancellor", "intent")
+	require.NoError(t, err)
+	assert.True(t, hasSeal0)
+
+	// 1. Populated draft: skips Step 0 (0 secretary calls), chancellor rejects once -> goto drafting -> secretary revises -> chancellor approves.
+	pop := storage.Edict{ID: 301, Username: "testuser", Project: "testproject", Summary: "Populated", Intent: "Initial draft"}
+	require.NoError(t, db.Create(&pop).Error)
+
+	secCalls := 0
+	chanCalls := 0
+	runDrafting(t, pop,
+		func(task *Task) string {
+			secCalls++
+			assert.Contains(t, task.Work, "missing acceptance criteria", "secretary must receive chancellor rejection feedback")
+			assert.Contains(t, task.Work, "Initial draft", "secretary must receive current draft")
+			require.NoError(t, db.Model(&storage.Edict{}).Where("id = ?", pop.ID).Update("intent", "Revised draft").Error)
+			return "revised"
+		},
+		func(task *Task) string {
+			chanCalls++
+			if chanCalls == 1 {
+				assert.Contains(t, task.Work, "Initial draft")
+				require.NoError(t, db.Create(&storage.CensorPrecedent{
+					PrecedentID:   "p-1",
+					EdictID:       pop.ID,
+					ManifestID:    "",
+					Principle:     "intent_review",
+					Ruling:        storage.PrecedentRejected,
+					Justification: "missing acceptance criteria",
+					CreatedAt:     time.Now().Add(1 * time.Second),
+				}).Error)
+				return "rejected: missing acceptance criteria"
+			}
+			assert.Contains(t, task.Work, "Revised draft", "second chancellor review must see updated intent")
+			require.NoError(t, db.Create(&storage.CensorPrecedent{
+				PrecedentID:   "p-2",
+				EdictID:       pop.ID,
+				ManifestID:    "",
+				Principle:     "intent_review",
+				Ruling:        storage.PrecedentApproved,
+				Justification: "review",
+				CreatedAt:     time.Now().Add(2 * time.Second),
+			}).Error)
+			return "approved"
+		},
+	)
+	assert.Equal(t, 1, secCalls, "populated draft must skip Step 0 initially and only run secretary after rejection")
+	assert.Equal(t, 2, chanCalls)
+	hasSeal, err := storage.NewSealService(db).HasSeal(pop.Key(), "chancellor", "intent")
+	require.NoError(t, err)
+	assert.True(t, hasSeal)
+
+	// 2. Title-first draft (empty intent): runs Step 0 (secretary authors intent), then chancellor approves.
+	titleFirst := storage.Edict{ID: 302, Username: "testuser", Project: "testproject", Summary: "Title only", Intent: ""}
+	require.NoError(t, db.Create(&titleFirst).Error)
+
+	secCalls2 := 0
+	chanCalls2 := 0
+	runDrafting(t, titleFirst,
+		func(task *Task) string {
+			secCalls2++
+			assert.Contains(t, task.Work, "Title only", "title-first draft step must include summary")
+			require.NoError(t, db.Model(&storage.Edict{}).Where("id = ?", titleFirst.ID).Update("intent", "Authored intent").Error)
+			return "authored"
+		},
+		func(task *Task) string {
+			chanCalls2++
+			assert.Contains(t, task.Work, "Authored intent", "chancellor must review the newly authored intent")
+			require.NoError(t, db.Create(&storage.CensorPrecedent{
+				PrecedentID:   "p-302",
+				EdictID:       titleFirst.ID,
+				ManifestID:    "",
+				Principle:     "intent_review",
+				Ruling:        storage.PrecedentApproved,
+				Justification: "looks good",
+				CreatedAt:     time.Now(),
+			}).Error)
+			return "approved"
+		},
+	)
+	assert.Equal(t, 1, secCalls2, "title-first draft must run Step 0 to author intent")
+	assert.Equal(t, 1, chanCalls2)
 }
 
 type callbackRitualMinister struct {

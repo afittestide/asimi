@@ -149,3 +149,17 @@ type MinisterConsultant interface {
 type EdictSealer interface {
 	SealEdict(edictID uint, notes string) error
 }
+
+// DraftCreator creates a new draft edict (no ruler intent seal) and publishes
+// EventEdictDrafted so the drafting ritual runs Chancellor review before the
+// Ruler is prompted. Implemented by the Court.
+type DraftCreator interface {
+	CreateDraftEdict(summary, issueRef, intent, sessionID string) (*storage.Edict, error)
+}
+
+// DraftUpdater updates a draft edict's intent (and optional summary/issue_ref)
+// in place without raising a Ruler Zhengming, preserving draft status and
+// invalidating any stale intent seals. Implemented by the Court.
+type DraftUpdater interface {
+	UpdateDraftEdict(edictID uint, intent, summary, issueRef string) error
+}

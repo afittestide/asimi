@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -132,9 +133,47 @@ func setupSuggestEdictTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-func TestNewEdictTool_PassesZeroEdictIDInKey(t *testing.T) {
+type mockDraftCreator struct {
+	nextID    uint
+	summary   string
+	issueRef  string
+	intent    string
+	sessionID string
+	called    int
+}
+
+func (m *mockDraftCreator) CreateDraftEdict(summary, issueRef, intent, sessionID string) (*storage.Edict, error) {
+	m.called++
+	m.summary = summary
+	m.issueRef = issueRef
+	m.intent = intent
+	m.sessionID = sessionID
+	if m.nextID == 0 {
+		m.nextID = 42
+	}
+	return &storage.Edict{ID: m.nextID, Summary: summary, IssueRef: issueRef, Intent: intent, SessionID: sessionID}, nil
+}
+
+type mockDraftUpdater struct {
+	edictID  uint
+	intent   string
+	summary  string
+	issueRef string
+	called   int
+}
+
+func (m *mockDraftUpdater) UpdateDraftEdict(edictID uint, intent, summary, issueRef string) error {
+	m.called++
+	m.edictID = edictID
+	m.intent = intent
+	m.summary = summary
+	m.issueRef = issueRef
+	return nil
+}
+
+func TestNewEdictTool_CreatesDraftEdict(t *testing.T) {
 	db := setupSuggestEdictTestDB(t)
-	mock := &mockRequester{}
+	drafts := &mockDraftCreator{nextID: 77}
 	tool := NewEdictTool{
 		Ctx: ToolContext{
 			DB:         db,
@@ -142,39 +181,49 @@ func TestNewEdictTool_PassesZeroEdictIDInKey(t *testing.T) {
 			Project:    "myproject",
 			MinisterID: "secretary",
 		},
-		Requester: mock,
+		Drafts: drafts,
 	}
 
 	input := `{
 		"suggestion": "Create a new edict for something",
 		"summary": "new edict",
+		"evidence": "court/court.go:10",
 		"issue_ref": "afittestide/asimi-cli#168"
 	}`
 
-	_, err := tool.Call(context.Background(), input)
+	ctx := context.WithValue(context.Background(), SessionIDKey{}, "sess-123")
+	out, err := tool.Call(ctx, input)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if mock.capturedKey.ID != 0 {
-		t.Errorf("expected edict_id 0 for new edict, got %d", mock.capturedKey.ID)
+	if out != `{"status":"drafted","edict_id":77}` {
+		t.Errorf("unexpected output: %s", out)
 	}
-	if mock.capturedCallerMinisterID != "secretary" {
-		t.Errorf("expected callerMinisterID 'secretary', got %q", mock.capturedCallerMinisterID)
+	if drafts.called != 1 {
+		t.Fatalf("expected DraftCreator called once, got %d", drafts.called)
 	}
-	// The issue_ref rides the question text as an Issue-Ref annotation.
-	if len(mock.capturedQuestions) != 1 || mock.capturedQuestions[0].Text == "" {
-		t.Fatalf("expected one question with text")
+	if drafts.summary != "new edict" {
+		t.Errorf("expected summary 'new edict', got %q", drafts.summary)
 	}
-	if !strings.Contains(mock.capturedQuestions[0].Text, "Issue-Ref: afittestide/asimi-cli#168") {
-		t.Errorf("expected Issue-Ref annotation in question text, got:\n%s", mock.capturedQuestions[0].Text)
+	if drafts.issueRef != "afittestide/asimi-cli#168" {
+		t.Errorf("expected issue_ref 'afittestide/asimi-cli#168', got %q", drafts.issueRef)
+	}
+	if drafts.sessionID != "sess-123" {
+		t.Errorf("expected session_id 'sess-123', got %q", drafts.sessionID)
+	}
+	if !strings.Contains(drafts.intent, "Issue-Ref: afittestide/asimi-cli#168") {
+		t.Errorf("expected Issue-Ref annotation in intent, got:\n%s", drafts.intent)
+	}
+	if !strings.Contains(drafts.intent, "court/court.go:10") {
+		t.Errorf("expected evidence in intent, got:\n%s", drafts.intent)
 	}
 }
 
 func TestReplaceEdictTool_PassesEdictIDInKey(t *testing.T) {
 	db := setupSuggestEdictTestDB(t)
 
-	// Create an existing edict
+	// Create an existing intent-approved edict
 	edict := storage.Edict{
 		ID:       10,
 		Username: "sageuser",
@@ -183,6 +232,9 @@ func TestReplaceEdictTool_PassesEdictIDInKey(t *testing.T) {
 	}
 	if err := db.Create(&edict).Error; err != nil {
 		t.Fatalf("failed to create edict: %v", err)
+	}
+	if err := storage.NewSealService(db).GrantSeal(edict.Key(), "ruler", "intent", nil); err != nil {
+		t.Fatalf("failed to grant ruler intent seal: %v", err)
 	}
 
 	mock := &mockRequester{}
@@ -218,6 +270,137 @@ func TestReplaceEdictTool_PassesEdictIDInKey(t *testing.T) {
 	}
 	if mock.capturedCallerMinisterID != "chancellor" {
 		t.Errorf("expected callerMinisterID 'chancellor', got %q", mock.capturedCallerMinisterID)
+	}
+}
+
+func TestReplaceEdictTool_UpdatesDraftInPlace(t *testing.T) {
+	db := setupSuggestEdictTestDB(t)
+
+	// Draft edict: no (ruler, intent) seal
+	edict := storage.Edict{
+		ID:       11,
+		Username: "sageuser",
+		Project:  "myproject",
+		Intent:   "Initial draft",
+	}
+	if err := db.Create(&edict).Error; err != nil {
+		t.Fatalf("failed to create draft edict: %v", err)
+	}
+
+	mockReq := &mockRequester{}
+	updater := &mockDraftUpdater{}
+	tool := ReplaceEdictTool{
+		Ctx: ToolContext{
+			DB:         db,
+			Username:   "sageuser",
+			Project:    "myproject",
+			MinisterID: "secretary",
+		},
+		Requester: mockReq,
+		Drafts:    updater,
+	}
+
+	input := `{
+		"suggestion": "Revised draft intent",
+		"summary": "revised summary",
+		"edict_id": 11
+	}`
+
+	out, err := tool.Call(context.Background(), input)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out != `{"status":"updated","edict_id":11}` {
+		t.Errorf("unexpected output: %s", out)
+	}
+	if updater.called != 1 {
+		t.Fatalf("expected DraftUpdater called once, got %d", updater.called)
+	}
+	if updater.edictID != 11 || updater.summary != "revised summary" || !strings.Contains(updater.intent, "Revised draft intent") {
+		t.Errorf("unexpected updater args: %+v", updater)
+	}
+	if len(mockReq.capturedQuestions) != 0 {
+		t.Errorf("draft replace must not raise Ruler Zhengming, got %d questions", len(mockReq.capturedQuestions))
+	}
+
+	// Large (>500 char) draft revision must bypass both $EDITOR and Ruler Zhengming.
+	editorInvoked := false
+	tool.NotifyFn = func() func(any) {
+		return func(any) { editorInvoked = true }
+	}
+	largeInput, _ := json.Marshal(map[string]any{
+		"suggestion": strings.Repeat("draft line\n", 60),
+		"summary":    "large draft revision",
+		"edict_id":   11,
+	})
+	out, err = tool.Call(context.Background(), string(largeInput))
+	if err != nil {
+		t.Fatalf("unexpected error on large draft update: %v", err)
+	}
+	if out != `{"status":"updated","edict_id":11}` {
+		t.Errorf("unexpected output on large draft update: %s", out)
+	}
+	if editorInvoked {
+		t.Error("draft replace must not invoke $EDITOR review")
+	}
+	if len(mockReq.capturedQuestions) != 0 {
+		t.Errorf("large draft replace must not raise Ruler Zhengming, got %d questions", len(mockReq.capturedQuestions))
+	}
+
+	// Missing DraftUpdater on a draft target must fail loudly.
+	noUpdaterTool := ReplaceEdictTool{Ctx: tool.Ctx, Requester: mockReq}
+	if _, err := noUpdaterTool.Call(context.Background(), input); err == nil {
+		t.Error("expected error when DraftUpdater is nil for draft target")
+	}
+}
+
+func TestNewEdictTool_NilDraftCreatorReturnsError(t *testing.T) {
+	tool := NewEdictTool{
+		Ctx: ToolContext{Username: "sageuser", Project: "myproject", MinisterID: "secretary"},
+	}
+	_, err := tool.Call(context.Background(), `{"suggestion":"Draft body","summary":"summary"}`)
+	if err == nil {
+		t.Fatal("expected error when DraftCreator is nil")
+	}
+}
+
+func TestReplaceEdictTool_BlockedTargetStillRoutesThroughZhengming(t *testing.T) {
+	db := setupSuggestEdictTestDB(t)
+	edict := storage.Edict{ID: 12, Username: "sageuser", Project: "myproject", Intent: "Blocked intent"}
+	if err := db.Create(&edict).Error; err != nil {
+		t.Fatalf("create edict: %v", err)
+	}
+	if err := storage.NewSealService(db).GrantSeal(edict.Key(), "ruler", "intent", nil); err != nil {
+		t.Fatalf("grant ruler intent: %v", err)
+	}
+	// Pending zhengming puts an intent-approved edict into EdictBlocked.
+	if err := db.Create(&storage.Zhengming{
+		RequestID: "zm-blocked-12",
+		EdictID:   edict.ID,
+		Username:  edict.Username,
+		Project:   edict.Project,
+		Status:    storage.ZhengmingPending,
+		Priority:  storage.PriorityNormal,
+	}).Error; err != nil {
+		t.Fatalf("create zhengming: %v", err)
+	}
+
+	mockReq := &mockRequester{}
+	updater := &mockDraftUpdater{}
+	tool := ReplaceEdictTool{
+		Ctx:       ToolContext{DB: db, Username: "sageuser", Project: "myproject", MinisterID: "secretary"},
+		Requester: mockReq,
+		Drafts:    updater,
+	}
+	_, err := tool.Call(context.Background(), `{"edict_id":12,"suggestion":"Replacement","summary":"replace blocked"}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if updater.called != 0 {
+		t.Errorf("blocked edict must not use draft in-place updater, called %d times", updater.called)
+	}
+	if mockReq.calls != 1 {
+		t.Errorf("blocked edict must route through Ruler Zhengming, got %d calls", mockReq.calls)
 	}
 }
 
@@ -380,23 +563,26 @@ func TestReplaceEdictTool_RefusesSealedTargetWithoutRaisingZhengming(t *testing.
 	}
 }
 
-// TestEdictToolDescriptionsStateRulerModifiedContract: both tools' descriptions
-// must state the zhengming (async request) nature, that the tool writes
-// nothing itself, and the ruler_modified loop.
+// TestEdictToolDescriptionsStateContract verifies new_edict describes draft
+// creation through the Chancellor and replace_edict describes both draft
+// in-place updates and the Ruler Zhengming / ruler_modified loop.
 func TestEdictToolDescriptionsStateRulerModifiedContract(t *testing.T) {
-	for _, tool := range []Tool{NewEdictTool{}, ReplaceEdictTool{}} {
-		desc := tool.Description()
-		if !strings.Contains(desc, "ruler_modified") {
-			t.Errorf("%s description must mention ruler_modified, got:\n%s", tool.Name(), desc)
-		}
-		if !strings.Contains(desc, "nothing was saved") {
-			t.Errorf("%s description must state nothing was saved on ruler_modified, got:\n%s", tool.Name(), desc)
-		}
-		if !strings.Contains(desc, "Zhengming") {
-			t.Errorf("%s description must state the zhengming (async request) nature, got:\n%s", tool.Name(), desc)
-		}
-		if !strings.Contains(desc, "writes nothing") {
-			t.Errorf("%s description must state the tool writes nothing itself, got:\n%s", tool.Name(), desc)
-		}
+	newDesc := (NewEdictTool{}).Description()
+	if !strings.Contains(newDesc, "draft") || !strings.Contains(newDesc, "Chancellor") {
+		t.Errorf("new_edict description must mention draft and Chancellor, got:\n%s", newDesc)
+	}
+
+	replaceDesc := (ReplaceEdictTool{}).Description()
+	if !strings.Contains(replaceDesc, "ruler_modified") {
+		t.Errorf("replace_edict description must mention ruler_modified, got:\n%s", replaceDesc)
+	}
+	if !strings.Contains(replaceDesc, "nothing was saved") {
+		t.Errorf("replace_edict description must state nothing was saved on ruler_modified, got:\n%s", replaceDesc)
+	}
+	if !strings.Contains(replaceDesc, "Zhengming") {
+		t.Errorf("replace_edict description must state the zhengming (async request) nature, got:\n%s", replaceDesc)
+	}
+	if !strings.Contains(replaceDesc, "draft") {
+		t.Errorf("replace_edict description must mention draft in-place updates, got:\n%s", replaceDesc)
 	}
 }

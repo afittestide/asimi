@@ -81,6 +81,7 @@ Triggers define when a ritual activates. If omitted, the ritual is manual by def
 ```yaml
 triggers:
   - event: court_started
+  - event: edict_drafted
 ```
 
 The ritual activates when a specific event occurs.
@@ -350,6 +351,17 @@ on_failure: zhengming
 ```
 
 This is used when requirements are unclear and the minister needs guidance to proceed.
+
+---
+
+## Built-in Drafting Ritual & Draft Guard
+
+The built-in `drafting` ritual (`drafting -> reviewing`) is triggered automatically by `edict_drafted`.
+Populated drafts skip the `drafting` step and go straight to Chancellor `reviewing`, which records an `intent_review` precedent and grants the `(chancellor, intent)` seal before prompting the Ruler for `(ruler, intent)` approval.
+If the Chancellor rejects the draft, `on_failure: goto drafting` hands revision back to the Secretary via `replace_edict`.
+Title-first drafts (empty intent) run the `drafting` step first to author the intent.
+
+**Draft guard:** Earth rituals (`swift-strike`, `castle-siege`, `merge-worktree`, etc.) abort up front when invoked on a `draft` edict — only `drafting` (and read-only `print-edict`) may run before the Ruler grants the `(ruler, intent)` seal.
 
 ---
 

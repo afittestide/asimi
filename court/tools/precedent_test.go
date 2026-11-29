@@ -774,3 +774,52 @@ func TestQueryPrecedentsTool_FormatCoversEnvelopeAndScopeReport(t *testing.T) {
 		t.Errorf("Format(err) = %q, want error line", got)
 	}
 }
+
+func TestRecordPrecedentTool_NoEarthSealForIntentReviewOrDraft(t *testing.T) {
+	db := setupPrecedentTestDB(t)
+	if err := db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+
+	// Case 1: approved edict with principle="intent_review" must NOT get an earth seal.
+	approvedEdict := storage.Edict{ID: 100, Username: "testuser", Project: "testproject", Intent: "approved"}
+	if err := db.Create(&approvedEdict).Error; err != nil {
+		t.Fatalf("create edict: %v", err)
+	}
+	sealer := storage.NewSealService(db)
+	if err := sealer.GrantSeal(approvedEdict.Key(), "ruler", "intent", nil); err != nil {
+		t.Fatalf("grant ruler intent: %v", err)
+	}
+
+	tool := RecordPrecedentTool{
+		Ctx: ToolContext{DB: db, Username: "testuser", Project: "testproject", MinisterID: "chancellor"},
+	}
+	_, err := tool.Call(context.Background(), `{"edict_id":100,"approved":true,"reasoning":"intent looks good","principle":"intent_review"}`)
+	if err != nil {
+		t.Fatalf("Call(intent_review): %v", err)
+	}
+	hasEarth, err := sealer.HasSeal(approvedEdict.Key(), "chancellor", "earth")
+	if err != nil {
+		t.Fatalf("HasSeal: %v", err)
+	}
+	if hasEarth {
+		t.Fatal("principle=intent_review must NOT grant (chancellor, earth) seal")
+	}
+
+	// Case 2: draft edict (even with default principle) must NOT get an earth seal.
+	draftEdict := storage.Edict{ID: 101, Username: "testuser", Project: "testproject", Intent: "draft"}
+	if err := db.Create(&draftEdict).Error; err != nil {
+		t.Fatalf("create draft edict: %v", err)
+	}
+	_, err = tool.Call(context.Background(), `{"edict_id":101,"approved":true,"reasoning":"looks good"}`)
+	if err != nil {
+		t.Fatalf("Call(draft): %v", err)
+	}
+	hasEarthDraft, err := sealer.HasSeal(draftEdict.Key(), "chancellor", "earth")
+	if err != nil {
+		t.Fatalf("HasSeal(draft): %v", err)
+	}
+	if hasEarthDraft {
+		t.Fatal("draft edict must NOT receive (chancellor, earth) seal from record_precedent")
+	}
+}

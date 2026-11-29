@@ -20,7 +20,9 @@ type RecordPrecedentTool struct {
 func (t RecordPrecedentTool) Name() string { return "record_precedent" }
 
 func (t RecordPrecedentTool) Description() string {
-	// TODO: make `principal` non optional and provide the list of principals
+	// principle stays optional (defaulting to "ethics_review") and open-ended
+	// so rituals and reviewers can pass specific labels (e.g. "intent_review")
+	// or free-form Imperial Code rules searchable via query_precedents (e1009).
 	return "Records an ethics review with reasoning. Input: JSON with 'edict_id', 'approved' (boolean), 'reasoning', and optional 'principle' (defaults to 'ethics_review')."
 }
 
@@ -96,11 +98,14 @@ func (t RecordPrecedentTool) Call(ctx context.Context, input string) (string, er
 		}
 	}
 
-	if params.Approved {
-		if err := grantChancellorSeal(t.Ctx.DB, key, "chancellor", storage.JSON{"reason": params.Reasoning}); err != nil {
-			// The precedent rows above are already committed; say so
-			// explicitly instead of implying total failure (e882).
-			return "", fmt.Errorf("precedent recorded but failed to grant seal: %w", err)
+	if params.Approved && params.Principle != "intent_review" {
+		derivedStatus, _ := storage.NewSealService(t.Ctx.DB).GetEdictStatus(key)
+		if derivedStatus != storage.EdictDraft {
+			if err := grantChancellorSeal(t.Ctx.DB, key, "chancellor", storage.JSON{"reason": params.Reasoning}); err != nil {
+				// The precedent rows above are already committed; say so
+				// explicitly instead of implying total failure (e882).
+				return "", fmt.Errorf("precedent recorded but failed to grant seal: %w", err)
+			}
 		}
 	}
 

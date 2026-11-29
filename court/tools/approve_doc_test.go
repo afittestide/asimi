@@ -117,14 +117,38 @@ func (r *reviewRequester) RequestZhengming(ctx context.Context, key storage.Edic
 	return "req-1", nil
 }
 
-// TestNewEdictLargePayloadUnchangedFallsThrough verifies that an unchanged
+func setupApprovedEdictCtx(t *testing.T) (ToolContext, uint) {
+	t.Helper()
+	db := setupSuggestEdictTestDB(t)
+	edict := storage.Edict{
+		ID:       1,
+		Username: "testuser",
+		Project:  "testproject",
+		Intent:   "existing intent",
+	}
+	if err := db.Create(&edict).Error; err != nil {
+		t.Fatalf("create edict: %v", err)
+	}
+	if err := storage.NewSealService(db).GrantSeal(edict.Key(), "ruler", "intent", nil); err != nil {
+		t.Fatalf("grant ruler intent seal: %v", err)
+	}
+	return ToolContext{
+		DB:         db,
+		Username:   "testuser",
+		Project:    "testproject",
+		MinisterID: "secretary",
+	}, edict.ID
+}
+
+// TestReplaceEdictLargePayloadUnchangedFallsThrough verifies that an unchanged
 // review still reaches the Ruler as a zhengming prompt: no phantom rejection,
 // no skipped review, and the tools three-way contract is unchanged.
-func TestNewEdictLargePayloadUnchangedFallsThrough(t *testing.T) {
+func TestReplaceEdictLargePayloadUnchangedFallsThrough(t *testing.T) {
 	body := strings.Repeat("evidence line\n", 50) // >500 chars
 	requester := &reviewRequester{}
-	tool := NewEdictTool{
-		Ctx:       testCtx(),
+	ctx, id := setupApprovedEdictCtx(t)
+	tool := ReplaceEdictTool{
+		Ctx:       ctx,
 		Requester: requester,
 		NotifyFn: func() func(any) {
 			return func(msg any) {
@@ -137,7 +161,7 @@ func TestNewEdictLargePayloadUnchangedFallsThrough(t *testing.T) {
 		},
 	}
 
-	input, _ := json.Marshal(map[string]any{"suggestion": body, "summary": "large suggestion"})
+	input, _ := json.Marshal(map[string]any{"edict_id": id, "suggestion": body, "summary": "large suggestion"})
 	result, err := tool.Call(context.Background(), string(input))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -156,13 +180,14 @@ func TestNewEdictLargePayloadUnchangedFallsThrough(t *testing.T) {
 	}
 }
 
-// TestNewEdictLargePayloadEditorFailure verifies a real editor failure is
+// TestReplaceEdictLargePayloadEditorFailure verifies a real editor failure is
 // surfaced as an error rather than being reported as a rejection.
-func TestNewEdictLargePayloadEditorFailure(t *testing.T) {
+func TestReplaceEdictLargePayloadEditorFailure(t *testing.T) {
 	body := strings.Repeat("evidence line\n", 50)
 	requester := &reviewRequester{}
-	tool := NewEdictTool{
-		Ctx:       testCtx(),
+	ctx, id := setupApprovedEdictCtx(t)
+	tool := ReplaceEdictTool{
+		Ctx:       ctx,
 		Requester: requester,
 		NotifyFn: func() func(any) {
 			return func(msg any) {
@@ -175,7 +200,7 @@ func TestNewEdictLargePayloadEditorFailure(t *testing.T) {
 		},
 	}
 
-	input, _ := json.Marshal(map[string]any{"suggestion": body, "summary": "large suggestion"})
+	input, _ := json.Marshal(map[string]any{"edict_id": id, "suggestion": body, "summary": "large suggestion"})
 	if _, err := tool.Call(context.Background(), string(input)); err == nil {
 		t.Fatal("expected editor failure to surface as an error")
 	}
@@ -184,15 +209,16 @@ func TestNewEdictLargePayloadEditorFailure(t *testing.T) {
 	}
 }
 
-// TestNewEdictLargePayloadModifiedBouncesBack verifies the ruler_modified
+// TestReplaceEdictLargePayloadModifiedBouncesBack verifies the ruler_modified
 // contract survives the refactor: an edited suggestion returns the diff and
 // never reaches zhengming.
-func TestNewEdictLargePayloadModifiedBouncesBack(t *testing.T) {
+func TestReplaceEdictLargePayloadModifiedBouncesBack(t *testing.T) {
 	original := strings.Repeat("original line\n", 50)
 	edited := strings.Repeat("edited line\n", 50)
 	requester := &reviewRequester{}
-	tool := NewEdictTool{
-		Ctx:       testCtx(),
+	ctx, id := setupApprovedEdictCtx(t)
+	tool := ReplaceEdictTool{
+		Ctx:       ctx,
 		Requester: requester,
 		NotifyFn: func() func(any) {
 			return func(msg any) {
@@ -205,7 +231,7 @@ func TestNewEdictLargePayloadModifiedBouncesBack(t *testing.T) {
 		},
 	}
 
-	input, _ := json.Marshal(map[string]any{"suggestion": original, "summary": "large suggestion"})
+	input, _ := json.Marshal(map[string]any{"edict_id": id, "suggestion": original, "summary": "large suggestion"})
 	result, err := tool.Call(context.Background(), string(input))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -232,15 +258,16 @@ func TestNewEdictLargePayloadModifiedBouncesBack(t *testing.T) {
 	}
 }
 
-// TestNewEdictLargePayloadDiscardStillReachesZhengming verifies a
+// TestReplaceEdictLargePayloadDiscardStillReachesZhengming verifies a
 // deliberate discard keeps its meaning: the review reports a rejection and
 // the tool's three-way branch is unchanged (it still falls through to
 // zhengming with the original text, and the Court records the Ruler's answer).
-func TestNewEdictLargePayloadDiscardStillReachesZhengming(t *testing.T) {
+func TestReplaceEdictLargePayloadDiscardStillReachesZhengming(t *testing.T) {
 	body := strings.Repeat("evidence line\n", 50)
 	requester := &reviewRequester{}
-	tool := NewEdictTool{
-		Ctx:       testCtx(),
+	ctx, id := setupApprovedEdictCtx(t)
+	tool := ReplaceEdictTool{
+		Ctx:       ctx,
 		Requester: requester,
 		NotifyFn: func() func(any) {
 			return func(msg any) {
@@ -253,7 +280,7 @@ func TestNewEdictLargePayloadDiscardStillReachesZhengming(t *testing.T) {
 		},
 	}
 
-	input, _ := json.Marshal(map[string]any{"suggestion": body, "summary": "large suggestion"})
+	input, _ := json.Marshal(map[string]any{"edict_id": id, "suggestion": body, "summary": "large suggestion"})
 	result, err := tool.Call(context.Background(), string(input))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

@@ -217,6 +217,8 @@ func TestRegisterBuiltinToolsIntentExecute(t *testing.T) {
 		Ctx:                testCtx(),
 		ZhengmingRequester: &mockRequester{},
 		NotifyFn:           func() func(any) { return nil },
+		DraftCreator:       &mockDraftCreator{},
+		DraftUpdater:       &mockDraftUpdater{},
 	})
 
 	// Sage: r--r--rwx — has intent Execute

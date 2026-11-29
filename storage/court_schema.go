@@ -301,6 +301,7 @@ const (
 	EventCourtReady        CourtEvent = "court_ready"
 	EventEdictAssigned     CourtEvent = "edict_assigned"
 	EventEdictCreated      CourtEvent = "edict_created"
+	EventEdictDrafted      CourtEvent = "edict_drafted"
 	EventForgeCommitted    CourtEvent = "forge_committed"
 	EventManifestCommitted CourtEvent = "manifest_committed"
 	EventManifestRejected  CourtEvent = "manifest_rejected"

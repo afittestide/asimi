@@ -140,7 +140,9 @@ func (t InvokeRitualTool) Name() string {
 }
 
 func (t InvokeRitualTool) Description() string {
-	//TODO: the tool needs to listen to this event and ???
+	// InvokeRitualTool is intentionally fire-and-forget: Call returns once
+	// EventRitualEnacted is published, and ritual_completed/ritual_failed are
+	// consumed by the TUI, headless runner, Tian ledger, and event-driven rituals.
 	return `Starts a ritual for an existing edict. Returns immediately with 'requested' status; the ritual runs asynchronously and completion is reported via events (ritual_completed, ritual_failed).`
 }
 

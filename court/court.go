@@ -138,6 +138,10 @@ type Court struct {
 	// the updated value without explicit propagation.
 	msgChan chan<- runners.Msg
 
+	// idAllocator, if set, allocates new edict IDs instead of local MAX(id)+1.
+	// Used as the seam for external multi-user ID allocators (GitHub Issues / Mandate).
+	idAllocator func() (uint, error)
+
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -428,7 +432,7 @@ func NewCourt(db *gorm.DB, cfg *config.CourtConfig, runner runners.Runner, logge
 							s.reportRefusedApproval(&req, key, "unknown", statusErr)
 						} else if status == storage.EdictCancelled || status == storage.EdictSealed {
 							s.reportRefusedApproval(&req, key, string(status), nil)
-						} else if err := s.setIntentFor(key, suggestion, issueRef); err != nil {
+						} else if err := s.setIntentFor(key, suggestion, "", issueRef); err != nil {
 							// A failed write is also visible, never silent.
 							s.reportFailedApproval(&req, key, err)
 						} else {
@@ -568,6 +572,8 @@ func (s *Court) buildToolRegistry() *tools.ToolRegistry {
 		// The Court implements tools.ZhengmingDisposer so a minister can close
 		// a superseded prompt without direct SQL (e1010).
 		ZhengmingDisposer: s,
+		DraftCreator:      s,
+		DraftUpdater:      s,
 		ProposalRegistry:  s.proposalRegistry,
 	}
 
@@ -1231,11 +1237,50 @@ func (s *Court) CourtEdictKey() storage.EdictKey {
 	return storage.EdictKey{ID: 0, Username: s.username, Project: s.config.Project}
 }
 
-// nextEdictID returns the next available edict ID (MAX+1).
-func (s *Court) nextEdictID() uint {
+// SetEdictIDAllocator installs a custom edict ID allocator (e.g. GitHub Issues
+// or Mandate server). Passing nil restores the default local MAX(id)+1 allocator.
+func (s *Court) SetEdictIDAllocator(fn func() (uint, error)) {
+	s.idAllocator = fn
+}
+
+// nextEdictID returns the next available edict ID, delegating to idAllocator
+// when configured or falling back to local MAX(id)+1.
+func (s *Court) nextEdictID() (uint, error) {
+	if s.idAllocator != nil {
+		return s.idAllocator()
+	}
 	var maxID uint
 	s.db.Model(&storage.Edict{}).Select("COALESCE(MAX(id), 0)").Scan(&maxID)
-	return maxID + 1
+	return maxID + 1, nil
+}
+
+// CreateDraftEdict creates a new draft edict (no ruler intent seal, so
+// GetEdictStatus derives EdictDraft) and publishes storage.EventEdictDrafted.
+// intent may be empty for title-first drafts; the drafting ritual authors or
+// reviews it through the Chancellor before presenting it to the Ruler.
+func (s *Court) CreateDraftEdict(summary, issueRef, intent, sessionID string) (*storage.Edict, error) {
+	id, err := s.nextEdictID()
+	if err != nil {
+		return nil, fmt.Errorf("allocate edict id: %w", err)
+	}
+	edict := storage.Edict{
+		ID:        id,
+		Username:  s.username,
+		Project:   s.config.Project,
+		Summary:   summary,
+		IssueRef:  issueRef,
+		Intent:    intent,
+		SessionID: sessionID,
+	}
+	if err := s.db.Create(&edict).Error; err != nil {
+		return nil, fmt.Errorf("failed to create draft edict: %w", err)
+	}
+	s.PublishEvent(edict.Key(), storage.EventEdictDrafted, storage.JSON{
+		"id":      edict.ID,
+		"summary": summary,
+		"intent":  intent,
+	})
+	return &edict, nil
 }
 
 // CreateEdict creates a new active edict record in the database and publishes storage.EventEdictCreated.
@@ -1267,8 +1312,12 @@ func (s *Court) CreateEdictSilent(issueRef, intent, sessionID string) (*storage.
 }
 
 func (s *Court) createEdict(issueRef, intent, sessionID string) (*storage.Edict, error) {
+	id, err := s.nextEdictID()
+	if err != nil {
+		return nil, fmt.Errorf("allocate edict id: %w", err)
+	}
 	edict := storage.Edict{
-		ID:        s.nextEdictID(),
+		ID:        id,
 		Username:  s.username,
 		Project:   s.config.Project,
 		IssueRef:  issueRef,
@@ -1375,7 +1424,7 @@ func (s *Court) AppendToIntent(edictID uint, clarification string) error {
 // guard), so nothing of value is lost (Ruler ruling zhengming
 // a5fde164a34e9840, 2026-11-18). Do not re-add archival "for safety".
 func (s *Court) SetIntent(edictID uint, intent string) error {
-	return s.setIntentFor(s.EdictKey(edictID), intent, "")
+	return s.setIntentFor(s.EdictKey(edictID), intent, "", "")
 }
 
 // SetIntentWithIssueRef replaces an edict's intent and, when issueRef is
@@ -1383,20 +1432,39 @@ func (s *Court) SetIntent(edictID uint, intent string) error {
 // The issue_ref write is merged into the same Update so intent and link move
 // atomically.
 func (s *Court) SetIntentWithIssueRef(edictID uint, intent, issueRef string) error {
-	return s.setIntentFor(s.EdictKey(edictID), intent, issueRef)
+	return s.setIntentFor(s.EdictKey(edictID), intent, "", issueRef)
+}
+
+// UpdateDraftEdict updates a draft edict's intent (and summary/issue_ref when
+// non-empty) in place, preserving hadRulerIntent == false and invalidating any
+// stale intent seals. Refuses non-draft targets so direct callers cannot bypass
+// Ruler Zhengming on approved, active, cancelled, or sealed edicts.
+func (s *Court) UpdateDraftEdict(edictID uint, intent, summary, issueRef string) error {
+	key := s.EdictKey(edictID)
+	status, err := s.GetSealService().GetEdictStatus(key)
+	if err != nil {
+		return fmt.Errorf("get edict status: %w", err)
+	}
+	if status != storage.EdictDraft {
+		return fmt.Errorf("cannot update edict %d as draft: status is %s", edictID, status)
+	}
+	return s.setIntentFor(key, intent, summary, issueRef)
 }
 
 // setIntentFor is the shared implementation of the Court-facing replace path.
-func (s *Court) setIntentFor(key storage.EdictKey, intent, issueRef string) error {
+func (s *Court) setIntentFor(key storage.EdictKey, intent, summary, issueRef string) error {
 	var edict storage.Edict
 	if err := s.db.Where("id = ? AND username = ? AND project = ?", key.ID, key.Username, key.Project).First(&edict).Error; err != nil {
 		return fmt.Errorf("get edict: %w", err)
 	}
 	updates := map[string]any{"intent": intent}
+	if summary != "" {
+		updates["summary"] = summary
+	}
 	if issueRef != "" {
 		updates["issue_ref"] = issueRef
 	}
-	if err := s.db.Model(&storage.Edict{}).Where("id = ?", edict.ID).Updates(updates).Error; err != nil {
+	if err := s.db.Model(&storage.Edict{}).Where("id = ? AND username = ? AND project = ?", key.ID, key.Username, key.Project).Updates(updates).Error; err != nil {
 		return fmt.Errorf("update edict intent: %w", err)
 	}
 
@@ -1425,7 +1493,7 @@ func (s *Court) appendToIntent(key storage.EdictKey, clarification string) error
 		return fmt.Errorf("get edict: %w", err)
 	}
 	updatedIntent := edict.Intent + "\n\n---\n**Clarification:**\n" + clarification
-	if err := s.db.Model(&storage.Edict{}).Where("id = ?", edict.ID).Update("intent", updatedIntent).Error; err != nil {
+	if err := s.db.Model(&storage.Edict{}).Where("id = ? AND username = ? AND project = ?", key.ID, key.Username, key.Project).Update("intent", updatedIntent).Error; err != nil {
 		return fmt.Errorf("update edict intent: %w", err)
 	}
 
@@ -2086,6 +2154,9 @@ func (s *Court) GrantRulerSeal(edictID uint, notes string) error {
 		return fmt.Errorf("seal service not available")
 	}
 	key := s.EdictKey(edictID)
+	if status, err := sealer.GetEdictStatus(key); err == nil && status == storage.EdictDraft {
+		return fmt.Errorf("cannot grant ruler earth seal on draft edict %d: intent not yet approved by ruler", edictID)
+	}
 	timestamp := time.Now().Format(time.RFC3339)
 	if err := sealer.GrantSeal(key, "ruler", "earth", storage.JSON{
 		"notes":     notes,
@@ -2138,6 +2209,9 @@ func (s *Court) SealEdict(edictID uint, notes string) error {
 		return fmt.Errorf("seal service not available")
 	}
 	key := s.EdictKey(edictID)
+	if status, err := sealer.GetEdictStatus(key); err == nil && status == storage.EdictDraft {
+		return fmt.Errorf("cannot grant ruler earth seal on draft edict %d: intent not yet approved by ruler", edictID)
+	}
 	timestamp := time.Now().Format(time.RFC3339)
 	if err := sealer.GrantSeal(key, "ruler", "earth", storage.JSON{
 		"notes":     notes,

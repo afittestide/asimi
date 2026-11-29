@@ -39,9 +39,11 @@ Ref: https://github.com/afittestide/asimi/issues/158
 ## v0.19.0
 
 ### Drafting ritual (rolled forward from v0.18.0)
-- Drafting ritual — mints its own edict at step 0, long-lived per-minister sessions,
-  serialized lings (e1009; the Ruler's mechanism and its four open forks are recorded
-  in `intent/letters/e940.md`, Letter 4)
+- [x] Drafting ritual (e1009) — draft edicts (`CreateDraftEdict`), `edict_drafted`
+  event, builtin `drafting` ritual (`drafting -> reviewing` through Chancellor before
+  Ruler intent approval), and draft guards on Earth rituals and seals. Long-lived
+  per-minister sessions and serialized lings remain follow-up work (see
+  `intent/letters/e940.md`, Letter 4).
 
 ### Software Factory sandbox
 - Upgrade the per-project sandbox to a software factory built on a common lean

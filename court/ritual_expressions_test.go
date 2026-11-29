@@ -1789,6 +1789,7 @@ func TestGetLings(t *testing.T) {
 	// Create edict
 	edict := &storage.Edict{SessionID: "test-session", Intent: "Test lings", Username: "testuser", Project: "testproject"}
 	require.NoError(t, db.Create(edict).Error)
+	require.NoError(t, storage.NewSealService(db).GrantSeal(edict.Key(), "ruler", "intent", nil))
 
 	// Create lings for the edict
 	lings := []storage.Ling{
@@ -1958,6 +1959,7 @@ func TestForkWithGiven_LoadsLingsBeforeFork(t *testing.T) {
 	// Create edict
 	edict := &storage.Edict{SessionID: "test-session", Intent: "Fork with lings test", Username: "testuser", Project: "testproject"}
 	require.NoError(t, db.Create(edict).Error)
+	require.NoError(t, storage.NewSealService(db).GrantSeal(edict.Key(), "ruler", "intent", nil))
 
 	// Create lings
 	require.NoError(t, db.Create(&storage.Ling{
@@ -3699,7 +3701,9 @@ func TestSealEdict_HandsLandingToRitual(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".agents", "worktrees", "e531"), 0o755))
 
 	db := setupCourtTestDB(t)
-	require.NoError(t, db.Create(&storage.Edict{ID: 531, Username: "u", Project: "p", Intent: "x"}).Error)
+	edict531 := storage.Edict{ID: 531, Username: "u", Project: "p", Intent: "x"}
+	require.NoError(t, db.Create(&edict531).Error)
+	require.NoError(t, storage.NewSealService(db).GrantSeal(edict531.Key(), "ruler", "intent", nil))
 
 	mock := &worktreeTestRunner{outputs: map[string]runners.Output{
 		"symbolic-ref": {Output: "origin/main\n", ExitCode: "0"},
@@ -3720,8 +3724,10 @@ func TestSealEdict_HandsLandingToRitual(t *testing.T) {
 	// flag — the ritual is the single path).
 	seals, err := s.GetEdictSeals(s.EdictKey(531))
 	require.NoError(t, err)
-	require.Len(t, seals, 1)
-	assert.Equal(t, "ruler", seals[0].MinisterID)
+	require.Len(t, seals, 2)
+	hasEarth, err := s.GetSealService().HasSeal(s.EdictKey(531), "ruler", "earth")
+	require.NoError(t, err)
+	assert.True(t, hasEarth)
 
 	var granted *Event
 	for {
@@ -4196,6 +4202,141 @@ func TestGetCourtStatus_PerRealmAndDerivedStatuses(t *testing.T) {
 	assert.False(t, hasSealed, "edict with (ruler, earth) must be excluded from open court status")
 }
 
+func TestRecordChancellorIntentSeal_AndGetEdictSummary(t *testing.T) {
+	db := setupCourtTestDB(t)
+	edict := storage.Edict{
+		ID:       88,
+		Username: "testuser",
+		Project:  "testproject",
+		Summary:  "Title-first draft",
+		Intent:   "",
+	}
+	require.NoError(t, db.Create(&edict).Error)
+
+	var emitted []struct {
+		ev      storage.CourtEvent
+		payload storage.JSON
+	}
+	runner := NewRitualRunner(NewRitualRegistry(), nil, func(key storage.EdictKey, ev storage.CourtEvent, payload storage.JSON) uint {
+		emitted = append(emitted, struct {
+			ev      storage.CourtEvent
+			payload storage.JSON
+		}{ev: ev, payload: payload})
+		return 0
+	}, db, nil, nil, repo.RepoInfo{})
+
+	// getEdict exposes summary in Data.
+	res, err := runner.getEdict(edict.Key())
+	require.NoError(t, err)
+	env, ok := res.(displayEnvelope)
+	require.True(t, ok)
+	dataMap, ok := env.Data.(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "Title-first draft", dataMap["summary"])
+
+	exec := &RitualExecution{RitualName: draftingRitual, EdictID: edict.ID, Username: edict.Username, Project: edict.Project}
+
+	// Without an approved edict-level precedent, record_chancellor_intent_seal fails.
+	err = runner.runThen(context.Background(), exec, "record_chancellor_intent_seal")
+	require.Error(t, err)
+
+	// A rejected edict-level precedent or a manifest-level approved precedent is NOT enough.
+	require.NoError(t, db.Create(&storage.CensorPrecedent{
+		PrecedentID:   "prec-88-rej",
+		EdictID:       edict.ID,
+		ManifestID:    "",
+		Principle:     "intent_review",
+		Ruling:        storage.PrecedentRejected,
+		Justification: "needs more detail",
+		CreatedAt:     time.Now().Add(-2 * time.Second),
+	}).Error)
+	require.NoError(t, db.Create(&storage.CensorPrecedent{
+		PrecedentID:   "prec-88-manifest",
+		EdictID:       edict.ID,
+		ManifestID:    "mf-1",
+		Principle:     "ethics_review",
+		Ruling:        storage.PrecedentApproved,
+		Justification: "manifest ok",
+		CreatedAt:     time.Now().Add(-1 * time.Second),
+	}).Error)
+	require.Error(t, runner.runThen(context.Background(), exec, "record_chancellor_intent_seal"))
+
+	// Earth seals are refused on a draft edict.
+	require.Error(t, runner.runThen(context.Background(), exec, "record_judge_seal"))
+	require.Error(t, runner.runThen(context.Background(), exec, "record_chancellor_seal"))
+
+	// Record an approved edict-level precedent, then record_chancellor_intent_seal succeeds.
+	// An approved edict-level precedent belonging to a DIFFERENT (username, project)
+	// with the same edict_id must NOT satisfy record_chancellor_intent_seal.
+	require.NoError(t, db.Create(&storage.CensorPrecedent{
+		PrecedentID:   "prec-88-other-proj",
+		EdictID:       edict.ID,
+		Username:      "otheruser",
+		Project:       "otherproject",
+		ManifestID:    "",
+		Principle:     "intent_review",
+		Ruling:        storage.PrecedentApproved,
+		Justification: "approved in another project",
+		CreatedAt:     time.Now().Add(time.Second),
+	}).Error)
+	require.Error(t, runner.runThen(context.Background(), exec, "record_chancellor_intent_seal"))
+
+	// Record an approved edict-level precedent for THIS (username, project),
+	// then record_chancellor_intent_seal succeeds.
+	tApproved := time.Now().Add(2 * time.Second)
+	require.NoError(t, db.Create(&storage.CensorPrecedent{
+		PrecedentID:   "prec-88",
+		EdictID:       edict.ID,
+		Username:      edict.Username,
+		Project:       edict.Project,
+		ManifestID:    "",
+		Principle:     "intent_review",
+		Ruling:        storage.PrecedentApproved,
+		Justification: "clear and complete",
+		CreatedAt:     tApproved,
+	}).Error)
+
+	require.NoError(t, runner.runThen(context.Background(), exec, "record_chancellor_intent_seal"))
+
+	hasIntent, err := storage.NewSealService(db).HasSeal(edict.Key(), "chancellor", "intent")
+	require.NoError(t, err)
+	assert.True(t, hasIntent)
+
+	require.Len(t, emitted, 1)
+	assert.Equal(t, storage.EventSealGranted, emitted[0].ev)
+	assert.Equal(t, "chancellor", emitted[0].payload["minister_id"])
+	assert.Equal(t, "intent", emitted[0].payload["realm"])
+
+	// A newer rejection in a DIFFERENT (username, project) must NOT block this project.
+	require.NoError(t, db.Create(&storage.CensorPrecedent{
+		PrecedentID:   "prec-88-other-proj-reject",
+		EdictID:       edict.ID,
+		Username:      "otheruser",
+		Project:       "otherproject",
+		ManifestID:    "",
+		Principle:     "intent_review",
+		Ruling:        storage.PrecedentRejected,
+		Justification: "rejected in another project",
+		CreatedAt:     tApproved.Add(time.Second),
+	}).Error)
+	require.NoError(t, runner.runThen(context.Background(), exec, "record_chancellor_intent_seal"))
+
+	// Latest-wins: a newer rejected edict-level precedent after an earlier
+	// approval must cause record_chancellor_intent_seal to fail.
+	require.NoError(t, db.Create(&storage.CensorPrecedent{
+		PrecedentID:   "prec-88-later-reject",
+		EdictID:       edict.ID,
+		Username:      edict.Username,
+		Project:       edict.Project,
+		ManifestID:    "",
+		Principle:     "intent_review",
+		Ruling:        storage.PrecedentRejected,
+		Justification: "found blocking issue on re-review",
+		CreatedAt:     tApproved.Add(2 * time.Second),
+	}).Error)
+	require.Error(t, runner.runThen(context.Background(), exec, "record_chancellor_intent_seal"))
+}
+
 type recordingRunner struct {
 	runners.Runner
 	mu       sync.Mutex
@@ -4394,6 +4535,7 @@ func TestMergeWorktree_CleanRootLandsNormally(t *testing.T) {
 	require.NoError(t, db.Create(&storage.Edict{
 		ID: ek.ID, Username: ek.Username, Project: ek.Project, Intent: "fix: guard merge-worktree on clean root",
 	}).Error)
+	require.NoError(t, storage.NewSealService(db).GrantSeal(ek, "ruler", "intent", nil))
 
 	registry := NewRitualRegistry()
 	rituals, err := LoadEmbeddedRituals()

@@ -167,6 +167,7 @@ func TestCastleSiege_WarTaskCarriesContext(t *testing.T) {
 	// Create an edict so the background "the edict details" step succeeds
 	edict := &storage.Edict{Intent: "Build a REST API for user management with CRUD endpoints"}
 	require.NoError(t, db.Create(edict).Error)
+	require.NoError(t, storage.NewSealService(db).GrantSeal(edict.Key(), "ruler", "intent", nil))
 
 	// Set up capturing strategist; other ministers are plain auto-completing
 	strat := &capturingMinister{

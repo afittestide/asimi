@@ -8320,3 +8320,119 @@ func TestCourt_MCPClassification_RetryOnConfigureModel(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "r--------", status[0].Tools[0].Permissions)
 }
+
+func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
+	db := setupCourtTestDB(t)
+	cfg := &config.CourtConfig{Project: "proj"}
+	s := NewCourt(db, cfg, nil, slog.Default())
+	s.username = "ruler"
+
+	var next uint = 500
+	s.SetEdictIDAllocator(func() (uint, error) {
+		next++
+		return next, nil
+	})
+
+	edict, err := s.CreateDraftEdict("My draft summary", "org/repo#12", "Draft intent body", "sess-1")
+	require.NoError(t, err)
+	assert.Equal(t, uint(501), edict.ID)
+	assert.Equal(t, "My draft summary", edict.Summary)
+	assert.Equal(t, "org/repo#12", edict.IssueRef)
+	assert.Equal(t, "Draft intent body", edict.Intent)
+	assert.Equal(t, "sess-1", edict.SessionID)
+
+	// Derived status must be EdictDraft (no ruler intent seal).
+	derived, err := s.GetSealService().GetEdictStatus(edict.Key())
+	require.NoError(t, err)
+	assert.Equal(t, storage.EdictDraft, derived)
+
+	// EventEdictDrafted must be published (never EventEdictCreated).
+	var events []storage.TianEvent
+	require.NoError(t, db.Where("edict_id = ?", edict.ID).Find(&events).Error)
+	require.Len(t, events, 1)
+	assert.Equal(t, storage.EventEdictDrafted, events[0].EventType)
+	assert.Equal(t, "My draft summary", events[0].Payload["summary"])
+	assert.Equal(t, "Draft intent body", events[0].Payload["intent"])
+
+	// Earth sealing must be refused on a draft edict.
+	assert.Error(t, s.GrantRulerSeal(edict.ID, "notes"))
+	assert.Error(t, s.SealEdict(edict.ID, "notes"))
+
+	// UpdateDraftEdict updates in place, preserves draft status, and invalidates stale intent seals.
+	require.NoError(t, s.GetSealService().GrantSeal(edict.Key(), "chancellor", "intent", nil))
+	require.NoError(t, s.UpdateDraftEdict(edict.ID, "Revised draft", "New summary", "org/repo#99"))
+
+	var reloaded storage.Edict
+	require.NoError(t, db.First(&reloaded, "id = ?", edict.ID).Error)
+	assert.Equal(t, "Revised draft", reloaded.Intent)
+	assert.Equal(t, "New summary", reloaded.Summary)
+	assert.Equal(t, "org/repo#99", reloaded.IssueRef)
+
+	derivedAfter, err := s.GetSealService().GetEdictStatus(edict.Key())
+	require.NoError(t, err)
+	assert.Equal(t, storage.EdictDraft, derivedAfter)
+
+	hasChanIntent, err := s.GetSealService().HasSeal(edict.Key(), "chancellor", "intent")
+	require.NoError(t, err)
+	assert.False(t, hasChanIntent, "stale chancellor intent seal must be invalidated on draft update")
+
+	// Allocator error path: returns error, inserts no edict, emits no event.
+	s.SetEdictIDAllocator(func() (uint, error) {
+		return 0, fmt.Errorf("allocator unavailable")
+	})
+	_, err = s.CreateDraftEdict("Should fail", "", "body", "sess-err")
+	require.Error(t, err)
+	var count int64
+	require.NoError(t, db.Model(&storage.Edict{}).Where("summary = ?", "Should fail").Count(&count).Error)
+	assert.Equal(t, int64(0), count)
+
+	// Passing nil restores the default local MAX(id)+1 allocator, and title-first
+	// drafts (empty intent) persist empty intent and publish EventEdictDrafted.
+	s.SetEdictIDAllocator(nil)
+	titleOnly, err := s.CreateDraftEdict("Title-first summary", "", "", "sess-2")
+	require.NoError(t, err)
+	assert.Equal(t, uint(502), titleOnly.ID)
+	assert.Equal(t, "", titleOnly.Intent)
+	derivedTitle, err := s.GetSealService().GetEdictStatus(titleOnly.Key())
+	require.NoError(t, err)
+	assert.Equal(t, storage.EdictDraft, derivedTitle)
+
+	var titleEvents []storage.TianEvent
+	require.NoError(t, db.Where("edict_id = ?", titleOnly.ID).Find(&titleEvents).Error)
+	require.Len(t, titleEvents, 1)
+	assert.Equal(t, storage.EventEdictDrafted, titleEvents[0].EventType)
+	assert.Equal(t, "Title-first summary", titleEvents[0].Payload["summary"])
+	assert.Equal(t, "", titleEvents[0].Payload["intent"])
+
+	// Cross-project isolation: projB must not be able to update or append to
+	// projA's draft even when referencing the same numeric edict ID.
+	sA := NewCourt(db, &config.CourtConfig{Project: "projA"}, nil, slog.Default())
+	sA.username = "ruler"
+	sA.SetEdictIDAllocator(func() (uint, error) { return 777, nil })
+
+	sB := NewCourt(db, &config.CourtConfig{Project: "projB"}, nil, slog.Default())
+	sB.username = "ruler"
+
+	draftA, err := sA.CreateDraftEdict("Summary A", "", "Intent A", "sess-a")
+	require.NoError(t, err)
+	assert.Equal(t, uint(777), draftA.ID)
+
+	require.Error(t, sB.UpdateDraftEdict(777, "Hijack B", "Hijack Summary", ""))
+	require.Error(t, sB.AppendToIntent(777, "Hijack clarification"))
+	var checkA storage.Edict
+	require.NoError(t, db.Where("id = ? AND username = ? AND project = ?", 777, "ruler", "projA").First(&checkA).Error)
+	assert.Equal(t, "Intent A", checkA.Intent, "projA edict must not be overwritten by projB")
+	assert.Equal(t, "Summary A", checkA.Summary)
+
+	require.NoError(t, sA.UpdateDraftEdict(777, "Updated A", "Updated Summary A", "org/a#1"))
+	require.NoError(t, sA.AppendToIntent(777, "Clarification A"))
+	require.NoError(t, db.Where("id = ? AND username = ? AND project = ?", 777, "ruler", "projA").First(&checkA).Error)
+	assert.Contains(t, checkA.Intent, "Updated A")
+	assert.Contains(t, checkA.Intent, "Clarification A")
+
+	// UpdateDraftEdict must refuse non-draft targets when called directly.
+	require.NoError(t, sA.GetSealService().GrantSeal(draftA.Key(), "ruler", "intent", nil))
+	err = sA.UpdateDraftEdict(777, "Bypass attempt", "", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "status is")
+}

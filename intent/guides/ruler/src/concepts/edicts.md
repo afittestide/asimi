@@ -15,27 +15,33 @@ seal.
 | **Summary** | A one-line title for the docket |
 | **Issue reference** | Optional link to a GitHub issue (`owner/repo#N`) |
 | **Session** | The conversation the edict was born in |
-| **Status** | Where it stands: `active`, `blocked`, `sealed`, or `cancelled` |
+| **Status** | Where it stands: `draft`, `intent-approved`, `active`, `blocked`, `sealed`, or `cancelled` |
 
-## The four statuses
+## The six statuses
 
-The court is honest about state, and an edict has exactly four legal states:
+The court is honest about state, and an edict has six derived states:
 
 | Status | Meaning |
 |--------|---------|
-| **`active`** | In flight — a ritual is running, or work waits to begin |
+| **`draft`** | New edict awaiting Chancellor intent review (`drafting` ritual) and Ruler `(ruler, intent)` approval |
+| **`intent-approved`** | Ruler granted `(ruler, intent)` seal; ready for an Earth ritual (`swift-strike`, `castle-siege`, etc.) |
+| **`active`** | In flight — an Earth ritual is running |
 | **`blocked`** | Halted — waiting on *you* (a pending Zhengming), or on a gate |
-| **`sealed`** | Crowned — the full seal chain was granted |
+| **`sealed`** | Crowned — the Ruler granted the `(ruler, earth)` seal |
 | **`cancelled`** | Abandoned before completion |
 
-Status is **derived** from the seals and zhengming records, not stored on the
-edict itself. An edict is `sealed` precisely because the seal chain is complete
-— see [The Seal Chain](../court/seal-chain.md).
+Status is **derived** from the seals, ritual executions, and zhengming records,
+not stored on the edict itself. New edicts created by `new_edict` start as
+`draft` and publish `edict_drafted`, triggering the `drafting` ritual. Earth
+rituals and Earth seals are guarded against `draft` edicts until the Ruler
+grants `(ruler, intent)`. `replace_edict` updates `draft` edicts directly in
+place, and routes Ruler Zhengming for `intent-approved`, `active`, or `blocked`
+edicts.
 
 > **A note on "phases."** You may see the sequence
-> `brewing → planning → forging → judging → reviewing` in older material. That
+> `drafting → planning → forging → judging → reviewing` in older material. That
 > is the *shape of a ritual's steps*, not an edict's status. The status you act
-> on is always one of the four above.
+> on is always one of the six above.
 
 ## The seal chain, at the edict level
 

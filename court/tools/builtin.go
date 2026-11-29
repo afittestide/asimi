@@ -50,6 +50,10 @@ type ToolRegistrationOpts struct {
 	// zhengming prompt on the Court's authority (e1010) instead of direct SQL.
 	ZhengmingDisposer ZhengmingDisposer
 
+	// DraftCreator and DraftUpdater back new_edict and draft-mode replace_edict.
+	DraftCreator DraftCreator
+	DraftUpdater DraftUpdater
+
 	// ProposalRegistry, when set alongside ZhengmingRequester, registers the
 	// general propose tool backed by registered ProposalHandlers.
 	ProposalRegistry *ProposalRegistry
@@ -131,16 +135,18 @@ func registerIntentTools(r *ToolRegistry, opts ToolRegistrationOpts) {
 	}
 	r.Register(ResolveIncidentTool{Ctx: opts.Ctx}, intentWrite)
 
-	if opts.ZhengmingRequester != nil && opts.NotifyFn != nil {
+	if opts.DraftCreator != nil {
 		r.Register(NewEdictTool{
-			Ctx:       opts.Ctx,
-			Requester: opts.ZhengmingRequester,
-			NotifyFn:  opts.NotifyFn,
+			Ctx:    opts.Ctx,
+			Drafts: opts.DraftCreator,
 		}, intentExec)
+	}
+	if opts.ZhengmingRequester != nil && opts.NotifyFn != nil {
 		r.Register(ReplaceEdictTool{
 			Ctx:       opts.Ctx,
 			Requester: opts.ZhengmingRequester,
 			NotifyFn:  opts.NotifyFn,
+			Drafts:    opts.DraftUpdater,
 		}, intentExec)
 	}
 	r.Register(RecordPrecedentTool{
