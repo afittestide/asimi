@@ -357,8 +357,8 @@ This is used when requirements are unclear and the minister needs guidance to pr
 ## Built-in Drafting Ritual & Draft Guard
 
 The built-in `drafting` ritual (`drafting -> reviewing`) is triggered automatically by `edict_drafted`.
-Populated drafts skip the `drafting` step and go straight to Chancellor `reviewing`, which records an `intent_review` precedent and grants the `(chancellor, intent)` seal before prompting the Ruler for `(ruler, intent)` approval.
-If the Chancellor rejects the draft, `on_failure: goto drafting` hands revision back to the Secretary via `replace_edict`.
+Populated drafts skip the `drafting` step and go straight to Chancellor `reviewing`, which records an `intent_review` precedent, grants the `(chancellor, intent)` seal, and runs `request ruler intent approval` — a Zhengming gate routed to the edict's `"e<N>"` tab displaying the full intent document with options to **Approve intent** (granting the `(ruler, intent)` seal), **Chat** (providing freeform revision feedback that loops back to `drafting`), or **Cancel edict**.
+If the Chancellor rejects the draft or the Ruler requests revisions via **Chat**, `on_failure: goto drafting` hands revision back to the Secretary via `replace_edict`.
 Title-first drafts (empty intent) run the `drafting` step first to author the intent.
 
 **Draft guard:** Earth rituals (`swift-strike`, `castle-siege`, `merge-worktree`, etc.) abort up front when invoked on a `draft` edict — only `drafting` (and read-only `print-edict`) may run before the Ruler grants the `(ruler, intent)` seal.

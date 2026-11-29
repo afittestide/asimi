@@ -6039,7 +6039,7 @@ func TestEventSealGranted_IntentRealm(t *testing.T) {
 		model.court = mock
 
 		eventMsg := court.EventNotificationMsg{
-			ChannelID: "secretary",
+			ChannelID: "e9",
 			EventType: storage.EventSealGranted,
 			EdictKey:  storage.EdictKey{ID: 9, Username: "test", Project: "test"},
 			Payload: map[string]interface{}{
@@ -6052,43 +6052,15 @@ func TestEventSealGranted_IntentRealm(t *testing.T) {
 		updated, ok := newModel.(TUIModel)
 		require.True(t, ok)
 
-		// Intent document should be displayed to the Ruler.
-		chat := updated.tabs.ChatByTab("secretary")
-		foundIntent := false
-		for _, m := range chat.Messages {
-			if strings.Contains(m.Content, "Build per-realm seal chain") {
-				foundIntent = true
-				break
-			}
-		}
-		assert.True(t, foundIntent, "TUI must present the edict's intent document to the Ruler")
-
-		// TUI must enter an interactive yes/no approval prompt so the Ruler can
-		// approve and grant the (ruler, intent) seal (not merely print a passive notice).
-		assert.True(t, updated.commandLine.IsInYesNoMode(),
-			"chancellor intent seal must prompt the Ruler for interactive approval to grant (ruler, intent) seal")
-		require.NotNil(t, updated.pendingIntentApproval)
-		assert.Equal(t, uint(9), updated.pendingIntentApproval.edictID)
-
-		// Answering yes grants the (ruler, intent) seal and clears pendingIntentApproval.
-		afterYes, cmd := updated.handleCustomMessages(yesNoResponseMsg{answer: true})
-		finalModel, ok := afterYes.(TUIModel)
-		require.True(t, ok)
-		assert.Nil(t, finalModel.pendingIntentApproval)
-		require.NotNil(t, cmd)
-		cmd()
-		assert.Equal(t, "ruler", mock.grantIntentSealCalls[9])
-
-		// Declining clears pendingIntentApproval without calling GrantIntentSeal.
-		mockNo := &mockCourtClient{}
-		updated.court = mockNo
-		updated.pendingIntentApproval = &pendingIntentApproval{edictID: 10}
-		afterNo, noCmd := updated.handleCustomMessages(yesNoResponseMsg{answer: false})
-		declinedModel, ok := afterNo.(TUIModel)
-		require.True(t, ok)
-		assert.Nil(t, declinedModel.pendingIntentApproval)
-		assert.Nil(t, noCmd)
-		assert.Empty(t, mockNo.grantIntentSealCalls)
+		// Chancellor intent seal must NOT enter YesNoMode (Ruler approval is
+		// now routed through Zhengming via request_ruler_intent_approval), and
+		// shows an info toast instead.
+		assert.False(t, updated.commandLine.IsInYesNoMode(),
+			"chancellor intent seal must not enter YesNoMode")
+		require.NotEmpty(t, updated.commandLine.toasts)
+		lastToast := updated.commandLine.toasts[len(updated.commandLine.toasts)-1]
+		assert.Equal(t, "info", lastToast.Type)
+		assert.Contains(t, lastToast.Message, "Chancellor sealed intent for edict 9")
 	})
 }
 
@@ -8369,7 +8341,7 @@ func TestZhengmingPendingMsg_ChannelFallsBackToMinister(t *testing.T) {
 
 	msg := court.ZhengmingPendingMsg{
 		RequestID:  "zhengming-fallback-chan",
-		ChannelID:  "e404", // no such tab
+		ChannelID:  "unknown-channel", // non-ritual missing channel
 		MinisterID: "judge",
 		Questions: storage.ZhengmingQuestions{
 			{Text: "Proceed?", Summary: "Proceed?", Options: []string{"Yes", "No"}},
@@ -8381,7 +8353,7 @@ func TestZhengmingPendingMsg_ChannelFallsBackToMinister(t *testing.T) {
 	require.True(t, ok)
 
 	require.Equal(t, "judge", updated.tabs.ActiveTab().Target,
-		"missing channel tab should fall back to the minister's tab")
+		"missing non-ritual channel tab should fall back to the minister's tab")
 }
 
 // TestZhengmingPendingMsg_SecondGateDoesNotEraseFirst is defect B's end-to-end
@@ -11681,4 +11653,232 @@ func TestHandleContinueCommand_IntentSealDoesNotBlock(t *testing.T) {
 
 	cmd := handleContinueCommand(model, []string{})
 	require.NotNil(t, cmd, "a (ruler, intent) seal must not block :continue")
+}
+
+func TestIntentApprovalZhengming_TUIRoutingScrollingAndConcurrency(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.tabs.SetSize(80, 15)
+
+	// Build a long intent body so scrolling has room to move.
+	var longLines []string
+	for i := 0; i < 60; i++ {
+		longLines = append(longLines, fmt.Sprintf("Intent line %02d: detailed requirement text", i))
+	}
+	fullIntent := "📜 Edict 42 intent ready for Ruler approval\n\n" + strings.Join(longLines, "\n")
+
+	msg1 := court.ZhengmingPendingMsg{
+		RequestID:  "zm-e42",
+		EdictKey:   storage.EdictKey{ID: 42, Username: "test", Project: "test"},
+		MinisterID: "chancellor",
+		ChannelID:  "e42",
+		Questions: storage.ZhengmingQuestions{{
+			Text:    fullIntent,
+			Summary: "Approve intent for edict 42: Feature X",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	}
+
+	// 1. Live ZhengmingPendingMsg opens & switches to tab "e42", renders full
+	// q.Text into that tab's chat viewport, and opens Answering mode.
+	m1, _ := model.handleCustomMessages(msg1)
+	updated, ok := m1.(TUIModel)
+	require.True(t, ok)
+
+	assert.Equal(t, "e42", updated.tabs.ActiveTab().Target, "must switch to e42 tab")
+	assert.Equal(t, "zm-e42", updated.prompt().ActiveAnsweringRequest())
+
+	chat42 := updated.tabs.ChatByTab("e42")
+	require.NotNil(t, chat42)
+	bodyCount := 0
+	for _, m := range chat42.Messages {
+		if strings.Contains(m.Content, "Intent line 00") {
+			bodyCount++
+		}
+	}
+	assert.Equal(t, 1, bodyCount, "full intent body must be rendered once into e42 chat")
+	require.Greater(t, chat42.Viewport.YOffset, 0, "long intent must overflow viewport so scrolling is observable")
+
+	// Re-delivering the same RequestID deduplicates the chat body.
+	m1Dup, _ := updated.handleCustomMessages(msg1)
+	updated = m1Dup.(TUIModel)
+	bodyCount = 0
+	for _, m := range chat42.Messages {
+		if strings.Contains(m.Content, "Intent line 00") {
+			bodyCount++
+		}
+	}
+	assert.Equal(t, 1, bodyCount, "re-delivery of same RequestID must not duplicate body")
+
+	// 2. Scrolling actually moves the chat viewport while Answering mode is open
+	// in both insert and vi normal mode, without dismissing Answering mode.
+	updated.Mode = "insert"
+	yBottom := chat42.Viewport.YOffset
+	res, _ := updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyPgUp})
+	updated = res.(TUIModel)
+	assert.Equal(t, "zm-e42", updated.prompt().ActiveAnsweringRequest(), "pgup must not dismiss Answering mode")
+	yAfterPgUp := chat42.Viewport.YOffset
+	assert.Less(t, yAfterPgUp, yBottom, "pgup must scroll the active chat viewport up")
+
+	res, _ = updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyPgDown})
+	updated = res.(TUIModel)
+	assert.Equal(t, "zm-e42", updated.prompt().ActiveAnsweringRequest(), "pgdown must not dismiss Answering mode")
+	assert.Greater(t, chat42.Viewport.YOffset, yAfterPgUp, "pgdown must scroll the active chat viewport down")
+
+	updated.Mode = "normal"
+	yBeforeCtrlU := chat42.Viewport.YOffset
+	res, _ = updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyCtrlU})
+	updated = res.(TUIModel)
+	assert.Equal(t, "zm-e42", updated.prompt().ActiveAnsweringRequest(), "ctrl+u in vi normal mode must not dismiss Answering mode")
+	yAfterCtrlU := chat42.Viewport.YOffset
+	assert.Less(t, yAfterCtrlU, yBeforeCtrlU, "ctrl+u in vi normal mode must scroll the chat viewport up")
+
+	res, _ = updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyCtrlD})
+	updated = res.(TUIModel)
+	assert.Equal(t, "zm-e42", updated.prompt().ActiveAnsweringRequest(), "ctrl+d in vi normal mode must not dismiss Answering mode")
+	assert.Greater(t, chat42.Viewport.YOffset, yAfterCtrlU, "ctrl+d in vi normal mode must scroll the chat viewport down")
+
+	// 3. Concurrent intent approval for a second edict lands on its own "e43" tab
+	// without overwriting e42's PromptComponent.
+	msg2 := court.ZhengmingPendingMsg{
+		RequestID:  "zm-e43",
+		EdictKey:   storage.EdictKey{ID: 43, Username: "test", Project: "test"},
+		MinisterID: "chancellor",
+		ChannelID:  "e43",
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "📜 Edict 43 intent ready for Ruler approval\n\nSecond edict intent",
+			Summary: "Approve intent for edict 43: Feature Y",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	}
+	m2, _ := updated.handleCustomMessages(msg2)
+	updated = m2.(TUIModel)
+	assert.Equal(t, "e43", updated.tabs.ActiveTab().Target)
+	assert.Equal(t, "zm-e43", updated.prompt().ActiveAnsweringRequest())
+
+	// Switch back to e42 — its Answering prompt is still intact.
+	updated.tabs.SwitchToTarget("e42")
+	assert.Equal(t, "zm-e42", updated.prompt().ActiveAnsweringRequest())
+
+	// 4. Reopening a persisted intent-approval gate from :gates with a non-ritual
+	// ChannelID routes to tab "e44", renders the full body, opens Answering mode,
+	// deduplicates on repeat selection, and leaves stored.SessionID untouched.
+	stored44 := &storage.Zhengming{
+		RequestID:  "zm-e44",
+		EdictID:    44,
+		Username:   "test",
+		Project:    "test",
+		MinisterID: "chancellor",
+		SessionID:  "sess-orig-44",
+		Status:     storage.ZhengmingPending,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "📜 Edict 44 intent ready for Ruler approval\n\nFull gate intent 44",
+			Summary: "Approve intent for edict 44: Gate reopen",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	}
+	updated.court = &mockCourtClient{
+		getZhengmingFn: func(id string) (*storage.Zhengming, error) {
+			require.Equal(t, "zm-e44", id)
+			return stored44, nil
+		},
+	}
+	mGate, _ := updated.handleCustomMessages(gateSelectedMsg{gate: GateItem{
+		RequestID:  "zm-e44",
+		ChannelID:  "chancellor",
+		MinisterID: "chancellor",
+	}})
+	updated = mGate.(TUIModel)
+	assert.Equal(t, "e44", updated.tabs.ActiveTab().Target, ":gates selection for intent approval must route to e44")
+	assert.Equal(t, "zm-e44", updated.prompt().ActiveAnsweringRequest())
+	assert.Equal(t, "sess-orig-44", stored44.SessionID, ":gates routing must not mutate req.SessionID")
+	chat44 := updated.tabs.ChatByTab("e44")
+	require.NotNil(t, chat44)
+	count44 := 0
+	for _, m := range chat44.Messages {
+		if strings.Contains(m.Content, "Full gate intent 44") {
+			count44++
+		}
+	}
+	assert.Equal(t, 1, count44, ":gates reopen must render full intent body once in e44 chat")
+
+	mGateDup, _ := updated.handleCustomMessages(gateSelectedMsg{gate: GateItem{
+		RequestID:  "zm-e44",
+		ChannelID:  "chancellor",
+		MinisterID: "chancellor",
+	}})
+	updated = mGateDup.(TUIModel)
+	count44 = 0
+	for _, m := range chat44.Messages {
+		if strings.Contains(m.Content, "Full gate intent 44") {
+			count44++
+		}
+	}
+	assert.Equal(t, 1, count44, "repeat :gates selection must deduplicate full intent body")
+}
+
+func TestIntentApprovalZhengming_DismissesWelcomeAndKeepsFocusOnKeypress(t *testing.T) {
+	model := newTestModel(t)
+	require.True(t, model.tabs.IsWelcome(), "fresh model must start on Welcome screen")
+
+	msg := court.ZhengmingPendingMsg{
+		RequestID:  "zm-reconnect-42",
+		EdictKey:   storage.EdictKey{ID: 42, Username: "test", Project: "test"},
+		MinisterID: "chancellor",
+		ChannelID:  "e42",
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "📜 Edict 42 intent ready for Ruler approval\n\nReconnected full intent body",
+			Summary: "Approve intent for edict 42",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	}
+
+	m1, _ := model.handleCustomMessages(msg)
+	updated, ok := m1.(TUIModel)
+	require.True(t, ok)
+
+	assert.False(t, updated.tabs.IsWelcome(), "ZhengmingPendingMsg must dismiss Welcome screen")
+	assert.Equal(t, "e42", updated.tabs.ActiveTab().Target, "must focus e42 tab")
+	assert.Equal(t, "zm-reconnect-42", updated.prompt().ActiveAnsweringRequest())
+
+	chat42 := updated.tabs.ChatByTab("e42")
+	require.NotNil(t, chat42)
+	found := false
+	for _, m := range chat42.Messages {
+		if strings.Contains(m.Content, "Reconnected full intent body") {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "full intent body must be rendered into e42 chat")
+
+	// Subsequent keypress must stay on e42 instead of jumping to tab 0.
+	m2, _ := updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyPgUp})
+	afterKey := m2.(TUIModel)
+	assert.Equal(t, "e42", afterKey.tabs.ActiveTab().Target, "first keypress must stay on e42 tab")
+	assert.Equal(t, "zm-reconnect-42", afterKey.prompt().ActiveAnsweringRequest())
+
+	// Closing e42 and re-presenting the same gate must recreate e42 and
+	// re-render the full intent body into the fresh chat viewport.
+	require.NoError(t, afterKey.tabs.Close())
+	require.Nil(t, afterKey.tabs.TabByTarget("e42"))
+	m3, _ := afterKey.handleCustomMessages(msg)
+	reopened := m3.(TUIModel)
+	assert.Equal(t, "e42", reopened.tabs.ActiveTab().Target)
+	chat42Reopened := reopened.tabs.ChatByTab("e42")
+	require.NotNil(t, chat42Reopened)
+	reopenedFound := false
+	for _, m := range chat42Reopened.Messages {
+		if strings.Contains(m.Content, "Reconnected full intent body") {
+			reopenedFound = true
+			break
+		}
+	}
+	assert.True(t, reopenedFound, "reopening a closed ritual tab must re-render the full intent body")
+
+	// Retiring the answered gate must clean up renderedZhengmingBodies.
+	require.True(t, reopened.renderedZhengmingBodies["zm-reconnect-42"])
+	reopened.retireAnsweredGate("zm-reconnect-42")
+	assert.False(t, reopened.renderedZhengmingBodies["zm-reconnect-42"],
+		"retireAnsweredGate must delete requestID from renderedZhengmingBodies")
 }

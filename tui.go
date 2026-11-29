@@ -106,9 +106,8 @@ type TUIModel struct {
 	// Ritual enactment confirmation state
 	pendingRitualEnact *pendingRitualEnact
 	// Seal override confirmation state
-	pendingSealOverride   *pendingSealOverride
-	pendingIntentApproval *pendingIntentApproval
-	pendingEdictCancel    *pendingEdictCancel
+	pendingSealOverride *pendingSealOverride
+	pendingEdictCancel  *pendingEdictCancel
 	// Onboarding model selection confirmation state
 	pendingOnboarding bool
 	// pendingIsolatedHostApproval is set when the YESNO asks the Ruler to
@@ -126,6 +125,9 @@ type TUIModel struct {
 	// a zhengming prompt. The next submitted prompt is delivered as the
 	// zhengming answer to this request instead of starting a new turn.
 	pendingZhengmingChatRequestID string
+	// renderedZhengmingBodies tracks request IDs whose full question text has
+	// already been appended to the routed tab's chat viewport.
+	renderedZhengmingBodies map[string]bool
 	// pendingZhengmingByChannel maps a zhengming request's routing channel
 	// (e.g. a ritual tab "e892") to the request IDs awaiting an answer on it.
 	// It is a list, not a single ID: a second request on the same channel must
@@ -311,11 +313,6 @@ type pendingRitualEnact struct {
 type pendingSealOverride struct {
 	edictID uint
 	notes   string
-}
-
-// pendingIntentApproval tracks state when waiting for Ruler confirmation to approve an edict's intent
-type pendingIntentApproval struct {
-	edictID uint
 }
 
 // pendingEdictCancel tracks state when waiting for Ruler confirmation to cancel an edict
@@ -1095,6 +1092,28 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "shift+tab":
 			m.tabs.PrevTab()
 			return m, nil
+		}
+	}
+
+	// Allow scrolling the active chat viewport while Answering mode is open
+	// (including in vi normal mode) so the Ruler can read long edict intents
+	// without leaving or dismissing the Zhengming prompt.
+	if m.prompt().ActiveAnsweringRequest() != "" {
+		if chat := m.tabs.Content().Chat; chat != nil {
+			switch keyStr {
+			case "pgup":
+				chat.ScrollPageUp()
+				return m, nil
+			case "pgdown":
+				chat.ScrollPageDown()
+				return m, nil
+			case "ctrl+u":
+				chat.ScrollHalfPageUp()
+				return m, nil
+			case "ctrl+d":
+				chat.ScrollHalfPageDown()
+				return m, nil
+			}
 		}
 	}
 
@@ -1920,6 +1939,7 @@ func (m *TUIModel) retireAnsweredGate(requestID string) {
 		}
 	}
 	m.clearPendingZhengmingByRequest(requestID)
+	delete(m.renderedZhengmingBodies, requestID)
 }
 
 // friendlyConnError converts a raw RPC connection error string into a
@@ -3155,35 +3175,11 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 					)
 					return m, nil
 				}
-				if minister == "chancellor" && m.court != nil {
-					if seals, err := m.court.GetEdictSeals(msg.EdictKey); err == nil {
-						var hasChancellorIntent, hasRulerIntent bool
-						for _, s := range seals {
-							if s.StaleAt != nil || s.Realm != "intent" {
-								continue
-							}
-							if s.MinisterID == "chancellor" {
-								hasChancellorIntent = true
-							}
-							if s.MinisterID == "ruler" {
-								hasRulerIntent = true
-							}
-						}
-						if hasChancellorIntent && !hasRulerIntent {
-							var intentText string
-							if edict, err := m.court.GetEdict(msg.EdictKey.ID); err == nil && edict != nil {
-								intentText = edict.Intent
-							}
-							prompt := fmt.Sprintf("📜 Edict %d intent ready for Ruler approval", msg.EdictKey.ID)
-							if intentText != "" {
-								prompt += "\n\n" + intentText
-							}
-							chat.AddToRawHistory("CONTEXT", prompt)
-							chat.AddMessage(prompt)
-							m.pendingIntentApproval = &pendingIntentApproval{edictID: msg.EdictKey.ID}
-							return m, m.enterYesNoOrAuto(fmt.Sprintf("Approve intent for edict %d?", msg.EdictKey.ID), false)
-						}
-					}
+				if minister == "chancellor" {
+					m.commandLine.AddToast(
+						fmt.Sprintf("%s Chancellor sealed intent for edict %d", sealPrefix, msg.EdictKey.ID),
+						"info", 4*time.Second,
+					)
 				}
 				return m, nil
 			}
@@ -3314,24 +3310,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case court.ZhengmingPendingMsg:
-		// A zhengming halts the court — route to the tab the question
-		// belongs to. Ritual work routes by channel ("e<N>") first, then
-		// falls back to the minister's own tab, else the active tab stays.
-		target := m.tabs.SwitchToZhengmingTarget(msg.ChannelID, msg.MinisterID)
-		if target != "" {
-			if chat := m.tabs.ChatByTab(target); chat != nil {
-				chat.ScrollToBottom()
-			}
-		}
-		// Record the request against the tab it was routed to, whatever its
-		// kind, so a typed reply is delivered as the answer instead of being
-		// treated as a ritual interjection (which would pause/abort the step).
-		// The map is keyed by tab target, so recording non-ritual tabs too is
-		// what lets an ask_ruler gate on a minister tab stay answerable.
-		if target != "" {
-			m.setPendingZhengming(target, msg.RequestID)
-		}
-		m.prompt().HandleZhengmingPending(msg)
+		presentZhengmingDialog(&m, msg)
 		if n := m.prompt().PendingAnsweringCount(); n > 0 && m.commandLine != nil {
 			m.commandLine.AddToast(
 				fmt.Sprintf("%d more Ruler request(s) awaiting an answer (ctrl+n/ctrl+p to switch, :gates to list)", n),
@@ -3557,16 +3536,6 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, enactRitualForEdict(&m, edictID, "swift-strike")
 			}
 			// No explicit "declined" message needed; the 📜 notification already shows
-			return m, nil
-		}
-
-		// Check if this is a response to an intent approval prompt
-		if m.pendingIntentApproval != nil {
-			edictID := m.pendingIntentApproval.edictID
-			m.pendingIntentApproval = nil
-			if msg.answer {
-				return m, grantIntentSealCmd(&m, edictID)
-			}
 			return m, nil
 		}
 
@@ -5006,11 +4975,15 @@ func openGateAnswering(m *TUIModel, gate GateItem) tea.Cmd {
 		return handleGatesCommand(m, nil)
 	}
 
+	channelID := gate.ChannelID
+	if !isRitualChannel(channelID) && court.IsIntentApprovalRequest(req) && req.EdictID > 0 {
+		channelID = fmt.Sprintf("e%d", req.EdictID)
+	}
 	msg := court.ZhengmingPendingMsg{
 		RequestID:  req.RequestID,
 		EdictKey:   storage.EdictKey{ID: req.EdictID, Username: req.Username, Project: req.Project},
 		MinisterID: req.MinisterID,
-		ChannelID:  gate.ChannelID,
+		ChannelID:  channelID,
 		Questions:  req.Questions,
 		Priority:   req.Priority,
 	}
@@ -5021,18 +4994,52 @@ func openGateAnswering(m *TUIModel, gate GateItem) tea.Cmd {
 	return deliverGateDialog(m, msg)
 }
 
-// deliverGateDialog routes a gate dialog to its tab and marks the request as
-// pending there, the same two steps the ZhengmingPendingMsg handler performs
-// for a native dialog.
-func deliverGateDialog(m *TUIModel, msg court.ZhengmingPendingMsg) tea.Cmd {
+// presentZhengmingDialog opens/switches to the routed tab, renders each
+// question's full body text into that tab's chat viewport (deduplicated per
+// RequestID) when a concise Summary is shown in the prompt, records the
+// pending request on the tab, and opens Answering mode.
+func presentZhengmingDialog(m *TUIModel, msg court.ZhengmingPendingMsg) {
+	if m.tabs.IsWelcome() {
+		m.tabs.DismissWelcome()
+	}
+	createdTab := false
+	if isRitualChannel(msg.ChannelID) && m.tabs.TabByTarget(msg.ChannelID) == nil {
+		m.addTab(ritualTabLabel(msg.ChannelID), "ritual", msg.ChannelID, nil)
+		createdTab = true
+	}
 	target := m.tabs.SwitchToZhengmingTarget(msg.ChannelID, msg.MinisterID)
+	var chat *ChatComponent
+	if target != "" {
+		chat = m.tabs.ChatByTab(target)
+	} else {
+		chat = m.tabs.Content().Chat
+	}
+	if chat != nil {
+		if m.renderedZhengmingBodies == nil {
+			m.renderedZhengmingBodies = make(map[string]bool)
+		}
+		if createdTab || !m.renderedZhengmingBodies[msg.RequestID] {
+			m.renderedZhengmingBodies[msg.RequestID] = true
+			for _, q := range msg.Questions {
+				if q.Summary != "" && q.Text != "" && q.Text != q.Summary {
+					chat.AddToRawHistory("CONTEXT", q.Text)
+					chat.AddMessage(q.Text)
+				}
+			}
+		}
+		chat.ScrollToBottom()
+	}
 	if target != "" {
 		m.setPendingZhengming(target, msg.RequestID)
-		if chat := m.tabs.ChatByTab(target); chat != nil {
-			chat.ScrollToBottom()
-		}
 	}
 	m.prompt().HandleZhengmingPending(msg)
+}
+
+// deliverGateDialog routes a gate dialog to its tab and marks the request as
+// pending there, the same steps the ZhengmingPendingMsg handler performs
+// for a native dialog.
+func deliverGateDialog(m *TUIModel, msg court.ZhengmingPendingMsg) tea.Cmd {
+	presentZhengmingDialog(m, msg)
 	return nil
 }
 

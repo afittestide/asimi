@@ -402,6 +402,41 @@ func NewCourt(db *gorm.DB, cfg *config.CourtConfig, runner runners.Runner, logge
 			}
 		}
 
+		// 1b. Post-restart fallback for persisted intent-approval gates (no live waiter)
+		if requestID != "" {
+			var req storage.Zhengming
+			if err := s.db.First(&req, "request_id = ?", requestID).Error; err == nil && IsIntentApprovalRequest(&req) && req.EdictID > 0 {
+				edictKey := storage.EdictKey{ID: req.EdictID, Username: req.Username, Project: req.Project}
+				switch answer {
+				case tools.AnswerApproveIntent:
+					status, statusErr := s.GetSealService().GetEdictStatus(edictKey)
+					if statusErr == nil && status != storage.EdictCancelled && status != storage.EdictSealed {
+						if err := s.GrantIntentSeal(req.EdictID, "ruler", nil); err != nil {
+							s.logger.Warn("failed to grant ruler intent seal from persisted zhengming",
+								"edict_id", req.EdictID, "request_id", requestID, "error", err)
+						}
+					}
+					return
+				case tools.AnswerCancelEdict:
+					if err := s.CancelEdict(req.EdictID); err != nil {
+						s.logger.Warn("failed to cancel edict from persisted intent-approval zhengming",
+							"edict_id", req.EdictID, "request_id", requestID, "error", err)
+					} else {
+						s.ritualGuard.PublishEvent(edictKey, storage.EventEdictCancelled, storage.JSON{})
+					}
+					return
+				case tools.AnswerChat:
+					s.logger.Info("persisted intent-approval zhengming dismissed",
+						"edict_id", req.EdictID, "request_id", requestID)
+					return
+				default:
+					s.logger.Info("persisted intent-approval zhengming received revision feedback without live waiter",
+						"edict_id", req.EdictID, "request_id", requestID, "feedback", answer)
+					return
+				}
+			}
+		}
+
 		// 2. Handle "Approve edict" for suggestion-based edict creation or replacement
 		if answer == tools.AnswerApproveEdict {
 			var req storage.Zhengming
@@ -2266,6 +2301,12 @@ func (s *Court) RunShellCommand(ctx context.Context, input runners.Input) (runne
 		return runners.Output{}, fmt.Errorf("runner not initialized")
 	}
 	return s.runner.Run(ctx, input)
+}
+
+// IsIntentApprovalRequest reports whether a zhengming request is an intent
+// approval gate raised by the drafting ritual.
+func IsIntentApprovalRequest(req *storage.Zhengming) bool {
+	return req != nil && len(req.Questions) > 0 && len(req.Questions[0].Options) > 0 && req.Questions[0].Options[0] == tools.AnswerApproveIntent
 }
 
 // isEdictSuggestionRequest reports whether a zhengming request is an edict

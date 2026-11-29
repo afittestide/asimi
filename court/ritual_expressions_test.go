@@ -4575,3 +4575,119 @@ func TestMergeWorktree_CleanRootLandsNormally(t *testing.T) {
 	branches := strings.TrimSpace(gitOutput(t, dir, "branch", "--list", worktree.Branch(1120)))
 	assert.Empty(t, branches, "edict branch must be deleted after clean landing")
 }
+
+func TestRequestRulerIntentApproval_Outcomes(t *testing.T) {
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Seal{}, &storage.Zhengming{}, &storage.TianEvent{}))
+
+	registry := NewRitualRegistry()
+	runner := NewRitualRunner(registry, nil, nil, db, nil, slog.Default(), repo.RepoInfo{})
+	key := storage.EdictKey{ID: 410, Username: "testuser", Project: "testproject"}
+	exec := &RitualExecution{
+		ID:         "exec-410",
+		RitualName: "drafting",
+		EdictID:    key.ID,
+		Username:   key.Username,
+		Project:    key.Project,
+		Data:       storage.JSON{},
+	}
+
+	entry, err := runner.resolveStepDef("request ruler intent approval")
+	require.NoError(t, err)
+
+	// Nil requestZhengming returns an error.
+	err = runner.runThenStep(context.Background(), exec, entry)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requestZhengming not configured")
+
+	// Empty intent returns an error.
+	emptyEdict := storage.Edict{ID: 410, Username: "testuser", Project: "testproject", Summary: "Empty", Intent: ""}
+	require.NoError(t, db.Create(&emptyEdict).Error)
+	var capturedChannel string
+	var capturedQuestions storage.ZhengmingQuestions
+	var capturedPriority storage.ZhengmingPriority
+	var capturedCaller string
+	type emittedEvent struct {
+		key     storage.EdictKey
+		evType  storage.CourtEvent
+		payload storage.JSON
+	}
+	var events []emittedEvent
+	runner.publishEvent = func(k storage.EdictKey, eventType storage.CourtEvent, payload storage.JSON) uint {
+		events = append(events, emittedEvent{key: k, evType: eventType, payload: payload})
+		return uint(len(events))
+	}
+	runner.requestZhengming = func(ctx context.Context, k storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+		capturedChannel, _ = ctx.Value(tools.ChannelIDKey{}).(string)
+		capturedQuestions = questions
+		capturedPriority = priority
+		capturedCaller = callerMinisterID
+		return "zm-410", nil
+	}
+	err = runner.runThenStep(context.Background(), exec, entry)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty intent")
+
+	// Populate intent.
+	require.NoError(t, db.Model(&storage.Edict{}).Where("id = ?", 410).Update("intent", "Full intent body").Error)
+
+	// 1. Freeform revision feedback returns ErrRulerRevisionRequested.
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		return "Please add rollback steps", nil
+	}
+	err = runner.runThenStep(context.Background(), exec, entry)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrRulerRevisionRequested)
+	assert.Contains(t, err.Error(), "Please add rollback steps")
+	assert.Equal(t, "e410", capturedChannel, "ChannelIDKey must be set to exec.ChannelID()")
+	assert.Equal(t, storage.PriorityNormal, capturedPriority)
+	assert.Equal(t, "chancellor", capturedCaller)
+	assert.Equal(t, "zm-410", exec.Data["pending_zhengming"])
+	require.Len(t, capturedQuestions, 1)
+	assert.Contains(t, capturedQuestions[0].Text, "Full intent body")
+	assert.Equal(t, "Approve intent for edict 410: Empty", capturedQuestions[0].Summary)
+	assert.Equal(t, []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}, capturedQuestions[0].Options)
+
+	// 2. Esc dismissal (AnswerChat) leaves edict in draft untouched.
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		return tools.AnswerChat, nil
+	}
+	require.NoError(t, runner.runThenStep(context.Background(), exec, entry))
+	hasSeal, err := storage.NewSealService(db).HasSeal(key, "ruler", "intent")
+	require.NoError(t, err)
+	assert.False(t, hasSeal)
+
+	// 3. Approve intent grants (ruler, intent) seal and emits EventSealGranted.
+	// Also test empty Summary formatting ("Approve intent for edict 410" without ": ").
+	require.NoError(t, db.Model(&storage.Edict{}).Where("id = ?", 410).Update("summary", "").Error)
+	events = nil
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		return tools.AnswerApproveIntent, nil
+	}
+	require.NoError(t, runner.runThenStep(context.Background(), exec, entry))
+	assert.Equal(t, "Approve intent for edict 410", capturedQuestions[0].Summary)
+	hasSeal, err = storage.NewSealService(db).HasSeal(key, "ruler", "intent")
+	require.NoError(t, err)
+	assert.True(t, hasSeal)
+	require.Len(t, events, 1)
+	assert.Equal(t, storage.EventSealGranted, events[0].evType)
+	assert.Equal(t, "ruler", events[0].payload["minister_id"])
+	assert.Equal(t, "intent", events[0].payload["realm"])
+
+	// 4. Cancel edict sets cancelled_at and emits EventEdictCancelled without error.
+	cancelEdict := storage.Edict{ID: 411, Username: "testuser", Project: "testproject", Summary: "Cancel me", Intent: "Draft to cancel"}
+	require.NoError(t, db.Create(&cancelEdict).Error)
+	execCancel := &RitualExecution{
+		ID: "exec-411", RitualName: "drafting", EdictID: 411, Username: "testuser", Project: "testproject", Data: storage.JSON{},
+	}
+	events = nil
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		return tools.AnswerCancelEdict, nil
+	}
+	require.NoError(t, runner.runThenStep(context.Background(), execCancel, entry))
+	var reloaded storage.Edict
+	require.NoError(t, db.Where("id = ?", 411).First(&reloaded).Error)
+	assert.NotNil(t, reloaded.CancelledAt)
+	require.Len(t, events, 1)
+	assert.Equal(t, storage.EventEdictCancelled, events[0].evType)
+}

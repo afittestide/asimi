@@ -146,9 +146,10 @@ func (s *Court) TakeSnapshot() Snapshot {
 				CreatedAt:  z.CreatedAt,
 				TimeoutAt:  z.TimeoutAt,
 			}
-			// The same two authoritative signals zhengmingBlocksAscent uses:
-			// a live waiter, or a live ritual for the request's edict. A row
-			// with neither is an orphan no answer can reach.
+			// The same three authoritative signals zhengmingBlocksAscent uses:
+			// a live waiter, a live ritual for the request's edict, or a
+			// persisted intent-approval gate for a draft edict. A row with
+			// none of these is an orphan no answer can reach.
 			entry.Stale = !s.zhengmingBlocksAscent(&z)
 			snap.Zhengming = append(snap.Zhengming, entry)
 		}

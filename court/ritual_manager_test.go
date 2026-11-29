@@ -17,6 +17,7 @@ import (
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/internal/worktree"
+	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3040,6 +3041,12 @@ func TestEventEdictDraftedTriggersDraftingRitual(t *testing.T) {
 	rg := NewRitualGuard(RitualGuardOpts{
 		Base:        base,
 		GetMinister: func(id string) Minister { return ministers[id] },
+		RequestZhengming: func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+			return fmt.Sprintf("zm-%d", key.ID), nil
+		},
+		WaitForZhengming: func(ctx context.Context, requestID string) (string, error) {
+			return tools.AnswerApproveIntent, nil
+		},
 	})
 	builtins, err := LoadEmbeddedRituals()
 	require.NoError(t, err)

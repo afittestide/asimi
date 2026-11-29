@@ -21,6 +21,8 @@ import (
 // User-visible options
 const (
 	AnswerApproveEdict      = "Approve edict"
+	AnswerApproveIntent     = "Approve intent"
+	AnswerCancelEdict       = "Cancel edict"
 	AnswerReject            = "Reject"
 	AnswerChat              = "Chat" // Dismissal sentinel (Esc / explicit cancel)
 	AnswerApproveAndProceed = "Approve and proceed"

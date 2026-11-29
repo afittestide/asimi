@@ -3,6 +3,7 @@ package court
 import (
 	"testing"
 
+	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -78,4 +79,42 @@ func TestTakeSnapshot_StaleZhengming(t *testing.T) {
 		"a request whose edict has a pending/running ritual must not be marked Stale")
 	assert.True(t, byID["snap-stopped"].Stale,
 		"a stopped ritual is not a live signal — the request must be marked Stale")
+
+	// 5. Persisted intent-approval gate for a draft edict: even with no live
+	// waiter and no running ritual execution, it must remain non-Stale.
+	draftEdict := insertTriageEdict(t, db, "draft intent approval")
+	insertTriageZhengming(t, db, storage.Zhengming{
+		RequestID: "snap-intent-approval", EdictID: draftEdict.ID,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Full intent",
+			Summary: "Approve intent",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	snap2 := s.TakeSnapshot()
+	byID2 := make(map[string]ZhengmingEntry, len(snap2.Zhengming))
+	for _, z := range snap2.Zhengming {
+		byID2[z.RequestID] = z
+	}
+	assert.False(t, byID2["snap-intent-approval"].Stale,
+		"persisted intent-approval gate for a draft edict must not be marked Stale")
+
+	// 6. Persisted intent-approval gate whose edict was cancelled must be Stale.
+	cancelledEdict := insertTriageEdict(t, db, "cancelled intent approval")
+	require.NoError(t, s.CancelEdict(cancelledEdict.ID))
+	insertTriageZhengming(t, db, storage.Zhengming{
+		RequestID: "snap-intent-cancelled", EdictID: cancelledEdict.ID,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Full intent",
+			Summary: "Approve intent",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	snap3 := s.TakeSnapshot()
+	byID3 := make(map[string]ZhengmingEntry, len(snap3.Zhengming))
+	for _, z := range snap3.Zhengming {
+		byID3[z.RequestID] = z
+	}
+	assert.True(t, byID3["snap-intent-cancelled"].Stale,
+		"persisted intent-approval gate for a cancelled edict must be marked Stale")
 }

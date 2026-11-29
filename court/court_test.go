@@ -8436,3 +8436,142 @@ func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "status is")
 }
+
+func TestPersistedIntentApprovalZhengming_PostRestartFallback(t *testing.T) {
+	// Verify IsIntentApprovalRequest distinguishes intent approval from edict suggestions.
+	assert.False(t, IsIntentApprovalRequest(nil))
+	assert.False(t, IsIntentApprovalRequest(&storage.Zhengming{}))
+	assert.False(t, IsIntentApprovalRequest(&storage.Zhengming{
+		Questions: storage.ZhengmingQuestions{{Options: []string{tools.AnswerApproveEdict, tools.AnswerReject}}},
+	}), "edict suggestion must not be classified as intent approval")
+
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}, &storage.Seal{}, &storage.TianEvent{}, &RitualExecution{}))
+	s := NewCourt(db, &config.CourtConfig{Project: "proj"}, nil, slog.Default())
+	s.username = "ruler"
+
+	// Track EventEdictCancelled and synchronize EventZhengmingAnswered delivery.
+	cancelledCh := make(chan uint, 4)
+	s.ritualGuard.Subscribe(storage.EventEdictCancelled, func(e Event) {
+		cancelledCh <- e.EdictKey.ID
+	})
+	answeredCh := make(chan string, 8)
+	s.ritualGuard.Subscribe(storage.EventZhengmingAnswered, func(e Event) {
+		reqID, _ := e.Payload["request_id"].(string)
+		ans, _ := e.Payload["answer"].(string)
+		answeredCh <- reqID + ":" + ans
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.ritualGuard.Run(ctx)
+
+	// Create four draft edicts to exercise Approve, Cancel, AlreadyCancelled, and Chat/Freeform.
+	eApprove, err := s.CreateDraftEdict("Approve me", "", "Intent A", "")
+	require.NoError(t, err)
+	eCancel, err := s.CreateDraftEdict("Cancel me", "", "Intent B", "")
+	require.NoError(t, err)
+	eAlreadyCancelled, err := s.CreateDraftEdict("Already cancelled", "", "Intent D", "")
+	require.NoError(t, err)
+	require.NoError(t, s.CancelEdict(eAlreadyCancelled.ID))
+	eFeedback, err := s.CreateDraftEdict("Feedback me", "", "Intent C", "")
+	require.NoError(t, err)
+
+	makeReq := func(reqID string, edictID uint) storage.Zhengming {
+		req := storage.Zhengming{
+			RequestID:  reqID,
+			EdictID:    edictID,
+			Username:   "ruler",
+			Project:    "proj",
+			MinisterID: "chancellor",
+			Questions: storage.ZhengmingQuestions{{
+				Text:    "Full intent",
+				Summary: "Approve intent",
+				Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+			}},
+			Status: storage.ZhengmingPending,
+		}
+		require.NoError(t, db.Create(&req).Error)
+		assert.True(t, IsIntentApprovalRequest(&req))
+		assert.False(t, isEdictReplacementRequest(&req), "intent approval must never match isEdictReplacementRequest")
+		return req
+	}
+
+	makeReq("zm-approve", eApprove.ID)
+	makeReq("zm-cancel", eCancel.ID)
+	makeReq("zm-already-cancelled", eAlreadyCancelled.ID)
+	makeReq("zm-feedback", eFeedback.ID)
+
+	// 1. AnswerApproveIntent grants (ruler, intent) seal without live waiter.
+	s.ritualGuard.PublishEvent(eApprove.Key(), storage.EventZhengmingAnswered, storage.JSON{
+		"request_id": "zm-approve",
+		"answer":     tools.AnswerApproveIntent,
+	})
+	require.Eventually(t, func() bool {
+		hasSeal, err := s.GetSealService().HasSeal(eApprove.Key(), "ruler", "intent")
+		return err == nil && hasSeal
+	}, 2*time.Second, 10*time.Millisecond, "post-restart AnswerApproveIntent must grant (ruler, intent) seal")
+
+	// 1b. AnswerApproveIntent for an already-cancelled edict must NOT grant (ruler, intent).
+	s.ritualGuard.PublishEvent(eAlreadyCancelled.Key(), storage.EventZhengmingAnswered, storage.JSON{
+		"request_id": "zm-already-cancelled",
+		"answer":     tools.AnswerApproveIntent,
+	})
+	require.Eventually(t, func() bool {
+		for len(answeredCh) > 0 {
+			if <-answeredCh == "zm-already-cancelled:"+tools.AnswerApproveIntent {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond)
+	hasSealCancelled, err := s.GetSealService().HasSeal(eAlreadyCancelled.Key(), "ruler", "intent")
+	require.NoError(t, err)
+	assert.False(t, hasSealCancelled, "post-restart AnswerApproveIntent must not seal a cancelled edict")
+
+	// 2. AnswerCancelEdict cancels the edict and publishes EventEdictCancelled.
+	s.ritualGuard.PublishEvent(eCancel.Key(), storage.EventZhengmingAnswered, storage.JSON{
+		"request_id": "zm-cancel",
+		"answer":     tools.AnswerCancelEdict,
+	})
+	require.Eventually(t, func() bool {
+		status, err := s.GetSealService().GetEdictStatus(eCancel.Key())
+		return err == nil && status == storage.EdictCancelled
+	}, 2*time.Second, 10*time.Millisecond, "post-restart AnswerCancelEdict must cancel the edict")
+	select {
+	case gotID := <-cancelledCh:
+		assert.Equal(t, eCancel.ID, gotID)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected EventEdictCancelled to be published")
+	}
+
+	// 3. AnswerChat and freeform feedback are processed cleanly without mutating
+	// intent, cancelling, granting seals, or falling through to ResumeEdict.
+	s.ritualGuard.PublishEvent(eFeedback.Key(), storage.EventZhengmingAnswered, storage.JSON{
+		"request_id": "zm-feedback",
+		"answer":     tools.AnswerChat,
+	})
+	s.ritualGuard.PublishEvent(eFeedback.Key(), storage.EventZhengmingAnswered, storage.JSON{
+		"request_id": "zm-feedback",
+		"answer":     "Please expand section 2",
+	})
+	require.Eventually(t, func() bool {
+		for len(answeredCh) > 0 {
+			if <-answeredCh == "zm-feedback:Please expand section 2" {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond, "expected freeform answer event to be processed")
+
+	reloaded, err := s.GetEdict(eFeedback.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Intent C", reloaded.Intent)
+	assert.Nil(t, reloaded.CancelledAt)
+	hasSealFeedback, err := s.GetSealService().HasSeal(eFeedback.Key(), "ruler", "intent")
+	require.NoError(t, err)
+	assert.False(t, hasSealFeedback)
+	var execCount int64
+	require.NoError(t, db.Model(&RitualExecution{}).Where("edict_id = ?", eFeedback.ID).Count(&execCount).Error)
+	assert.Zero(t, execCount, "freeform feedback without live waiter must not fall through to ResumeEdict")
+}

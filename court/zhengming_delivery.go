@@ -50,11 +50,18 @@ func (s *Court) deliverPendingZhengming(notify func(msg any), survivors []storag
 	for i := range survivors {
 		req := &survivors[i]
 		if s.zhengmingBlocksAscent(req) {
+			channelID := req.SessionID
+			if IsIntentApprovalRequest(req) && req.EdictID > 0 {
+				expected := ritualChannelID(req.EdictID)
+				if channelID != expected {
+					channelID = expected
+				}
+			}
 			notify(ZhengmingPendingMsg{
 				RequestID:  req.RequestID,
 				EdictKey:   storage.EdictKey{ID: req.EdictID, Username: req.Username, Project: req.Project},
 				MinisterID: req.MinisterID,
-				ChannelID:  req.SessionID,
+				ChannelID:  channelID,
 				Questions:  req.Questions,
 				Priority:   req.Priority,
 			})
@@ -79,14 +86,16 @@ func (s *Court) deliverPendingZhengming(notify func(msg any), survivors []storag
 }
 
 // zhengmingBlocksAscent reports whether a triage survivor still blocks ascent,
-// using exactly two authoritative signals:
+// using three authoritative signals:
 //   - a live waiter in the Court's zhengming dispatch map (a ritual is parked
-//     in WaitForZhengming right now), or
-//   - the request's edict has a ritual_executions row in state pending/running.
+//     in WaitForZhengming right now),
+//   - the request's edict has a ritual_executions row in state pending/running, or
+//   - the request is a persisted intent-approval gate whose target edict is
+//     still in EdictDraft (so it stays deliverable across daemon restarts).
 //
-// A survivor with neither signal is a real gate but nobody is waiting on it —
-// it must not steal the screen; it stays listed in :gates. Never widened to
-// RitualStateStopped: a stopped ritual is parked, not live.
+// A survivor with none of these signals is a real gate but nobody is waiting on
+// it — it must not steal the screen; it stays listed in :gates. Never widened
+// to RitualStateStopped: a stopped ritual is parked, not live.
 func (s *Court) zhengmingBlocksAscent(req *storage.Zhengming) bool {
 	s.zhengming.mu.Lock()
 	_, hasWaiter := s.zhengming.pending[req.RequestID]
@@ -100,5 +109,14 @@ func (s *Court) zhengmingBlocksAscent(req *storage.Zhengming) bool {
 			req.EdictID, req.Username, req.Project,
 			[]string{string(RitualStatePending), string(RitualStateRunning)}).
 		Count(&live).Error
-	return err == nil && live > 0
+	if err == nil && live > 0 {
+		return true
+	}
+	if IsIntentApprovalRequest(req) && req.EdictID > 0 {
+		key := storage.EdictKey{ID: req.EdictID, Username: req.Username, Project: req.Project}
+		if status, statusErr := s.GetSealService().GetEdictStatus(key); statusErr == nil && status == storage.EdictDraft {
+			return true
+		}
+	}
+	return false
 }

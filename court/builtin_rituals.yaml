@@ -22,7 +22,7 @@
         {{ .error }}
         {{- end }}
         {{- else if and .error .step_results.reviewing }}
-        The Chancellor rejected the draft intent for edict {{ .edict_id }}.
+        Revisions were requested for the draft intent of edict {{ .edict_id }}.
         Revise the full draft using replace_edict (edict_id {{ .edict_id }}) to address every finding:
         {{ .error }}
 
@@ -47,7 +47,7 @@
       then:
         - the precedent is approved
         - record the chancellor's intent seal
-        - the edict awaits ruler's seal
+        - request ruler intent approval
       on_failure: goto
       on_failure_target: drafting
 

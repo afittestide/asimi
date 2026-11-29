@@ -6625,6 +6625,12 @@ func TestDraftingRitual_PopulatedAndTitleFirstFlows(t *testing.T) {
 
 		court := &Court{ministers: map[string]Minister{"secretary": sec, "chancellor": ch}, logger: slog.Default()}
 		runner := NewRitualRunner(registry, court.GetMinister, nil, db, nil, nil, repo.RepoInfo{})
+		runner.requestZhengming = func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+			return fmt.Sprintf("zm-%d", key.ID), nil
+		}
+		runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+			return tools.AnswerApproveIntent, nil
+		}
 		exec, err := runner.Start(ctx, draftingRitual, edict.Key(), map[string]string{"edict_id": fmt.Sprintf("%d", edict.ID)}, nil)
 		require.NoError(t, err)
 		require.NoError(t, runner.Run(ctx, exec))
@@ -7065,4 +7071,90 @@ func TestCastleSiegeStrategizingGuardRejectsZeroPendingLings(t *testing.T) {
 	// Forge ran only once (pass 1); implementing was never entered with 0 pending lings.
 	assert.Equal(t, 1, forge.calls)
 	assert.Equal(t, 1, judge.calls)
+}
+
+func TestDraftingRitual_RulerRevisionFeedbackLoop(t *testing.T) {
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}, &storage.Seal{}, &storage.CensorPrecedent{}))
+
+	registry := NewRitualRegistry()
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	for _, r := range builtins {
+		registry.Register(r)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	edict := storage.Edict{ID: 350, Username: "testuser", Project: "testproject", Summary: "Revision test", Intent: "Initial intent v1"}
+	require.NoError(t, db.Create(&edict).Error)
+
+	secCh := make(chan *Task, 4)
+	chanCh := make(chan *Task, 4)
+	sec := &ritualTestMinister{MinisterBase: MinisterBase{logger: slog.Default()}, id: "secretary", tasksCh: secCh}
+	ch := &ritualTestMinister{MinisterBase: MinisterBase{logger: slog.Default()}, id: "chancellor", tasksCh: chanCh}
+
+	var secWorks []string
+	chanCalls := 0
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case task := <-secCh:
+				secWorks = append(secWorks, task.Work)
+				_ = db.Model(&storage.Edict{}).Where("id = ?", edict.ID).Update("intent", "Revised intent v2").Error
+				task.Done <- Result{Output: "revised"}
+			}
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case task := <-chanCh:
+				chanCalls++
+				_ = db.Create(&storage.CensorPrecedent{
+					PrecedentID:   fmt.Sprintf("p-350-%d", chanCalls),
+					EdictID:       edict.ID,
+					ManifestID:    "",
+					Principle:     "intent_review",
+					Ruling:        storage.PrecedentApproved,
+					Justification: "looks solid",
+					CreatedAt:     time.Now(),
+				}).Error
+				task.Done <- Result{Output: "CHANCELLOR_APPROVAL_COMMENTARY_SHOULD_NOT_LEAK"}
+			}
+		}
+	}()
+
+	c := &Court{ministers: map[string]Minister{"secretary": sec, "chancellor": ch}, logger: slog.Default()}
+	runner := NewRitualRunner(registry, c.GetMinister, nil, db, nil, nil, repo.RepoInfo{})
+	zmCount := 0
+	runner.requestZhengming = func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+		zmCount++
+		return fmt.Sprintf("zm-350-%d", zmCount), nil
+	}
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		if zmCount == 1 {
+			return "RULER_FEEDBACK: add error handling section", nil
+		}
+		return tools.AnswerApproveIntent, nil
+	}
+
+	exec, err := runner.Start(ctx, "drafting", edict.Key(), map[string]string{"edict_id": "350"}, nil)
+	require.NoError(t, err)
+	require.NoError(t, runner.Run(ctx, exec))
+
+	require.Len(t, secWorks, 1, "secretary should run once after ruler requested revisions")
+	assert.Contains(t, secWorks[0], "RULER_FEEDBACK: add error handling section",
+		"secretary task.Work must contain the Ruler's typed feedback")
+	assert.NotContains(t, secWorks[0], "CHANCELLOR_APPROVAL_COMMENTARY_SHOULD_NOT_LEAK",
+		"secretary task.Work must not contain Chancellor's approval commentary")
+	assert.Equal(t, 2, chanCalls)
+	hasRulerSeal, err := storage.NewSealService(db).HasSeal(edict.Key(), "ruler", "intent")
+	require.NoError(t, err)
+	assert.True(t, hasRulerSeal)
 }

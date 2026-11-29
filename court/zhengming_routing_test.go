@@ -2,6 +2,7 @@ package court
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -239,4 +240,46 @@ func TestZhengmingRouting_ChannelIDFromContext(t *testing.T) {
 		"ZhengmingPendingMsg.ChannelID should be resolved from tools.ChannelIDKey{} in ctx")
 	assert.Equal(t, "judge", pendingMsgs[0].MinisterID,
 		"ZhengmingPendingMsg.MinisterID should still carry the calling minister")
+}
+
+func TestDeliverPendingZhengming_IntentApprovalRoutesToRitualChannel(t *testing.T) {
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}, &storage.Seal{}, &storage.TianEvent{}))
+	s := NewCourt(db, &config.CourtConfig{Project: "test-project"}, nil, slog.Default())
+	s.username = "test-user"
+
+	edict, err := s.CreateDraftEdict("Draft summary", "", "Full draft intent", "sess-orig")
+	require.NoError(t, err)
+
+	req := storage.Zhengming{
+		RequestID:  "zm-intent-route",
+		EdictID:    edict.ID,
+		Username:   edict.Username,
+		Project:    edict.Project,
+		MinisterID: "chancellor",
+		SessionID:  "sess-orig",
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Full draft intent",
+			Summary: "Approve intent",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+		Status: storage.ZhengmingPending,
+	}
+	require.NoError(t, db.Create(&req).Error)
+
+	var delivered []ZhengmingPendingMsg
+	s.deliverPendingZhengming(func(msg any) {
+		if m, ok := msg.(ZhengmingPendingMsg); ok {
+			delivered = append(delivered, m)
+		}
+	}, []storage.Zhengming{req}, zhengmingTriageCounts{})
+
+	require.Len(t, delivered, 1)
+	assert.Equal(t, fmt.Sprintf("e%d", edict.ID), delivered[0].ChannelID,
+		"deliverPendingZhengming must route intent-approval gate to e<N>")
+
+	// SessionID in DB must remain unmodified.
+	var reloaded storage.Zhengming
+	require.NoError(t, db.First(&reloaded, "request_id = ?", req.RequestID).Error)
+	assert.Equal(t, "sess-orig", reloaded.SessionID)
 }

@@ -185,6 +185,7 @@ func NewRitualGuard(opts RitualGuardOpts) *RitualGuard {
 	)
 	rg.ritualRunner.onRunnerUpgrade = opts.OnRunnerUpgrade
 	rg.ritualRunner.waitZhengming = opts.WaitForZhengming
+	rg.ritualRunner.requestZhengming = opts.RequestZhengming
 	// A completed ritual may supersede a pending abort prompt; retire it then,
 	// not only at boot (e1010).
 	rg.ritualRunner.SetRitualCompletedHook(func() {

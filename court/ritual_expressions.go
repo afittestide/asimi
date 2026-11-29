@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	cucumberexpressions "github.com/cucumber/cucumber-expressions/go/v19"
 
@@ -91,6 +92,7 @@ func NewStepDefRegistry() *StepDefRegistry {
 		{"record the judge's seal", "record_judge_seal", ""},
 		{"record the chancellor's seal", "record_chancellor_seal", ""},
 		{"record the chancellor's intent seal", "record_chancellor_intent_seal", ""},
+		{"request ruler intent approval", "request_ruler_intent_approval", ""},
 		{"record the ling completed", "record_ling_completed", ""},
 		{"the verdicts are passed", "check_verdicts_passed", ""},
 		{"the precedent is approved", "check_precedent_approved", ""},
@@ -1644,6 +1646,66 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 			"ritual":      exec.RitualName,
 		})
 		return nil
+	case "request_ruler_intent_approval":
+		if r.requestZhengming == nil {
+			return fmt.Errorf("requestZhengming not configured on RitualRunner")
+		}
+		var edict storage.Edict
+		if err := r.db.Where("id = ? AND username = ? AND project = ?",
+			thenKey.ID, thenKey.Username, thenKey.Project).First(&edict).Error; err != nil {
+			return fmt.Errorf("failed to load edict %d for intent approval: %w", thenKey.ID, err)
+		}
+		if edict.Intent == "" {
+			return fmt.Errorf("edict %d has empty intent", thenKey.ID)
+		}
+		summary := fmt.Sprintf("Approve intent for edict %d", thenKey.ID)
+		if edict.Summary != "" {
+			summary = fmt.Sprintf("Approve intent for edict %d: %s", thenKey.ID, edict.Summary)
+		}
+		questions := storage.ZhengmingQuestions{{
+			Text:    fmt.Sprintf("📜 Edict %d intent ready for Ruler approval\n\n%s", thenKey.ID, edict.Intent),
+			Summary: summary,
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}}
+		zmCtx := context.WithValue(ctx, tools.ChannelIDKey{}, exec.ChannelID())
+		requestID, err := r.requestZhengming(zmCtx, thenKey, questions, storage.PriorityNormal, "chancellor")
+		if err != nil {
+			return fmt.Errorf("failed to request ruler intent approval: %w", err)
+		}
+		if exec.Data == nil {
+			exec.Data = storage.JSON{}
+		}
+		exec.Data["pending_zhengming"] = requestID
+		answer, err := r.waitForZhengming(ctx, exec, requestID)
+		if err != nil {
+			return fmt.Errorf("waiting for ruler intent approval failed: %w", err)
+		}
+		switch answer.Answer {
+		case tools.AnswerApproveIntent:
+			sealService := storage.NewSealService(r.db)
+			if err := sealService.GrantSeal(thenKey, "ruler", "intent", storage.JSON{"ritual": exec.RitualName}); err != nil {
+				return fmt.Errorf("failed to record ruler's intent seal: %w", err)
+			}
+			r.emitEvent(thenKey, storage.EventSealGranted, storage.JSON{
+				"minister_id": "ruler",
+				"realm":       "intent",
+				"ritual":      exec.RitualName,
+			})
+			return nil
+		case tools.AnswerCancelEdict:
+			now := time.Now()
+			if err := r.db.Model(&storage.Edict{}).
+				Where("id = ? AND username = ? AND project = ?", thenKey.ID, thenKey.Username, thenKey.Project).
+				Update("cancelled_at", &now).Error; err != nil {
+				return fmt.Errorf("failed to cancel edict %d: %w", thenKey.ID, err)
+			}
+			r.emitEvent(thenKey, storage.EventEdictCancelled, storage.JSON{})
+			return nil
+		case tools.AnswerChat, "":
+			return nil
+		default:
+			return fmt.Errorf("%w: %s", ErrRulerRevisionRequested, answer.Answer)
+		}
 	case "record_ling_completed":
 		// Mark the current fork item's ling as completed
 		if item, ok := exec.Data["item"].(map[string]interface{}); ok {

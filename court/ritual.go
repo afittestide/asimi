@@ -130,6 +130,12 @@ const (
 // has been created and the ritual must block until the ruler answers.
 var ErrZhengmingPending = errors.New("zhengming pending")
 
+// ErrRulerRevisionRequested is returned when the ruler responds to an intent
+// approval gate with freeform revision feedback rather than approving or
+// cancelling. executeStep returns ("", err) so exec.Data["error"] carries the
+// ruler's feedback instead of the previous step's commentary.
+var ErrRulerRevisionRequested = errors.New("ruler requested revisions")
+
 // ErrRitualPaused is returned by executeMinisterStep when the step was
 // interrupted by a ruler interjection (PauseRitual). It signals that the
 // ritual should retry the step from the beginning rather than treating
@@ -638,7 +644,8 @@ type RitualRunner struct {
 	projectSlug       string                                                      // injected by ConfigureModel
 	idleTimeout       time.Duration                                               // max silence before a step is aborted (0 = default)
 	heartbeatInterval time.Duration                                               // liveness touch interval during a step (0 = default)
-	waitZhengming     func(ctx context.Context, requestID string) (string, error) // injected by Court
+	waitZhengming     func(ctx context.Context, requestID string) (string, error)                                                                                            // injected by Court
+	requestZhengming  func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) // injected by Court
 	isolatedHost      bool                                                        // skip sandbox steps when true
 	atifAgentName     string                                                      // ATIF agent name for ritual step sessions
 	// getRunner resolves the per-edict runner for an execution. Injected by
@@ -1640,6 +1647,9 @@ func (r *RitualRunner) executeStep(ctx context.Context, exec *RitualExecution, s
 				Error:     err.Error(),
 				Formatted: raw,
 			})
+			if errors.Is(err, ErrRulerRevisionRequested) {
+				return "", err
+			}
 			return actResult, err
 		}
 		exec.notifyAny(runners.ToolCallSuccessMsg{
