@@ -10,28 +10,6 @@
     - an edict's worktree
     - the edict details
   steps:
-    - name: documenting
-      minister: rites
-      act: |
-        {{- if .error }}
-        A downstream step found the docs and the code out of alignment.
-        Here is the feedback:
-        {{ .error }}
-        Reconcile the documentation with the actual change, then stop.
-        {{- else }}
-        Pass if this is a chore which has no effect on the user or the way
-        the program works.
-        Otherwise, make all the documentation updates so fellow ministers and rulers can
-        use them as a lantern to light their way.
-        If this edict affects the users, add a line for it under `Unreleased`
-        in `./CHANGELOG.md`.
-        Every documented behavior must match the code. The only sanctioned future
-        plans are: release-scale plans recorded in intent/docs/roadmap.md under
-        their version, and point-of-code plans prefixed with FFU (For Future
-        Update) at the site of the plan. Never document future behavior anywhere
-        else.
-        {{- end }}
-      on_failure: retry
     - name: forging
       minister: forge
       effort: low
@@ -62,22 +40,10 @@
     - name: reviewing
       minister: chancellor
       act: |
-        Review the code, tests and docs changes for the edict.
+        Review the code changes for the edict.
         Check for style violations, security concerns, and architectural issues.
-        Ensure the docs are aligned with the code. 
-        The only exception is intent/docs/roadmap.md and lines and section prefixed wuth FFU (For
-        Future Update); anything else claiming future behavior is unmarked
-        drift. When docs and code diverge:
-        - If the divergence is decayed docs (the code moved and the docs still
-          describe the old behavior) and the fix is trivial, pronounce the
-          divergence in your failing review
-        - If it is not trivial (the code's behavior itself is unclear, wrong,
-          or the right doc is a judgment call), ask_ruler with a clear
-          question and the options.
-        Only when docs and code are aligned do you approve.
-
         Record your insights using record_precedent.
-        Produce a comprehensive code review report
+        Produce a comprehensive code review report 
         Highlight any blocking issues and suggest improvements.
         ## Edict
         {{ .edict }}
@@ -85,7 +51,7 @@
         - the precedent is approved
         - record the chancellor's seal
       on_failure: goto
-      on_failure_target: documenting
+      on_failure_target: forging
   then:
     - the edict awaits ruler's seal
 
@@ -543,9 +509,6 @@
         - Clarity, maintainability, and backward compatibility
         - Security implications (input validation, secrets, privilege boundaries)
         - Omission markers (TODO/FIXME/XXX/HACK) introduced by the PR
-        - Unmarked future claims — docs describing behavior the code does not
-          have; only intent/docs/roadmap.md (release-scale) and FFU (For Future
-          Update)-prefixed plans may speak of the future
 
         {{- if ne (printf "%v" .edict_id) "0" }}
         Record your ruling for edict {{ .edict_id }} with record_precedent.

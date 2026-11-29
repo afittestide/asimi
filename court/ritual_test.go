@@ -1292,37 +1292,25 @@ func TestLoadBuiltinRituals(t *testing.T) {
 	// Verify swift-strike uses ritual-level background given
 	for _, r := range rituals {
 		if r.Name == "swift-strike" {
-			if len(r.Steps) < 4 {
-				t.Errorf("swift-strike: expected at least 4 steps, got %d", len(r.Steps))
+			if len(r.Steps) < 2 {
+				t.Errorf("swift-strike: expected at least 2 steps, got %d", len(r.Steps))
 				continue
 			}
 			// Background given at ritual level
 			if len(r.Background) < 2 || r.Background[0] != "an edict's worktree" || r.Background[1] != "the edict details" {
 				t.Errorf("swift-strike: expected background given ['an edict's worktree' 'the edict details'], got %v", r.Background)
 			}
-			// The documenting step opens the ritual: the rites minister with
-			// a retry policy and the CHANGELOG heading spelled `Unreleased`.
-			if r.Steps[0].Minister != "rites" {
-				t.Errorf("swift-strike: expected step 0 to be rites (documenting), got %q", r.Steps[0].Minister)
-			}
-			if r.Steps[0].OnFailure != "retry" {
-				t.Errorf("swift-strike documenting: expected on_failure retry, got %q", r.Steps[0].OnFailure)
-			}
 			// Forge step should have no step-level given (hoisted)
-			if len(r.Steps[1].Given) != 0 {
-				t.Errorf("swift-strike forge: expected no step-level given, got %v", r.Steps[1].Given)
+			if len(r.Steps[0].Given) != 0 {
+				t.Errorf("swift-strike forge: expected no step-level given, got %v", r.Steps[0].Given)
 			}
 			// The test gate lives on the forging step's then clause.
-			if !hasThen(r.Steps[1].Then, "!just test") {
-				t.Errorf("swift-strike forge: expected then to contain '!just test', got %v", r.Steps[1].Then)
+			if !hasThen(r.Steps[0].Then, "!just test") {
+				t.Errorf("swift-strike forge: expected then to contain '!just test', got %v", r.Steps[0].Then)
 			}
 			// The judging step must not declare the gate, or the suite would run twice.
-			if len(r.Steps[2].Given) != 0 {
-				t.Errorf("swift-strike judge: expected no given entries, got %v", r.Steps[2].Given)
-			}
-			// The reviewing step sends doc/code misalignment back to documenting.
-			if r.Steps[3].OnFailureTarget != "documenting" {
-				t.Errorf("swift-strike reviewing: expected on_failure_target documenting, got %q", r.Steps[3].OnFailureTarget)
+			if len(r.Steps[1].Given) != 0 {
+				t.Errorf("swift-strike judge: expected no given entries, got %v", r.Steps[1].Given)
 			}
 		}
 	}

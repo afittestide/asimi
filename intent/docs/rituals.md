@@ -354,7 +354,7 @@ This is used when requirements are unclear and the minister needs guidance to pr
 
 ## Full Example
 
-Here's `swift-strike`, one of the built-in rituals — a tight rites/forge/judge/chancellor loop for small changes:
+Here's `swift-strike`, one of the built-in rituals — a tight forge/judge/chancellor loop for small changes:
 
 ```yaml
 - name: swift-strike
@@ -368,15 +368,6 @@ Here's `swift-strike`, one of the built-in rituals — a tight rites/forge/judge
     - an edict's worktree
     - the edict details
   steps:
-    - name: documenting
-      minister: rites
-      act: |
-        Pass if this is a chore which has no effect on the user.
-        Otherwise, make all the documentation updates.
-        If this edict affects the users, add a line for it under `Unreleased`
-        in `./CHANGELOG.md`.
-      on_failure: retry
-
     - name: forging
       minister: forge
       effort: low
@@ -423,9 +414,9 @@ Asimi ships with built-in rituals in [`builtin_rituals.yaml`](../../court/builti
 
 ### swift-strike
 
-A tight rites/forge/judge/chancellor loop for small, targeted changes. The rites minister documents the change and adds the `Unreleased` CHANGELOG entry (passing chores through); the forge implements the edict and runs the tests, the judge verifies coverage and renders a verdict, and the chancellor reviews for style and security, checking that the docs describe the behavior the code actually has (the only sanctioned future plans are release-scale plans in the roadmap and `FFU` (For Future Update)-prefixed lines). On test or review failure, control loops back to forging; on doc/code misalignment the chancellor routes back to documenting. The ritual ends with the edict awaiting the ruler's seal.
+A tight forge/judge/chancellor loop for small, targeted changes. The forge implements the edict and runs the tests, the judge verifies coverage and renders a verdict, and the chancellor reviews for style and security. On failure, control loops back to forging. The ritual ends with the edict awaiting the ruler's seal.
 
-**Steps:** documenting → forging → judging → reviewing
+**Steps:** forging → judging → reviewing
 
 ### castle-siege
 
