@@ -2248,7 +2248,7 @@ func TestDispatchEvent_ForwardsWebhookPayloadToInputs(t *testing.T) {
 	require.NoError(t, rg.ritualRegistry.Register(&RitualDef{
 		Name: "edict-id-check",
 		Triggers: []RitualTrigger{
-			{Event: string(storage.EventWebhookReceived), Filter: map[string]string{"github_event": "ping"}},
+			{Event: string(storage.EventWebhook), Type: "ping"},
 		},
 		Steps: []RitualStep{
 			{Name: "check", Out: "edict_id={{ .edict_id }} body={{ .body }}"},
@@ -2272,11 +2272,11 @@ func TestDispatchEvent_ForwardsWebhookPayloadToInputs(t *testing.T) {
 
 	rawJSON := `{"headers":{"X-GitHub-Event":"ping","X-GitHub-Delivery":"deliv-123"},"body":"{\"zen\":\"keep it simple\"}"}`
 	rg.DispatchEvent(Event{
-		Type:     storage.EventWebhookReceived,
+		Type:     storage.EventWebhook,
 		EdictKey: storage.EdictKey{ID: 0, Username: "testuser", Project: "testproject"},
 		Payload: map[string]interface{}{
 			"event_json":      rawJSON,
-			"github_event":    "ping",
+			"type":            "ping",
 			"github_delivery": "deliv-123",
 			"headers":         map[string]string{"X-GitHub-Event": "ping"},
 			"body":            `{"zen":"keep it simple"}`,
@@ -3001,4 +3001,138 @@ func TestDispatchEvent_MergeWorktreeRequiresEarthRealm(t *testing.T) {
 		db.Model(&RitualExecution{}).Where("ritual_name = ? AND state = ?", mergeWorktreeRitual, RitualStateCompleted).Count(&count)
 		return count > 0 && !rg.ritualRunningFor(77)
 	}, 3*time.Second, 10*time.Millisecond, "ruler earth seal must start and complete merge-worktree")
+}
+
+// TestDispatchEvent_PullRequestTriggersReviewContribution verifies the flat
+// webhook trigger wiring: pull_request deliveries with action opened and
+// synchronize start review-contribution with pr as input; closed, reopened,
+// and edited do not. A draft or bot-authored PR follows the same code path.
+// The real review-contribution runs gh commands (out of test scope), so the
+// stub mirrors its builtin trigger exactly; the builtin's own trigger is
+// pinned separately in this test.
+func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	var review *RitualDef
+	for _, r := range builtins {
+		if r.Name == "review-contribution" {
+			review = r
+		}
+	}
+	require.NotNil(t, review, "review-contribution must load")
+	require.Len(t, review.Triggers, 1)
+	assert.Equal(t, "webhook", review.Triggers[0].Event)
+	assert.Equal(t, "pull_request", review.Triggers[0].Type)
+	assert.Equal(t, "opened|synchronize", review.Triggers[0].Action)
+
+	db := setupEventTestDB(t)
+	rg := mergeWorktreeGuard(t, db)
+	for _, r := range builtins {
+		if r.Name == "hello" {
+			require.NoError(t, rg.ritualRegistry.Register(r))
+		}
+	}
+	require.NoError(t, rg.ritualRegistry.Register(&RitualDef{
+		Name:     "review-contribution",
+		Triggers: review.Triggers,
+		Inputs:   map[string]InputDef{"pr": {Type: "string", Required: true}},
+		Steps: []RitualStep{
+			{Name: "check", Out: "review pr={{ .pr }}"},
+		},
+	}))
+
+	var mu sync.Mutex
+	var infoMessages []string
+	var allMessages []RitualStepMsg
+	rg.SetNotify(func(msg any) {
+		if step, ok := msg.(RitualStepMsg); ok {
+			mu.Lock()
+			allMessages = append(allMessages, step)
+			if step.Status == "info" {
+				infoMessages = append(infoMessages, step.Message)
+			}
+			mu.Unlock()
+		}
+	})
+
+	dispatch := func(payload map[string]interface{}, want string) {
+		infoMessages = nil
+		rg.DispatchEvent(Event{
+			Type:     storage.EventWebhook,
+			EdictKey: storage.EdictKey{ID: 0, Username: "testuser", Project: "testproject"},
+			Payload:  payload,
+		})
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return strings.Contains(strings.Join(infoMessages, "\n"), want)
+		}, 3*time.Second, 10*time.Millisecond, "expected ritual output %q", want)
+	}
+
+	opened := map[string]interface{}{
+		"type": "pull_request", "action": "opened", "pr": "42",
+		"provider": "github", "github_delivery": "d1", "body": "{}", "event_json": "{}",
+	}
+	dispatch(opened, "review pr=42")
+
+	for _, action := range []string{"closed", "reopened", "edited"} {
+		infoMessages = nil
+		rg.DispatchEvent(Event{
+			Type:     storage.EventWebhook,
+			EdictKey: storage.EdictKey{ID: 0, Username: "testuser", Project: "testproject"},
+			Payload: map[string]interface{}{
+				"type": "pull_request", "action": action, "pr": "42",
+				"provider": "github", "github_delivery": "d", "body": "{}", "event_json": "{}",
+			},
+		})
+		// Give the dispatch loop a beat to (not) fire, then assert absence.
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(allMessages) > 0
+		}, 3*time.Second, 10*time.Millisecond, "the guard should still emit its own messages")
+		mu.Lock()
+		combined := strings.Join(infoMessages, "\n")
+		mu.Unlock()
+		assert.NotContains(t, combined, "review pr=", "action %q must not trigger review-contribution", action)
+	}
+
+	// Drafts and bot PRs go through the same path: no special cases, so the
+	// opened payload carries them and still triggers.
+	dispatch(map[string]interface{}{
+		"type": "pull_request", "action": "opened", "pr": "7",
+		"provider": "github", "github_delivery": "d4",
+		"body":     `{"pull_request":{"draft":true,"user":{"login":"dependabot[bot]"}}}`,
+		"event_json": "{}",
+	}, "review pr=7")
+}
+
+// TestMatchingRituals_WebhookFlatTriggers pins the flat trigger wiring as
+// MatchingRituals sees it: ping matches only hello, push matches nothing.
+func TestMatchingRituals_WebhookFlatTriggers(t *testing.T) {
+	db := setupEventTestDB(t)
+	rg := mergeWorktreeGuard(t, db)
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	for _, r := range builtins {
+		if r.Name == "hello" || r.Name == "review-contribution" {
+			require.NoError(t, rg.ritualRegistry.Register(r))
+		}
+	}
+
+	names := rg.MatchingRituals(storage.EventWebhook, storage.JSON{
+		"type": "ping", "provider": "github", "github_delivery": "d",
+	})
+	require.Equal(t, []string{"hello"}, names)
+
+	names = rg.MatchingRituals(storage.EventWebhook, storage.JSON{
+		"type": "pull_request", "action": "opened", "pr": "42",
+		"provider": "github", "github_delivery": "d",
+	})
+	require.Equal(t, []string{"review-contribution"}, names)
+
+	names = rg.MatchingRituals(storage.EventWebhook, storage.JSON{
+		"type": "push", "provider": "github", "github_delivery": "d",
+	})
+	require.Empty(t, names, "push must match no ritual")
 }

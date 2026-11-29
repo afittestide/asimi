@@ -33,7 +33,7 @@ const headlessRunWatchdog = 60 * time.Minute
 // through one shared headless path: initializes the Court via fx DI, then
 // either sends the prompt to the secretary (cli.Prompt) or — when --event
 // is given — waits for recovery, arms the matching rituals, and publishes
-// the parsed delivery as webhook_received. Returns exit code 0 on success,
+// the parsed delivery as a webhook event. Returns exit code 0 on success,
 // 1 on failure.
 func runHeadlessModeImpl() int {
 	var eventPayload storage.JSON
@@ -133,16 +133,16 @@ func runHeadlessModeImpl() int {
 		return 1
 	}
 
-	matched := c.MatchingRituals(storage.EventWebhookReceived, eventPayload)
+	matched := c.MatchingRituals(storage.EventWebhook, eventPayload)
 	if len(matched) == 0 {
-		githubEvent, _ := eventPayload["github_event"].(string)
+		eventType, _ := eventPayload["type"].(string)
 		githubDelivery, _ := eventPayload["github_delivery"].(string)
-		fmt.Fprintf(sink.out(), "asimi: no ritual matched webhook_received (github_event=%q, github_delivery=%q)\n", githubEvent, githubDelivery)
+		fmt.Fprintf(sink.out(), "asimi: no ritual matched webhook (type=%q, github_delivery=%q)\n", eventType, githubDelivery)
 		return 0
 	}
 
 	sink.armEventRituals(matched)
-	c.PublishEvent(c.CourtEdictKey(), storage.EventWebhookReceived, eventPayload)
+	c.PublishEvent(c.CourtEdictKey(), storage.EventWebhook, eventPayload)
 	return sink.wait()
 }
 
@@ -158,9 +158,12 @@ type webhookDelivery struct {
 
 // parseWebhookEvent parses the --event flag value (the online service's
 // delivery format: {"provider", "event_type", "delivery_id", "received_at",
-// "payload"}) into a normalized storage.JSON payload for
-// EventWebhookReceived. Validation is strict: a malformed delivery is an
-// error, never a silent no-match.
+// "payload"}) into a normalized storage.JSON payload for EventWebhook.
+// Validation is strict: a malformed delivery is an error, never a silent
+// no-match. The delivery flattens to short, payload-level keys: "type" (from
+// event_type), "action" (from payload.action), and "pr" (from
+// payload.pull_request.number on pull_request deliveries). Known event types
+// map explicitly; unknown events keep today's behavior — never a guess.
 func parseWebhookEvent(raw string) (storage.JSON, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
@@ -196,14 +199,35 @@ func parseWebhookEvent(raw string) (storage.JSON, error) {
 		return nil, fmt.Errorf("failed to serialize payload: %w", err)
 	}
 
-	return storage.JSON{
+	normalized := storage.JSON{
 		"event_json":      raw,
-		"github_event":    d.EventType,
+		"type":            d.EventType,
 		"github_delivery": d.DeliveryID,
 		"provider":        d.Provider,
 		"received_at":     d.ReceivedAt,
 		"body":            string(compact),
-	}, nil
+	}
+
+	// Flatten known payload-level keys for the event types that carry them:
+	// action, and the PR number on pull_request deliveries.
+	if rawAction, ok := payload["action"]; ok {
+		var action string
+		if err := json.Unmarshal(rawAction, &action); err == nil {
+			normalized["action"] = action
+		}
+	}
+	if d.EventType == "pull_request" {
+		if rawPR, ok := payload["pull_request"]; ok {
+			var prBody struct {
+				Number int `json:"number"`
+			}
+			if err := json.Unmarshal(rawPR, &prBody); err == nil && prBody.Number > 0 {
+				normalized["pr"] = strconv.Itoa(prBody.Number)
+			}
+		}
+	}
+
+	return normalized, nil
 }
 
 // buildSetContextParams extracts SetContextParams from repo info. Shared by

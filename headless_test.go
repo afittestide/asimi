@@ -1240,7 +1240,7 @@ func TestHeadlessEventMode_MalformedEvent(t *testing.T) {
 
 // TestParseWebhookEvent_ServiceFormat verifies the --event delivery format
 // normalizes into the storage.JSON trigger payload exactly as specified:
-// event_json verbatim, github_event from event_type, github_delivery from
+// event_json verbatim, type from event_type, github_delivery from
 // delivery_id, provider and received_at passed through, and body the payload
 // re-serialized as a compact JSON string.
 func TestParseWebhookEvent_ServiceFormat(t *testing.T) {
@@ -1249,11 +1249,53 @@ func TestParseWebhookEvent_ServiceFormat(t *testing.T) {
 	payload, err := parseWebhookEvent(raw)
 	require.NoError(t, err)
 	require.Equal(t, raw, payload["event_json"])
-	require.Equal(t, "push", payload["github_event"])
+	require.Equal(t, "push", payload["type"])
 	require.Equal(t, "d67eccb4-e8e3-11f1-90fa-86ac38dcf04d", payload["github_delivery"])
 	require.Equal(t, "github", payload["provider"])
 	require.Equal(t, "2026-11-25T15:21:09Z", payload["received_at"])
 	require.JSONEq(t, `{"forced":false,"ref":"refs/heads/main"}`, payload["body"].(string))
+}
+
+// TestParseWebhookEvent_FlattenedKeys verifies the payload-level flattening:
+// action from payload.action, pr from payload.pull_request.number on
+// pull_request deliveries, and no flattening for event types that carry
+// nothing extra.
+func TestParseWebhookEvent_FlattenedKeys(t *testing.T) {
+	t.Run("pull_request opened", func(t *testing.T) {
+		raw := `{"provider":"github","event_type":"pull_request","delivery_id":"d1","received_at":"t","payload":{"action":"opened","pull_request":{"number":42,"draft":false,"user":{"login":"someone"}}}}`
+		payload, err := parseWebhookEvent(raw)
+		require.NoError(t, err)
+		require.Equal(t, "pull_request", payload["type"])
+		require.Equal(t, "opened", payload["action"])
+		require.Equal(t, "42", payload["pr"])
+	})
+
+	t.Run("pull_request synchronize from a bot is flattened alike", func(t *testing.T) {
+		raw := `{"provider":"github","event_type":"pull_request","delivery_id":"d2","received_at":"t","payload":{"action":"synchronize","pull_request":{"number":7,"draft":true,"user":{"login":"dependabot[bot]"}}}}`
+		payload, err := parseWebhookEvent(raw)
+		require.NoError(t, err)
+		require.Equal(t, "pull_request", payload["type"])
+		require.Equal(t, "synchronize", payload["action"])
+		require.Equal(t, "7", payload["pr"])
+	})
+
+	t.Run("ping has no action or pr", func(t *testing.T) {
+		raw := `{"provider":"github","event_type":"ping","delivery_id":"d3","received_at":"t","payload":{"zen":"keep it simple"}}`
+		payload, err := parseWebhookEvent(raw)
+		require.NoError(t, err)
+		require.Equal(t, "ping", payload["type"])
+		require.NotContains(t, payload, "action")
+		require.NotContains(t, payload, "pr")
+	})
+
+	t.Run("push has no action or pr", func(t *testing.T) {
+		raw := `{"provider":"github","event_type":"push","delivery_id":"d4","received_at":"t","payload":{"ref":"refs/heads/main"}}`
+		payload, err := parseWebhookEvent(raw)
+		require.NoError(t, err)
+		require.Equal(t, "push", payload["type"])
+		require.NotContains(t, payload, "action")
+		require.NotContains(t, payload, "pr")
+	})
 }
 
 // TestParseWebhookEvent_RejectsMalformed verifies strict validation: any
@@ -1325,9 +1367,55 @@ func TestHeadlessEventMode_PushDeliveryNoMatch(t *testing.T) {
 	code, stdout, stderr := runEventHeadless(t, raw)
 
 	require.Equal(t, 0, code, "stderr: %s", stderr)
-	require.Contains(t, stdout, "no ritual matched webhook_received")
+	require.Contains(t, stdout, "no ritual matched webhook")
 	require.Contains(t, stdout, `"push"`)
 	require.Contains(t, stdout, `"d67eccb4-e8e3-11f1-90fa-86ac38dcf04d"`)
+}
+
+// TestHeadlessEventMode_PullRequestOpenedTriggersReviewContribution is the
+// release-critical path: a real pull_request opened delivery normalizes with
+// flat type/action/pr keys and enacts review-contribution. Without a gh token
+// the ritual's background step fails (exit 1), which still proves the
+// trigger wired: the ritual ran and failed only at the gh preflight. Drafts
+// and bot-authored PRs travel the same code path, so the same delivery
+// shape covers them.
+func TestHeadlessEventMode_PullRequestOpenedTriggersReviewContribution(t *testing.T) {
+	setupIsolatedEventEnv(t)
+
+	raw := `{"provider":"github","event_type":"pull_request","delivery_id":"d-pr-1","received_at":"2026-11-25T15:21:09Z","payload":{"action":"opened","number":42,"pull_request":{"number":42,"draft":true,"user":{"login":"dependabot[bot]"},"title":"Bump deps"}}}`
+	_, stdout, stderr := runEventHeadless(t, raw)
+
+	combined := stdout + stderr
+	require.Contains(t, combined, "review-contribution",
+		"the pull_request opened delivery must enact review-contribution")
+	require.Contains(t, combined, "ritual review-contribution started",
+		"the ritual must reach its given step (gh preflight) — failing only there without a token")
+}
+
+// TestHeadlessEventMode_PullRequestSynchronizeTriggersReviewContribution
+// verifies a synchronize delivery re-reviews (a new push to an open PR).
+func TestHeadlessEventMode_PullRequestSynchronizeTriggersReviewContribution(t *testing.T) {
+	setupIsolatedEventEnv(t)
+
+	raw := `{"provider":"github","event_type":"pull_request","delivery_id":"d-pr-2","received_at":"2026-11-25T15:21:09Z","payload":{"action":"synchronize","number":42,"pull_request":{"number":42,"title":"Bump deps"}}}`
+	_, stdout, stderr := runEventHeadless(t, raw)
+
+	combined := stdout + stderr
+	require.Contains(t, combined, "review-contribution",
+		"the synchronize delivery must enact review-contribution")
+}
+
+// TestHeadlessEventMode_PullRequestClosedNoMatch verifies actions outside
+// opened|synchronize match no ritual and exit 0.
+func TestHeadlessEventMode_PullRequestClosedNoMatch(t *testing.T) {
+	setupIsolatedEventEnv(t)
+
+	raw := `{"provider":"github","event_type":"pull_request","delivery_id":"d-pr-3","received_at":"2026-11-25T15:21:09Z","payload":{"action":"closed","number":42,"pull_request":{"number":42,"title":"Bump deps"}}}`
+	code, stdout, stderr := runEventHeadless(t, raw)
+
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	require.Contains(t, stdout, "no ritual matched webhook")
+	require.NotContains(t, stdout, "review-contribution")
 }
 
 // TestHeadlessEventMode_SingleCourtStarted pins the Tian ledger to exactly

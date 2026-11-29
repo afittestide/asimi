@@ -401,6 +401,66 @@ func TestRitualRegistry_GetByEventAndPayload_Regex(t *testing.T) {
 		"the anchored 'ruler' filter must not match a prefix")
 }
 
+// TestRitualRegistry_FlatTypeActionTriggers verifies the flat type/action
+// trigger keys behave exactly like match entries: anchored-regex filters
+// against the event payload's type/action values, combinable with match and
+// standalone, without breaking match-based triggers.
+func TestRitualRegistry_FlatTypeActionTriggers(t *testing.T) {
+	registry := NewRitualRegistry()
+	require.NoError(t, registry.Register(&RitualDef{
+		Name: "review-contribution",
+		Triggers: []RitualTrigger{
+			{Event: "webhook", Type: "pull_request", Action: "opened|synchronize"},
+		},
+		Steps: []RitualStep{{Name: "s"}},
+	}))
+	require.NoError(t, registry.Register(&RitualDef{
+		Name: "hello",
+		Triggers: []RitualTrigger{
+			{Event: "webhook", Type: "ping"},
+		},
+		Steps: []RitualStep{{Name: "s"}},
+	}))
+	// match-based back-compat trigger must keep working alongside flat keys.
+	require.NoError(t, registry.Register(&RitualDef{
+		Name: "legacy",
+		Triggers: []RitualTrigger{
+			{Event: "webhook", Filter: map[string]string{"provider": "github"}},
+		},
+		Steps: []RitualStep{{Name: "s"}},
+	}))
+
+	matched := func(payload storage.JSON) map[string]bool {
+		out := map[string]bool{}
+		for _, r := range registry.GetByEventAndPayload("webhook", payload) {
+			out[r.Name] = true
+		}
+		return out
+	}
+
+	prOpened := storage.JSON{"type": "pull_request", "action": "opened", "pr": "42", "provider": "github"}
+	assert.Equal(t, map[string]bool{"review-contribution": true, "legacy": true}, matched(prOpened))
+	assert.Equal(t, map[string]bool{"review-contribution": true, "legacy": true},
+		matched(storage.JSON{"type": "pull_request", "action": "synchronize", "pr": "42", "provider": "github"}))
+
+	for _, action := range []string{"closed", "reopened", "edited"} {
+		assert.Equal(t, map[string]bool{"legacy": true},
+			matched(storage.JSON{"type": "pull_request", "action": action, "provider": "github"}),
+			"action %q must not trigger review-contribution", action)
+	}
+
+	// Anchored: the alternation must not match substrings of other values.
+	assert.Equal(t, map[string]bool{"legacy": true},
+		matched(storage.JSON{"type": "pull_request", "action": "reopened-synchronize", "provider": "github"}))
+
+	ping := storage.JSON{"type": "ping", "provider": "github"}
+	assert.Equal(t, map[string]bool{"hello": true, "legacy": true}, matched(ping))
+
+	// A push delivery matches nothing flat — only the wildcard match trigger.
+	assert.Equal(t, map[string]bool{"legacy": true},
+		matched(storage.JSON{"type": "push", "provider": "github"}))
+}
+
 // TestValidateRitual_RejectsInvalidFilterRegex: an uncompilable filter must be
 // a load-time error, not a silent never-match.
 func TestValidateRitual_RejectsInvalidFilterRegex(t *testing.T) {
@@ -414,6 +474,18 @@ func TestValidateRitual_RejectsInvalidFilterRegex(t *testing.T) {
 	err := ValidateRitual(def)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid regex")
+
+	// A flat action field is validated the same way.
+	def2 := &RitualDef{
+		Name: "bad-flat",
+		Triggers: []RitualTrigger{
+			{Event: "webhook", Action: "("},
+		},
+		Steps: []RitualStep{{Name: "s"}},
+	}
+	err2 := ValidateRitual(def2)
+	require.Error(t, err2)
+	assert.Contains(t, err2.Error(), "invalid regex")
 }
 
 // TestMergeWorktreeRitual_LoadsWithTriggerAndOneStep is the structural

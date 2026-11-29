@@ -280,10 +280,14 @@ type RitualDef struct {
 // Rituals is a list of ritual definitions.
 type Rituals []*RitualDef
 
-// RitualTrigger defines when a ritual can be invoked
+// RitualTrigger defines when a ritual can be invoked. The flat Type/Action
+// fields behave exactly like match entries: anchored-regex filters against
+// the event payload's "type" and "action" values.
 type RitualTrigger struct {
 	Event  string            `yaml:"event,omitempty"` // Event type that triggers this ritual
-	Filter map[string]string `yaml:"match,omitempty"` // payload matching; empty = no filtering
+	Type   string            `yaml:"type,omitempty"`  // Flat filter on payload "type" (anchored regex)
+	Action string            `yaml:"action,omitempty"` // Flat filter on payload "action" (anchored regex)
+	Filter map[string]string `yaml:"match,omitempty"`  // payload matching; empty = no filtering
 }
 
 // InputDef defines an input parameter for a ritual
@@ -402,7 +406,7 @@ func (r *RitualRegistry) GetByEventAndPayload(event string, payload storage.JSON
 // error here can only mean a programmatically-registered trigger; treat it as
 // a non-match rather than a panic.
 func (t RitualTrigger) matchesPayload(payload storage.JSON) bool {
-	for k, pattern := range t.Filter {
+	for k, pattern := range t.flatFilters() {
 		re, err := regexp.Compile("^(?:" + pattern + ")$")
 		if err != nil {
 			return false
@@ -412,6 +416,26 @@ func (t RitualTrigger) matchesPayload(payload storage.JSON) bool {
 		}
 	}
 	return true
+}
+
+// flatFilters returns the trigger's effective payload filters: the match map
+// plus the flat type/action fields, all behaving as anchored-regex filters
+// against the same payload keys.
+func (t RitualTrigger) flatFilters() map[string]string {
+	if t.Type == "" && t.Action == "" {
+		return t.Filter
+	}
+	filters := make(map[string]string, len(t.Filter)+2)
+	for k, v := range t.Filter {
+		filters[k] = v
+	}
+	if t.Type != "" {
+		filters["type"] = t.Type
+	}
+	if t.Action != "" {
+		filters["action"] = t.Action
+	}
+	return filters
 }
 
 // Clear removes all registered rituals.
@@ -495,7 +519,7 @@ func ValidateRitual(def *RitualDef) error {
 	// Validate trigger payload filters: an uncompilable regex must be a
 	// load-time error, not a silent never-match.
 	for _, trigger := range def.Triggers {
-		for key, pattern := range trigger.Filter {
+		for key, pattern := range trigger.flatFilters() {
 			if _, err := regexp.Compile("^(?:" + pattern + ")$"); err != nil {
 				return fmt.Errorf("ritual %q: trigger filter %q has invalid regex %q: %w",
 					def.Name, key, pattern, err)
