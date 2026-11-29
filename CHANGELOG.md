@@ -5,7 +5,7 @@ All [Semantic Versions](https://semver.org/spec/v2.0.0.html) of this project and
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.18.0] - 2026-11-29
 
 ### Added
 
@@ -27,11 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Per-realm seal chain (`intent` vs `earth`) and six derived edict statuses** — split seals by realm (`intent` for `chancellor -> ruler`, `earth` for `judge -> chancellor -> ruler`) with a v8-to-v9 migration; expanded derived edict statuses to `draft`, `intent-approved`, `active` (ritual running), `blocked`, `sealed`, and `cancelled`, and wired the TUI to prompt for Ruler intent approval when `(chancellor, intent)` is granted (e713)
 - **Zhengming answers no longer mutate edict intent/seals** — a Ruler's answer to a zhengming prompt is now applied to the prompt alone, never mutating the edict's intent or seals; triage also works for `intent-approved` and merging edicts (e1104)
 - **Trust dialog centers and owns the viewport** — the prompt is hidden while the trust dialog is open, the dialog is centered in the viewport, and the shortened welcome banner is folded into it (e1102)
+- **`--isolated-host` asks for YESNO host-mode approval instead of opening the trust dialog** — launching with `--isolated-host` now skips the sandbox-seams trust dialog and asks a direct YESNO confirmation to run commands on the host (declining exits the session, and `--handsoff` never auto-approves host execution); projects requesting no extra host assets now show a short single-line toast (`Sandbox: this project requests no extra host assets`) without a doc path (e1079)
 - **Session retention off by default and per-project** — `max_sessions` now defaults to `0`, which disables retention limits entirely, and session cleanup is scoped per project (e1103)
 
 ### Fixed
 
 - **`merge-worktree` guarded on a clean root working tree** — added `a clear working directory` to `merge-worktree`'s background guards and hardened `checkCleanWorkingDirectory` to inspect a fresh status of the root repository (`ProjectRoot`), failing immediately before any rebase or squash-merge runs when uncommitted changes are present instead of aborting mid-merge (e1120)
+- **`merge-worktree` fails fast when the edict has no branch** — added `the edict branch exists` background guard so `merge-worktree` checks for the edict's branch before landing and fails once immediately instead of burning retries and model turns on an edict with nothing to merge (e1111)
+- **Stale `:gates` pruning, honest resumed-gate framing, and ministers barred from sealing via `transition_edict`** — `:gates` now drops stale pending zhengming entries with no live waiter or running ritual; resuming a session after answering from `:gates` reports the elapsed days and the Ruler's verbatim answer; and `transition_edict` no longer accepts `sealed` (only `active` or `cancelled`), enforcing that sealing is exclusively the Ruler's act (e1087)
 - **Worktree ignored-file copying on macOS and concurrent `PodmanRunner` connection race** — `worktree.CopyIgnored` no longer relies on GNU-only `tar --ignore-failed-read` (which failed silently under macOS BSD `tar` and copied zero gitignored files into new edict worktrees), and `PodmanRunner` no longer races on the shared Podman HTTP client transport during concurrent initialization and command execution (e1119)
 - **All `[court]` config fields wired into Court construction** — both standalone (`ProvideCourt`) and daemon (`createCourt`) Court constructors previously cherry-picked only a subset of `[court]` settings and silently dropped fields like `step_idle_timeout` and ling configuration; they now forward all `[court]` fields via `CourtConfig.Resolved`, while keeping `project` checkout-derived and `isolated_host` caller-verified (e1088)
 - **`list_edicts` filtered by derived status after `LIMIT`** — filtered queries (such as `status="cancelled"` or `status="sealed"`) previously truncated to the newest `limit` rows before checking derived status, falsely reporting "none match" when matches lay beyond the limit, and reported the limit as `in_scope`; `list_edicts` now resolves and filters across the full scope before applying `limit` and reports the true scope size in `in_scope` (e1080)
@@ -48,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Developer tooling
 
 - **Vulnerability scan recipe renamed to `just get-vuln`** — renamed `just get-threats` to `just get-vuln` (writing reports to `heaven/vulns/`), updated the `release-version` ritual and `intent/docs/release-management.md` to match, consolidated `.agents/sandbox/Dockerfile` apt installs into one layer, and ignored generated `intent/guides/*/book/` mdBook build output in `.gitignore` (a54332af6, 63249954f)
+- **`heaven/` output directory alignment and `test-diagnose` recipe docs** — aligned `AGENTS.md` and `Justfile` comments with `./heaven/` output paths (including `./heaven/vulns/`) and documented the `just test-diagnose` recipe for diagnosing test hangs (e1114)
 
 ## [0.17.1] - 2026-11-21
 

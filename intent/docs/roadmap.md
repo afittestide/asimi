@@ -3,19 +3,16 @@
 ## v0.18.0
 
 ### Full Parallelism
-- Ling ignition on by default — the engine runs each ling in the edict's
+- [x] Ling ignition on by default — the engine runs each ling in the edict's
   worktree (e923), e1088 wired `[court] max_parallel_lings` into Court
   construction, and e1122 flips the default to `max_parallel_lings = 3` (with
   explicit `0` still disabling ignition) alongside compact per-tab
   `[L1]`/`[L2]` attribution across prose, thinking, banners, and tool calls
-- Drafting ritual — mints its own edict at step 0, long-lived per-minister sessions,
-  serialized lings (e1009; the Ruler's mechanism and its four open forks are recorded
-  in `intent/letters/e940.md`, Letter 4)
 
 ### Headless Cloud Factory (asimi-factory)
-- Event-driven headless mode via `--event` and the builtin `hello`
-  ritual (e1093, landed on `main`)
-- Root `Dockerfile` and multi-arch GHCR publishing (`ghcr.io/afittestide/asimi`)
+- [x] Event-driven headless mode via `--event` and the builtin `hello`
+  ritual (e1093, e1107, e1113)
+- [x] Root `Dockerfile` and multi-arch GHCR publishing (`ghcr.io/afittestide/asimi`)
   for the Cloud Run Job image (e1094)
 
 ### MCP Support (e661)
@@ -27,19 +24,24 @@ tools enter the registry, gated by minister realm permissions. Landing in
 v0.18.0 makes a headless terminal emulator MCP server available ahead of
 v0.20.0 nvim client development.
 
-- Bifrost-native `stdio`-only MCP client (connection, discovery, reconciliation)
-- Project `[[mcp.servers]]` gated in the launch-time trust dialog (`SeamMCPServer`);
+- [x] Bifrost-native `stdio`-only MCP client (connection, discovery, reconciliation)
+- [x] Project `[[mcp.servers]]` gated in the launch-time trust dialog (`SeamMCPServer`);
   only user config (`~/.config/asimi/asimi.conf`) may pre-classify without Rites
   + `propose`
-- General `propose` tool backed by a Court `ProposalHandler` registry for Ruler sealing
-- `mcp_tool_classifications` cache (per-project + cross-project reuse keyed by
+- [x] General `propose` tool backed by a Court `ProposalHandler` registry for Ruler sealing
+- [x] `mcp_tool_classifications` cache (per-project + cross-project reuse keyed by
   `schema_hash` and `command_hash`, `---------` sealed deny)
-- After e661, a headless terminal emulator (for nvim + terminal-bench drives) is
-  added via config alone.
+- [x] After e661, a headless terminal emulator (for nvim + terminal-bench drives) is
+  added via config alone (`ht-mcp` configured in `.agents/asimi.conf`).
 
 Ref: https://github.com/afittestide/asimi/issues/158
 
 ## v0.19.0
+
+### Drafting ritual (rolled forward from v0.18.0)
+- Drafting ritual — mints its own edict at step 0, long-lived per-minister sessions,
+  serialized lings (e1009; the Ruler's mechanism and its four open forks are recorded
+  in `intent/letters/e940.md`, Letter 4)
 
 ### Software Factory sandbox
 - Upgrade the per-project sandbox to a software factory built on a common lean
