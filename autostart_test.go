@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -632,6 +633,26 @@ func protoTestEnv(t *testing.T) string {
 	return resolved
 }
 
+// stubSpawnDaemon replaces the spawnDaemon seam for the duration of one test
+// and reports how many times it was called.
+//
+// A real spawn wrongs a unit test twice: os.Executable() is the test binary, so
+// the child re-runs this whole suite instead of becoming a daemon, and the
+// parent then blocks for the entire autostartReadyTimeout waiting for a
+// readiness byte that never comes. Tests that only care *that* the spawn path
+// was reached can stub it and assert instantly.
+func stubSpawnDaemon(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var calls atomic.Int32
+	orig := spawnDaemon
+	spawnDaemon = func(context.Context, string) error {
+		calls.Add(1)
+		return errors.New("stub spawnDaemon: unit test cannot spawn a daemon")
+	}
+	t.Cleanup(func() { spawnDaemon = orig })
+	return &calls
+}
+
 // TestConnectOrStartDaemonRefusesMismatchedProtocol proves a daemon
 // advertising a foreign protocol is never adopted: it is evicted (its
 // listener dies) and the failure surfaces as an actionable error naming
@@ -641,6 +662,9 @@ func protoTestEnv(t *testing.T) string {
 // of edict 1056 — never a silent adoption (edict 1056).
 func TestConnectOrStartDaemonRefusesMismatchedProtocol(t *testing.T) {
 	resolved := protoTestEnv(t)
+	// Eviction falls through to spawn. The unit-test spawn cannot succeed (see
+	// stubSpawnDaemon), so stub it instead of blocking out autostartReadyTimeout.
+	spawned := stubSpawnDaemon(t)
 
 	stopped := evictedFakeDaemon(t, resolved, rpc.PingResult{
 		Ok:         true,
@@ -659,6 +683,9 @@ func TestConnectOrStartDaemonRefusesMismatchedProtocol(t *testing.T) {
 		c.Close()
 	} else if !strings.Contains(err.Error(), "9.9.9-from-the-future") {
 		t.Fatalf("err = %v, want the stale daemon named", err)
+	}
+	if spawned.Load() == 0 {
+		t.Fatal("mismatched daemon was refused without attempting a respawn")
 	}
 
 	// The eviction must have SIGKILLed the daemon's pidfile target.
@@ -679,6 +706,7 @@ func TestConnectOrStartDaemonRefusesMismatchedProtocol(t *testing.T) {
 // mismatched one.
 func TestConnectOrStartDaemonRefusesVersionlessDaemon(t *testing.T) {
 	resolved := protoTestEnv(t)
+	spawned := stubSpawnDaemon(t)
 
 	stopped := evictedFakeDaemon(t, resolved, rpc.PingResult{Ok: true, InstanceID: "old-daemon"})
 
@@ -690,6 +718,9 @@ func TestConnectOrStartDaemonRefusesVersionlessDaemon(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "older daemon") {
 		t.Fatalf("err = %v, want the older daemon named", err)
+	}
+	if spawned.Load() == 0 {
+		t.Fatal("versionless daemon was refused without attempting a respawn")
 	}
 
 	select {

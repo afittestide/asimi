@@ -27,6 +27,15 @@ import (
 // machine can be slow, but much past this and something's wrong.
 const autostartReadyTimeout = 10 * time.Second
 
+// spawnDaemon is the process-spawning seam. Production re-execs this binary as
+// "asimi daemon"; tests substitute a stub.
+//
+// A unit test cannot spawn for real: os.Executable() is the test binary, so the
+// child re-runs this entire suite instead of becoming a daemon, never signals
+// ready, and the parent pays the full autostartReadyTimeout (recursively, for
+// each test that reaches this path).
+var spawnDaemon = spawnDaemonAndWait
+
 // connectOrStartDaemon resolves the default socket path and returns a
 // live, serving rpc.Conn — reusing a running daemon only if it proves
 // responsive, otherwise spawning a fresh one (self-exec "asimi daemon").
@@ -68,7 +77,7 @@ func connectOrStartDaemon(ctx context.Context) (*rpc.Conn, string, error) {
 			evictWedgedDaemon(path)
 			// Fall through to spawn. If the respawn fails, the error
 			// still names the stale daemon that was refused.
-			if spawnErr := spawnDaemonAndWait(ctx, path); spawnErr != nil {
+			if spawnErr := spawnDaemon(ctx, path); spawnErr != nil {
 				return nil, path, fmt.Errorf("%w; respawn also failed: %v", mismatch, spawnErr)
 			}
 			return dialFreshDaemon(path)
@@ -87,7 +96,7 @@ func connectOrStartDaemon(ctx context.Context) (*rpc.Conn, string, error) {
 		}
 	}
 
-	if err := spawnDaemonAndWait(ctx, path); err != nil {
+	if err := spawnDaemon(ctx, path); err != nil {
 		return nil, path, err
 	}
 	return dialFreshDaemon(path)

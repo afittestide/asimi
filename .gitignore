@@ -1,7 +1,6 @@
 # Binary
 asimi
 asimi_linux
-./agent
 .gocache/
 # Test output
 *.out
@@ -10,7 +9,6 @@ asimi_linux
 *.log
 *.txt
 coverage.*
-worktrees/
 .agents/worktrees/
 notes/
 tmp/

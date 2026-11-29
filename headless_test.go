@@ -1285,6 +1285,13 @@ func setupIsolatedEventEnv(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	// Each headless run builds a fresh fx graph, which resolves ProvideRepoInfo
+	// and shells out to git (status + diff --numstat). Headless mode never reads
+	// RepoInfo.Status — buildSetContextParams carries ProjectRoot/WorktreePath/
+	// Branch/Slug only — and this test skips git anyway via IsolatedHost, so the
+	// subprocess is pure dead time on a large or network-backed worktree. Use
+	// the same escape hatch the repo tests do (internal/repo/repo.go:118).
+	t.Setenv("ASIMI_SKIP_GIT_STATUS", "1")
 
 	origIsolated := cli.IsolatedHost
 	origHandsoff := cli.Handsoff
