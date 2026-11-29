@@ -46,12 +46,11 @@ type ChatMessage struct {
 	Indent  int
 	Type    MessageType // Type of message for proper rendering
 
-	// Owner is the attribution token (ling id) of the stream block that
-	// produced this message, and OwnerMinister the minister it ran under. Set
-	// for every ling block (attribution is unconditional); the visible prefix
-	// appears only when the chat holds more than one distinct owner. Empty for
-	// unattributed output (interactive sessions, ritual steps), which renders
-	// exactly as before.
+	// Owner is the attribution token (ling id) of the ling stream block or tool
+	// call that produced this message, and OwnerMinister the minister it ran
+	// under. Any non-empty Owner always renders with its compact per-tab ordinal
+	// prefix ("[L1] ", "[L2] ", ...). Empty for unattributed output (interactive
+	// sessions, non-ling ritual steps), which renders unchanged without a prefix.
 	Owner         string
 	OwnerMinister string
 
@@ -96,6 +95,13 @@ type ChatComponent struct {
 	// Tool call tracking - maps tool call ID to chat message index
 	toolCallMessageIndex map[string]int
 
+	// Per-tab ling ordinal assignment: maps ling_id -> 1-based ordinal (L1, L2, ...)
+	lingOrdinals    map[string]int
+	nextLingOrdinal int
+	// Lings whose stream error was already rendered via StreamErrorMsg, so a
+	// follow-up EventLingFailed does not emit a duplicate error banner.
+	lingErrorReported map[string]bool
+
 	// Indentation for nested workflow output
 	Indent     int
 	blockLines [][]int
@@ -126,19 +132,57 @@ const (
 	ritualPrefix   = "⛩️  " // Ritual enacted
 )
 
-// lingPrefix renders the attribution token for a ling-owned block or banner. It
-// returns "" when the producer is not a ling, so unattributed output renders
-// exactly as before. Callers gate it on there being more than one owner, so a
-// single-ling tab shows no token.
-func lingPrefix(lingID, minister string) string {
+// LingLabel assigns (on first sight) and returns the compact per-tab ordinal
+// label for a ling ("L1", "L2", ...). Returns "" when lingID is empty so
+// unattributed output stays unprefixed.
+func (c *ChatComponent) LingLabel(lingID string) string {
 	if lingID == "" {
 		return ""
 	}
-	token := lingID
-	if minister != "" {
-		token = minister + "/" + lingID
+	if c.lingOrdinals == nil {
+		c.lingOrdinals = make(map[string]int)
 	}
-	return "[" + token + "] "
+	ord, ok := c.lingOrdinals[lingID]
+	if !ok {
+		c.nextLingOrdinal++
+		ord = c.nextLingOrdinal
+		c.lingOrdinals[lingID] = ord
+	}
+	return fmt.Sprintf("L%d", ord)
+}
+
+// lingPrefix renders the compact attribution prefix ("[L1] ") for a ling-owned
+// block, tool call, or banner. Returns "" when lingID is empty.
+func (c *ChatComponent) lingPrefix(lingID string) string {
+	label := c.LingLabel(lingID)
+	if label == "" {
+		return ""
+	}
+	return "[" + label + "] "
+}
+
+// MarkLingErrorReported records that a stream error banner has already been
+// rendered for lingID so a subsequent EventLingFailed does not duplicate it.
+func (c *ChatComponent) MarkLingErrorReported(lingID string) {
+	if lingID == "" {
+		return
+	}
+	if c.lingErrorReported == nil {
+		c.lingErrorReported = make(map[string]bool)
+	}
+	c.lingErrorReported[lingID] = true
+}
+
+// ClearLingErrorReported resets the reported-error flag for lingID (e.g. on
+// EventLingStarted).
+func (c *ChatComponent) ClearLingErrorReported(lingID string) {
+	delete(c.lingErrorReported, lingID)
+}
+
+// LingErrorReported reports whether a stream error was already rendered for
+// lingID.
+func (c *ChatComponent) LingErrorReported(lingID string) bool {
+	return c.lingErrorReported[lingID]
 }
 
 // ChatMsgBuilder builds multi-line messages with tree prefixes.
@@ -298,6 +342,9 @@ func (c *ChatComponent) Clear() {
 	c.TouchDragging = false
 	c.rawSessionHistory = make([]string, 0)
 	c.toolCallMessageIndex = make(map[string]int)
+	c.lingOrdinals = make(map[string]int)
+	c.nextLingOrdinal = 0
+	c.lingErrorReported = make(map[string]bool)
 	c.Viewport.GotoTop()
 	c.UpdateContent()
 }
@@ -814,32 +861,8 @@ func (c *ChatComponent) HasAttributedMessages() bool {
 	return false
 }
 
-// hasMultipleOwners reports whether the chat holds blocks from more than one
-// distinct ling. Only then is attribution informative: with one owner the
-// prefix would be noise, so a single-ling edict (and a single-ling ritual tab)
-// renders exactly as it did before attribution existed.
-func (c *ChatComponent) hasMultipleOwners() bool {
-	owner := ""
-	for i := range c.Messages {
-		o := c.Messages[i].Owner
-		if o == "" {
-			continue
-		}
-		if owner == "" {
-			owner = o
-			continue
-		}
-		if o != owner {
-			return true
-		}
-	}
-	return false
-}
-
 // OwnerMinisterFor returns the minister a ling's blocks ran under, as recorded
-// on any of its blocks. It lets terminal banners render the same
-// "[minister/ling]" token as the blocks without adding a minister field to the
-// terminal wire messages (the information is already in the chat).
+// on any of its blocks.
 func (c *ChatComponent) OwnerMinisterFor(lingID string) string {
 	if lingID == "" {
 		return ""
@@ -856,7 +879,6 @@ func (c *ChatComponent) OwnerMinisterFor(lingID string) string {
 // Clears contentDirty — this is the work the flag tracks.
 func (c *ChatComponent) UpdateContent() {
 	c.contentDirty = false
-	showOwner := c.hasMultipleOwners()
 	var messageViews []string
 	for msgIdx, msg := range c.Messages {
 		var rendered string
@@ -865,10 +887,10 @@ func (c *ChatComponent) UpdateContent() {
 		if msg.Table != nil {
 			// Re-lay-out the table from its raw cells at the live width so it
 			// reflows on resize, and refresh the cached rendering.
-			rendered = c.renderTableMessage(msg.Table)
+			rendered = c.renderTableMessage(msg.Table, msg.Owner)
 			c.Messages[msgIdx].Content = rendered
 		} else {
-			rendered = c.renderSystemMessage(message, msg.Type, msg.Owner, msg.OwnerMinister, showOwner)
+			rendered = c.renderSystemMessage(message, msg.Type, msg.Owner)
 		}
 
 		// Apply indentation if needed
@@ -916,11 +938,9 @@ func (c *ChatComponent) UpdateContent() {
 
 // renderSystemMessage routes a non-table message to its type-specific
 // renderer. Split out of UpdateContent so the table-reflow path stays clear.
-// owner/minister are the ling attribution of a streamed block and showOwner says
-// whether the chat holds more than one owner and the prefix is therefore
-// informative. When either is empty the rendering is byte-for-byte what it has
-// always been.
-func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType, owner, minister string, showOwner bool) string {
+// owner is the ling attribution of a streamed block or tool call. When empty
+// the rendering is byte-for-byte what it has always been.
+func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType, owner string) string {
 	switch msgType {
 	case MessageTypeShell:
 		// Shell command input styling
@@ -932,10 +952,7 @@ func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType,
 		// Thinking/reasoning content styling
 		thinkingStyle := lipgloss.NewStyle().
 			Foreground(globalTheme.ThinkingColor)
-		attrib := ""
-		if showOwner {
-			attrib = lingPrefix(owner, minister)
-		}
+		attrib := c.lingPrefix(owner)
 		builder := NewChatMsgBuilder(attrib + "💭   ")
 		// Word wrap and split into lines (c.Width-1 for gutter, -6 for prefix,
 		// minus the attribution token when this ling's block is tagged)
@@ -984,10 +1001,7 @@ func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType,
 		default: // MessageTypeAI (streaming, not finalized)
 			prefix = lipgloss.NewStyle().Bold(true).Render(asimiPrefix)
 		}
-		attrib := ""
-		if showOwner {
-			attrib = lingPrefix(owner, minister)
-		}
+		attrib := c.lingPrefix(owner)
 		return prefix + attrib + c.renderMarkdown(message)
 
 	case MessageTypeGreeting:
@@ -1008,13 +1022,15 @@ func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType,
 		// Raw markdown re-rendered on every UpdateContent via the shared
 		// cached renderer, so it reflows at the live width on resize —
 		// exactly like MessageTypeAI.
-		return checkPrefix + " " + c.renderMarkdown(message)
+		attrib := c.lingPrefix(owner)
+		return attrib + checkPrefix + " " + c.renderMarkdown(message)
 	}
 
 	// Other messages (system, tool calls, etc.)
+	attrib := c.lingPrefix(owner)
 	messageStyle := lipgloss.NewStyle().
 		Foreground(globalTheme.TextColor)
-	return messageStyle.Render(wordwrap.String(message, c.Width-1)) // -1 for gutter
+	return messageStyle.Render(wordwrap.String(attrib+message, c.Width-1)) // -1 for gutter
 }
 
 // renderMarkdown renders markdown content with glamour
@@ -1087,19 +1103,20 @@ func (c *ChatComponent) formatToolResult(msg runners.ToolCallSuccessMsg) (string
 		return checkPrefix + " " + msg.Formatted, nil
 	}
 	table := &tableMessage{Env: env, Fallback: checkPrefix + " " + msg.Formatted}
-	return c.renderTableMessage(table), table
+	return c.renderTableMessage(table, msg.LingID), table
 }
 
 // renderTableMessage renders a retained table envelope at the live component
 // width, degrading to the tool's plain summary when the component is too narrow
 // to hold a table. Because it reads c.Width here, every render and resize
 // re-lays-out the table from its raw cells.
-func (c *ChatComponent) renderTableMessage(tm *tableMessage) string {
+func (c *ChatComponent) renderTableMessage(tm *tableMessage, owner string) string {
+	attrib := c.lingPrefix(owner)
 	table, ok := c.markdownTable(tm.Env)
 	if !ok {
-		return tm.Fallback
+		return attrib + tm.Fallback
 	}
-	return checkPrefix + " " + c.renderMarkdown(table)
+	return attrib + checkPrefix + " " + c.renderMarkdown(table)
 }
 
 // markdownTable builds a GitHub-style markdown table whose columns are
@@ -1448,7 +1465,10 @@ func (c *ChatComponent) ClearToolCallMessageIndex() {
 // HandleToolCallScheduled handles a scheduled tool call message
 func (c *ChatComponent) HandleToolCallScheduled(msg runners.ToolCallScheduledMsg) {
 	c.AppendToolCallMessage("📋 " + msg.Formatted)
-	c.SetToolCallMessageIndex(msg.CallID, len(c.Messages)-1)
+	idx := len(c.Messages) - 1
+	c.Messages[idx].Owner = msg.LingID
+	c.Messages[idx].OwnerMinister = msg.MinisterID
+	c.SetToolCallMessageIndex(msg.CallID, idx)
 }
 
 // HandleToolCallExecuting handles an executing tool call message
@@ -1457,10 +1477,16 @@ func (c *ChatComponent) HandleToolCallExecuting(msg runners.ToolCallExecutingMsg
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
 		c.Messages[idx].Content = formatted
+		if msg.LingID != "" {
+			c.Messages[idx].Owner = msg.LingID
+			c.Messages[idx].OwnerMinister = msg.MinisterID
+		}
 		c.contentDirty = true
 	} else {
 		// Fallback: add a new message if we don't have the index
 		c.AppendToolCallMessage(formatted)
+		c.Messages[len(c.Messages)-1].Owner = msg.LingID
+		c.Messages[len(c.Messages)-1].OwnerMinister = msg.MinisterID
 	}
 }
 
@@ -1476,6 +1502,10 @@ func (c *ChatComponent) HandleToolCallSuccess(msg runners.ToolCallSuccessMsg) {
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
 		c.Messages[idx].Content = formatted
 		c.Messages[idx].Table = table
+		if msg.LingID != "" {
+			c.Messages[idx].Owner = msg.LingID
+			c.Messages[idx].OwnerMinister = msg.MinisterID
+		}
 		if isMD {
 			c.Messages[idx].Type = MessageTypeMarkdown
 		} else {
@@ -1489,6 +1519,7 @@ func (c *ChatComponent) HandleToolCallSuccess(msg runners.ToolCallSuccessMsg) {
 		// table re-lays-out on later renders and resizes.
 		c.Messages = append(c.Messages, ChatMessage{
 			Content: formatted, Indent: c.Indent, Type: MessageTypeSystem, Table: table,
+			Owner: msg.LingID, OwnerMinister: msg.MinisterID,
 		})
 		if !c.ScrollLocked {
 			c.AutoScroll = true
@@ -1499,6 +1530,7 @@ func (c *ChatComponent) HandleToolCallSuccess(msg runners.ToolCallSuccessMsg) {
 		// Fallback: append the raw markdown so it re-renders at the live width.
 		c.Messages = append(c.Messages, ChatMessage{
 			Content: md, Indent: c.Indent, Type: MessageTypeMarkdown,
+			Owner: msg.LingID, OwnerMinister: msg.MinisterID,
 		})
 		if !c.ScrollLocked {
 			c.AutoScroll = true
@@ -1508,6 +1540,8 @@ func (c *ChatComponent) HandleToolCallSuccess(msg runners.ToolCallSuccessMsg) {
 	} else {
 		// Fallback: add a new message if we don't have the index
 		c.AppendToolCallMessage(formatted)
+		c.Messages[len(c.Messages)-1].Owner = msg.LingID
+		c.Messages[len(c.Messages)-1].OwnerMinister = msg.MinisterID
 	}
 }
 
@@ -1521,12 +1555,18 @@ func (c *ChatComponent) HandleToolCallError(msg runners.ToolCallErrorMsg) {
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
 		c.Messages[idx].Content = formatted
+		if msg.LingID != "" {
+			c.Messages[idx].Owner = msg.LingID
+			c.Messages[idx].OwnerMinister = msg.MinisterID
+		}
 		c.contentDirty = true
 		// Clean up the index mapping
 		c.DeleteToolCallMessageIndex(msg.CallID)
 	} else {
 		// Fallback: add a new message if we don't have the index
 		c.AppendToolCallMessage(formatted)
+		c.Messages[len(c.Messages)-1].Owner = msg.LingID
+		c.Messages[len(c.Messages)-1].OwnerMinister = msg.MinisterID
 	}
 }
 
@@ -1536,12 +1576,18 @@ func (c *ChatComponent) HandleToolCallAborted(msg runners.ToolCallAbortedMsg) {
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
 		c.Messages[idx].Content = formatted
+		if msg.LingID != "" {
+			c.Messages[idx].Owner = msg.LingID
+			c.Messages[idx].OwnerMinister = msg.MinisterID
+		}
 		c.contentDirty = true
 		// Clean up the index mapping
 		c.DeleteToolCallMessageIndex(msg.CallID)
 	} else {
 		// Fallback: add a new message if we don't have the index
 		c.AppendToolCallMessage(formatted)
+		c.Messages[len(c.Messages)-1].Owner = msg.LingID
+		c.Messages[len(c.Messages)-1].OwnerMinister = msg.MinisterID
 	}
 }
 func (c *ChatComponent) AddMarkdownMessage(message string) {

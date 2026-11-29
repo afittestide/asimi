@@ -52,10 +52,23 @@ The War ministry lives under strict constraints when it plans:
 
 ## Watching lings run
 
-In a fork-capable ritual like **castle-siege**, the implementing step **forks
-over the lings** — each ling is implemented in turn (batch size 1 by default),
-and completion is recorded as each finishes. You see this as the edict's work
-progressing, step by step.
+By default, automatic ling ignition runs up to **3 ready lings concurrently**
+per edict in the edict's worktree (`[court] max_parallel_lings = 3`; set it to
+`0` to disable automatic ignition). In a fork-capable ritual like
+**castle-siege**, the implementing step forks over the lings (batch size 1 by
+default), recording completion as each finishes.
+
+In the edict's TUI tab (`e<N>`), every ling is assigned a compact per-tab label
+(`L1`, `L2`, …) in start order. When a ling starts, the tab prints a one-line
+banner mapping the label to its minister, short ID, and task:
+
+```
+[L1] forge · 74183c66 — Add login endpoint
+```
+
+Every output produced by that ling — AI prose, thinking blocks, tool calls, and
+status/error banners — is prefixed with `[L1] ` (even when only one ling runs),
+while non-ling ritual steps and interactive minister tabs stay unprefixed.
 
 You can ask about an edict's lings at any time through the Secretary, or via
 the event ledger (lings emit `ling_created`, `ling_started`, `ling_completed`,

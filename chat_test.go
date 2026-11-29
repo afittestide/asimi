@@ -933,23 +933,22 @@ func TestAddAIChunkOwned_EmptyOwnerIsUnchanged(t *testing.T) {
 }
 
 // TestRenderSystemMessage_LingPrefixOnlyWhenAttributed verifies the visible
-// token: when the chat holds several owners, attributed blocks are labelled with
-// minister/ling; unattributed blocks carry no prefix at all.
+// token: attributed blocks are labelled with compact per-tab ordinals ([L1],
+// [L2], ...); unattributed blocks carry no prefix at all.
 func TestRenderSystemMessage_LingPrefixOnlyWhenAttributed(t *testing.T) {
 	chat := NewChatComponent(80, 20, false)
 
-	attributed := chat.renderSystemMessage("text", MessageTypeAI, "ling-a", "forge", true)
-	assert.Contains(t, attributed, "[forge/ling-a]")
+	attributed := chat.renderSystemMessage("text", MessageTypeAI, "ling-a")
+	assert.Contains(t, attributed, "[L1] ")
 
-	unattributed := chat.renderSystemMessage("text", MessageTypeAI, "", "", true)
+	unattributed := chat.renderSystemMessage("text", MessageTypeAI, "")
 	assert.NotContains(t, unattributed, "[")
 }
 
-// TestRenderSystemMessage_SingleOwnerHasNoPrefix pins backwards compatibility at
-// the point where it now lives: a tab whose blocks all belong to one ling shows
-// no attribution token, so a single-ling edict renders byte-for-byte as before,
-// even though the court always attributes its lings.
-func TestRenderSystemMessage_SingleOwnerHasNoPrefix(t *testing.T) {
+// TestRenderSystemMessage_SingleOwnerShowsOrdinalPrefix verifies that even a
+// single-ling run displays [L1] on its prose and thinking blocks, while
+// unowned (Owner == "") messages remain byte-for-byte unprefixed.
+func TestRenderSystemMessage_SingleOwnerShowsOrdinalPrefix(t *testing.T) {
 	chat := NewChatComponent(80, 20, false)
 	chat.AddAIChunkOwned("solo answer", "ling-solo", "forge")
 	chat.AddThinkingChunkOwned("solo reasoning", "ling-solo", "forge")
@@ -958,15 +957,16 @@ func TestRenderSystemMessage_SingleOwnerHasNoPrefix(t *testing.T) {
 	chat.UpdateContent()
 
 	view := chat.Viewport.View()
-	assert.NotContains(t, view, "[", "a single owner needs no attribution token")
+	assert.Contains(t, view, "[L1] ", "a single ling still shows its compact ordinal prefix")
 	assert.Contains(t, view, "solo answer")
+	assert.Contains(t, view, "solo reasoning")
 
-	// A second owner makes the prefix informative and it appears for both.
+	// A second owner receives L2 while the first keeps L1.
 	chat.AddAIChunkOwned("second answer", "ling-two", "judge")
 	chat.UpdateContent()
 	view = chat.Viewport.View()
-	assert.Contains(t, view, "[forge/ling-solo]")
-	assert.Contains(t, view, "[judge/ling-two]")
+	assert.Contains(t, view, "[L1] ")
+	assert.Contains(t, view, "[L2] ")
 
 	// Block splitting itself is unconditional, even for one owner.
 	assert.Len(t, chat.Messages, 3, "per-owner blocks are always separate")
@@ -1013,8 +1013,9 @@ func TestFinalizeLingAIMessages_OnlyFinalizesThatLing(t *testing.T) {
 
 // TestAddThinkingChunkOwned_KeepsConcurrentLingsSeparate covers the reasoning
 // half of attribution: thinking chunks of two lings sharing one tab must not
-// merge, and each block must be labelled with its own minister/ling token.
-// Without this a reader sees one long "💭" block and cannot tell who reasoned.
+// merge, and each block must be labelled with its compact per-tab ordinal
+// ("[L1]", "[L2]"). Without this a reader sees one long "💭" block and cannot
+// tell who reasoned.
 func TestAddThinkingChunkOwned_KeepsConcurrentLingsSeparate(t *testing.T) {
 	chat := NewChatComponent(80, 20, false)
 
@@ -1032,8 +1033,8 @@ func TestAddThinkingChunkOwned_KeepsConcurrentLingsSeparate(t *testing.T) {
 
 	chat.UpdateContent()
 	view := chat.Viewport.View()
-	assert.Contains(t, view, "[forge/ling-a]", "attributed reasoning must be labelled")
-	assert.Contains(t, view, "[judge/ling-b]")
+	assert.Contains(t, view, "[L1] 💭   weighing evidence", "attributed reasoning must be labelled")
+	assert.Contains(t, view, "[L2] 💭   judging slowly")
 }
 
 // TestAddThinkingChunkOwned_EmptyOwnerAndBlankChunk locks the two delegating
@@ -1117,81 +1118,51 @@ func TestFinalizeDeadLingAIMessages_ClosesOnlyDeadLings(t *testing.T) {
 	assert.Equal(t, MessageTypeAI, plain.Messages[0].Type)
 }
 
-// TestHasMultipleOwners_Semantics pins the predicate that decides whether the
-// visible attribution prefix appears. It must count DISTINCT owners across the
-// whole chat, not merely adjacent changes: concurrent lings interleave (A,B,A),
-// so an adjacency-based test would hide the prefix exactly when it matters.
-func TestHasMultipleOwners_Semantics(t *testing.T) {
-	t.Run("interleaved owners", func(t *testing.T) {
-		c := NewChatComponent(80, 20, false)
-		c.AddAIChunkOwned("1", "ling-a", "forge")
-		c.AddAIChunkOwned("2", "ling-b", "judge")
-		c.AddAIChunkOwned("3", "ling-a", "forge")
-		assert.True(t, c.hasMultipleOwners(), "A,B,A holds two distinct owners")
-	})
+// TestLingLabel_FirstSeenOrdinalsAndClear verifies per-tab ordinal assignment
+// (L1, L2, ...) in first-seen order and that Clear() resets the numbering.
+func TestLingLabel_FirstSeenOrdinalsAndClear(t *testing.T) {
+	c := NewChatComponent(80, 20, false)
+	assert.Equal(t, "", c.LingLabel(""))
+	assert.Equal(t, "", c.lingPrefix(""))
 
-	t.Run("repeated second owner", func(t *testing.T) {
-		c := NewChatComponent(80, 20, false)
-		c.AddAIChunkOwned("1", "ling-a", "forge")
-		c.AddAIChunkOwned("2", "ling-b", "judge")
-		c.AddAIChunkOwned("3", "ling-b", "judge")
-		c.AddAIChunkOwned("4", "ling-a", "forge")
-		assert.True(t, c.hasMultipleOwners())
-	})
+	assert.Equal(t, "L1", c.LingLabel("ling-a"))
+	assert.Equal(t, "L2", c.LingLabel("ling-b"))
+	assert.Equal(t, "L1", c.LingLabel("ling-a"), "repeated lookup returns the same ordinal")
+	assert.Equal(t, "[L2] ", c.lingPrefix("ling-b"))
 
-	t.Run("single owner", func(t *testing.T) {
-		c := NewChatComponent(80, 20, false)
-		c.AddAIChunkOwned("1", "ling-a", "forge")
-		assert.False(t, c.hasMultipleOwners(), "one owner needs no prefix")
-	})
-
-	t.Run("no owners", func(t *testing.T) {
-		c := NewChatComponent(80, 20, false)
-		c.AddAIChunk("plain")
-		assert.False(t, c.hasMultipleOwners())
-	})
-
-	t.Run("unowned messages between owned ones", func(t *testing.T) {
-		c := NewChatComponent(80, 20, false)
-		c.AddAIChunkOwned("1", "ling-a", "forge")
-		c.AddAIChunk("plain")
-		assert.False(t, c.hasMultipleOwners(),
-			"unowned messages are not owners and must not trigger the prefix")
-	})
+	c.Clear()
+	assert.Equal(t, "L1", c.LingLabel("ling-b"), "Clear resets per-tab ordinals")
 }
 
-// TestLingBanner_NamesLingOnlyWhenMultipleOwners pins the banner rule added for
-// per-ling terminal events: on a multi-ling tab the ruler must see WHICH ling
-// died, while a single-ling tab's banners stay byte-for-byte unchanged.
-func TestLingBanner_NamesLingOnlyWhenMultipleOwners(t *testing.T) {
+// TestLingBanner_AlwaysPrefixesLingOutputs verifies that lingBanner always
+// prepends the compact [L1] / [L2] prefix when lingID != "" (even on a
+// single-ling tab), while channel-wide banners (lingID == "") stay unchanged.
+func TestLingBanner_AlwaysPrefixesLingOutputs(t *testing.T) {
 	single := NewChatComponent(80, 20, false)
 	single.AddAIChunkOwned("a", "ling-1", "forge")
 	single.UpdateContent()
-	assert.Equal(t, "ABORTED", lingBanner(single, "ling-1", "ABORTED"),
-		"a lone owner's banner carries no token")
+	assert.Equal(t, "[L1] ABORTED", lingBanner(single, "ling-1", "ABORTED"),
+		"even a lone ling's banner carries its compact ordinal prefix")
+	assert.Equal(t, "\n[L1] ❌ Model Error: boom", lingBanner(single, "ling-1", "\n❌ Model Error: boom"),
+		"leading newlines stay before the prefix so the ordinal sits on the banner line")
+	assert.Equal(t, "\n\n[L1] ABORTED", lingBanner(single, "ling-1", "\n\nABORTED"))
 
 	multi := NewChatComponent(80, 20, false)
 	multi.AddAIChunkOwned("a", "ling-1", "forge")
 	multi.AddAIChunkOwned("b", "ling-2", "judge")
 	multi.UpdateContent()
-	assert.Contains(t, lingBanner(multi, "ling-1", "ABORTED"), "[forge/ling-1]",
-		"a multi-ling banner names the ling that died, with the token the blocks use")
-	assert.NotContains(t, lingBanner(multi, "ling-1", "ABORTED"), "ling-2")
+	assert.Equal(t, "[L1] ABORTED", lingBanner(multi, "ling-1", "ABORTED"))
+	assert.Equal(t, "[L2] ABORTED", lingBanner(multi, "ling-2", "ABORTED"))
 
-	// A ling with no recorded block has no known minister; the banner still
-	// names the ling rather than swallowing the attribution.
-	assert.Contains(t, lingBanner(multi, "ling-9", "ABORTED"), "[ling-9]",
-		"an unattributed-minister banner still names the ling")
+	// A ling with no prior block still gets an ordinal assigned on first sight.
+	assert.Equal(t, "[L3] ABORTED", lingBanner(multi, "ling-9", "ABORTED"))
 
 	assert.Equal(t, "ABORTED", lingBanner(multi, "", "ABORTED"),
 		"a channel-wide event has no ling to name")
 }
 
-// TestOwnerMinisterFor_ResolvesFromTheLingsOwnBlocks pins the resolver that lets
-// terminal banners use the same "[minister/ling]" token as the blocks without
-// widening the terminal wire messages. It must never invent a minister: an
-// unknown ling, a ling whose blocks recorded no minister, and the empty ling id
-// all resolve to "" so lingPrefix falls back to the bare "[ling]" form.
+// TestOwnerMinisterFor_ResolvesFromTheLingsOwnBlocks pins the resolver that
+// looks up the minister recorded on a ling's blocks.
 func TestOwnerMinisterFor_ResolvesFromTheLingsOwnBlocks(t *testing.T) {
 	c := NewChatComponent(80, 20, false)
 	c.AddAIChunkOwned("a", "ling-1", "forge")
@@ -1203,11 +1174,164 @@ func TestOwnerMinisterFor_ResolvesFromTheLingsOwnBlocks(t *testing.T) {
 	assert.Empty(t, c.OwnerMinisterFor(""), "no ling, no minister")
 	assert.Empty(t, c.OwnerMinisterFor("ling-unknown"), "an unknown ling has no minister")
 
-	// A ling whose block recorded no minister stays without one — the banner
-	// must not borrow another ling's minister.
 	bare := NewChatComponent(80, 20, false)
 	bare.AddAIChunkOwned("a", "ling-3", "")
 	assert.Empty(t, bare.OwnerMinisterFor("ling-3"))
-	assert.Contains(t, lingPrefix("ling-3", bare.OwnerMinisterFor("ling-3")), "[ling-3]",
-		"the bare form still names the ling")
+	assert.Equal(t, "[L1] ", bare.lingPrefix("ling-3"))
+}
+
+// TestToolCallLingAttribution verifies that attributed tool calls render with
+// [L1] / [L2] across all lifecycle states (scheduled, executing, success,
+// markdown, table, error, aborted), while unattributed tool calls render
+// unchanged without any prefix.
+func TestToolCallLingAttribution(t *testing.T) {
+	c := NewChatComponent(80, 20, false)
+
+	// Unattributed tool call stays unprefixed.
+	c.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID:    "c0",
+		Formatted: "read_file(a.go)",
+	})
+	c.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:    "c0",
+		Formatted: "read_file(a.go)",
+		Result:    "ok",
+	})
+
+	// Attributed tool call for ling-1 -> [L1]
+	c.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID:     "c1",
+		LingID:     "ling-1",
+		MinisterID: "forge",
+		Formatted:  "read_file(b.go)",
+	})
+	c.UpdateContent()
+	assert.Contains(t, c.Viewport.View(), "[L1] 📋 read_file(b.go)")
+
+	c.HandleToolCallExecuting(runners.ToolCallExecutingMsg{
+		CallID:     "c1",
+		LingID:     "ling-1",
+		MinisterID: "forge",
+		Formatted:  "read_file(b.go)",
+	})
+	c.UpdateContent()
+	assert.Contains(t, c.Viewport.View(), "[L1] ⚙️ read_file(b.go)")
+
+	c.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:     "c1",
+		LingID:     "ling-1",
+		MinisterID: "forge",
+		Formatted:  "read_file(b.go)",
+		Result:     "ok",
+	})
+	c.UpdateContent()
+	assert.Contains(t, c.Viewport.View(), "[L1] ✓ read_file(b.go)")
+
+	// Attributed error for ling-2 -> [L2]
+	c.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID:     "c2",
+		LingID:     "ling-2",
+		MinisterID: "judge",
+		Formatted:  "run_shell_command(go test)",
+	})
+	c.HandleToolCallError(runners.ToolCallErrorMsg{
+		CallID:     "c2",
+		LingID:     "ling-2",
+		MinisterID: "judge",
+		Formatted:  "run_shell_command(go test)",
+		Error:      "exit status 1",
+	})
+	c.UpdateContent()
+	assert.Contains(t, c.Viewport.View(), "[L2] ⁉️ run_shell_command(go test)")
+
+	// Attributed abort for ling-1 -> [L1]
+	c.HandleToolCallAborted(runners.ToolCallAbortedMsg{
+		CallID:     "c3",
+		LingID:     "ling-1",
+		MinisterID: "forge",
+		Formatted:  "write_file(c.go)",
+		Reason:     "sandbox restarted",
+	})
+	c.UpdateContent()
+	assert.Contains(t, c.Viewport.View(), "[L1] 🚫 write_file(c.go)")
+
+	// Unattributed c0 has no "[L" prefix.
+	assert.Contains(t, c.Viewport.View(), "✓ read_file(a.go)")
+	assert.NotContains(t, c.Viewport.View(), "[L1] ✓ read_file(a.go)")
+
+	// Attributed markdown tool result: indexed update path and unindexed fallback.
+	mdPayload := `{"format":"markdown","content":"hello md"}`
+	c.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID:     "c-md-idx",
+		LingID:     "ling-1",
+		MinisterID: "forge",
+		Formatted:  "md_tool()",
+	})
+	c.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:     "c-md-idx",
+		LingID:     "ling-1",
+		MinisterID: "forge",
+		Formatted:  "md_tool()",
+		Result:     mdPayload,
+	})
+	c.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:     "c-md-fallback",
+		LingID:     "ling-2",
+		MinisterID: "judge",
+		Formatted:  "md_tool2()",
+		Result:     mdPayload,
+	})
+	c.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:    "c-md-unowned",
+		Formatted: "md_plain()",
+		Result:    `{"format":"markdown","content":"plain md"}`,
+	})
+	c.UpdateContent()
+	view := c.Viewport.View()
+	assert.Contains(t, view, "[L1] ✓ hello md")
+	assert.Contains(t, view, "[L2] ✓ hello md")
+	assert.Contains(t, view, "✓ plain md")
+	assert.NotContains(t, view, "[L1] ✓ plain md")
+
+	// Attributed table tool result: wide table rendering (indexed + fallback) and narrow fallback.
+	tblPayload := `{"format":"markdown_table","columns":["Col"],"rows":[["Val"]]}`
+	tc := NewChatComponent(80, 20, false)
+	tc.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID:     "t-idx",
+		LingID:     "ling-1",
+		MinisterID: "forge",
+		Formatted:  "tbl_idx()",
+	})
+	tc.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:     "t-idx",
+		LingID:     "ling-1",
+		MinisterID: "forge",
+		Formatted:  "tbl_idx()",
+		Result:     tblPayload,
+	})
+	tc.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:     "t-fb",
+		LingID:     "ling-2",
+		MinisterID: "judge",
+		Formatted:  "tbl_fb()",
+		Result:     tblPayload,
+	})
+	tc.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:    "t-unowned",
+		Formatted: "tbl_plain()",
+		Result:    tblPayload,
+	})
+	tc.UpdateContent()
+	wideView := tc.Viewport.View()
+	assert.Contains(t, wideView, "[L1] ✓ ")
+	assert.Contains(t, wideView, "[L2] ✓ ")
+	assert.Contains(t, wideView, "Val")
+	assert.Equal(t, "", tc.Messages[2].Owner)
+
+	// Narrow width degrades to fallback summary while keeping [L1]/[L2] prefix on owned tables.
+	tc.SetSize(5, 20)
+	tc.UpdateContent()
+	assert.Contains(t, tc.Messages[0].Content, "[L1] ✓ tbl_idx()")
+	assert.Contains(t, tc.Messages[1].Content, "[L2] ✓ tbl_fb()")
+	assert.Equal(t, "✓ tbl_plain()", tc.Messages[2].Content)
 }

@@ -649,6 +649,47 @@ func TestSession_AppendMessage_EmptyContent(t *testing.T) {
 	assert.Equal(t, initialLen, len(sess.messages))
 }
 
+func TestSession_SetLingAttributionPropagatesToScheduler(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var msgs []any
+	notify := func(m any) {
+		mu.Lock()
+		msgs = append(msgs, m)
+		mu.Unlock()
+	}
+	sess, err := NewSession(nil, &SessionConfig{}, nil, nil, notify, "e1122", "")
+	require.NoError(t, err)
+	require.NotNil(t, sess.scheduler)
+
+	sess.SetLingAttribution("ling-42", "forge")
+
+	ch := sess.scheduler.Schedule(context.Background(), &noopTool{}, "{}")
+	<-ch
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotEmpty(t, msgs)
+	var sawAttributed bool
+	for _, m := range msgs {
+		if v, ok := m.(runners.ToolCallScheduledMsg); ok {
+			assert.Equal(t, "ling-42", v.LingID)
+			assert.Equal(t, "forge", v.MinisterID)
+			sawAttributed = true
+		}
+	}
+	assert.True(t, sawAttributed)
+}
+
+type noopTool struct{}
+
+func (n *noopTool) Name() string                                        { return "noop" }
+func (n *noopTool) Description() string                                 { return "noop" }
+func (n *noopTool) Call(ctx context.Context, input string) (string, error) { return "ok", nil }
+func (n *noopTool) Format(input, result string, err error) string       { return "noop" }
+func (n *noopTool) ParameterSchema() map[string]any                     { return nil }
+
 func TestSession_AppendMessage_WithToolCalls(t *testing.T) {
 	t.Parallel()
 

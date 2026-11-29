@@ -3740,6 +3740,8 @@ func TestIgniteLings_EnsuresEdictWorktree(t *testing.T) {
 	require.NotNil(t, started, "the ling_started event must carry the routing")
 	assert.Equal(t, wtRoot, started["worktree"], "the ling must be routed into the edict worktree")
 	assert.Equal(t, true, started["is_worktree"], "the ling's session must be marked as worktree-bound")
+	assert.Equal(t, shortDescription("worktree task"), started["description"],
+		"the ling_started payload must carry the short task description")
 	assert.Equal(t, s.projectRoot(), s.mutationRunner.(*lingMutationRunner).repoInfoRoot(),
 		"ProjectRoot must stay the main tree")
 }

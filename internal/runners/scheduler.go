@@ -63,6 +63,8 @@ type CoreToolScheduler struct {
 	resultChans    map[string]chan ToolCallResult
 	notify         func(any)
 	channelID      string
+	lingID         string
+	ministerID     string
 }
 
 // NewCoreToolScheduler creates a new CoreToolScheduler
@@ -83,6 +85,15 @@ func (s *CoreToolScheduler) SetNotify(notify func(any), channelID string) {
 	defer s.mu.Unlock()
 	s.notify = notify
 	s.channelID = channelID
+}
+
+// SetLingAttribution sets the ling and minister identity stamped onto tool call
+// notifications emitted by this scheduler.
+func (s *CoreToolScheduler) SetLingAttribution(lingID, ministerID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lingID = lingID
+	s.ministerID = ministerID
 }
 
 // sendNotifications dispatches notifications outside the scheduler mutex
@@ -120,12 +131,14 @@ func (s *CoreToolScheduler) Schedule(ctx context.Context, tool Tool, input strin
 	var notifications []any
 	if s.notify != nil {
 		notifications = append(notifications, ToolCallScheduledMsg{
-			ChannelID: s.channelID,
-			CallID:    id,
-			ToolName:  call.Tool.Name(),
-			Input:     call.Input,
-			Status:    string(StatusScheduled),
-			Formatted: call.Tool.Format(call.Input, "", nil),
+			ChannelID:  s.channelID,
+			LingID:     s.lingID,
+			MinisterID: s.ministerID,
+			CallID:     id,
+			ToolName:   call.Tool.Name(),
+			Input:      call.Input,
+			Status:     string(StatusScheduled),
+			Formatted:  call.Tool.Format(call.Input, "", nil),
 		})
 	}
 	notifications = append(notifications, s.processQueue()...)
@@ -147,12 +160,14 @@ func (s *CoreToolScheduler) processQueue() []any {
 		call.Status = StatusExecuting
 		if s.notify != nil {
 			notifications = append(notifications, ToolCallExecutingMsg{
-				ChannelID: s.channelID,
-				CallID:    call.ID,
-				ToolName:  call.Tool.Name(),
-				Input:     call.Input,
-				Status:    string(StatusExecuting),
-				Formatted: call.Tool.Format(call.Input, "", nil),
+				ChannelID:  s.channelID,
+				LingID:     s.lingID,
+				MinisterID: s.ministerID,
+				CallID:     call.ID,
+				ToolName:   call.Tool.Name(),
+				Input:      call.Input,
+				Status:     string(StatusExecuting),
+				Formatted:  call.Tool.Format(call.Input, "", nil),
 			})
 		}
 
@@ -176,13 +191,15 @@ func (s *CoreToolScheduler) executeCall(call *ToolCall) {
 		call.Error = err
 		if s.notify != nil {
 			notifications = append(notifications, ToolCallErrorMsg{
-				ChannelID: s.channelID,
-				CallID:    call.ID,
-				ToolName:  call.Tool.Name(),
-				Input:     call.Input,
-				Status:    string(StatusError),
-				Error:     err.Error(),
-				Formatted: call.Tool.Format(call.Input, "", err),
+				ChannelID:  s.channelID,
+				LingID:     s.lingID,
+				MinisterID: s.ministerID,
+				CallID:     call.ID,
+				ToolName:   call.Tool.Name(),
+				Input:      call.Input,
+				Status:     string(StatusError),
+				Error:      err.Error(),
+				Formatted:  call.Tool.Format(call.Input, "", err),
 			})
 		}
 	} else {
@@ -190,13 +207,15 @@ func (s *CoreToolScheduler) executeCall(call *ToolCall) {
 		call.Result = output
 		if s.notify != nil {
 			notifications = append(notifications, ToolCallSuccessMsg{
-				ChannelID: s.channelID,
-				CallID:    call.ID,
-				ToolName:  call.Tool.Name(),
-				Input:     call.Input,
-				Status:    string(StatusSuccess),
-				Result:    output,
-				Formatted: call.Tool.Format(call.Input, output, nil),
+				ChannelID:  s.channelID,
+				LingID:     s.lingID,
+				MinisterID: s.ministerID,
+				CallID:     call.ID,
+				ToolName:   call.Tool.Name(),
+				Input:      call.Input,
+				Status:     string(StatusSuccess),
+				Result:     output,
+				Formatted:  call.Tool.Format(call.Input, output, nil),
 			})
 		}
 	}
@@ -260,13 +279,15 @@ func (s *CoreToolScheduler) ClearQueue() int {
 
 		if s.notify != nil {
 			notifications = append(notifications, ToolCallAbortedMsg{
-				ChannelID: s.channelID,
-				CallID:    call.ID,
-				ToolName:  call.Tool.Name(),
-				Input:     call.Input,
-				Status:    string(StatusAborted),
-				Reason:    abortErr.Error(),
-				Formatted: call.Tool.Format(call.Input, "", abortErr),
+				ChannelID:  s.channelID,
+				LingID:     s.lingID,
+				MinisterID: s.ministerID,
+				CallID:     call.ID,
+				ToolName:   call.Tool.Name(),
+				Input:      call.Input,
+				Status:     string(StatusAborted),
+				Reason:     abortErr.Error(),
+				Formatted:  call.Tool.Format(call.Input, "", abortErr),
 			})
 		}
 
@@ -285,13 +306,15 @@ func (s *CoreToolScheduler) ClearQueue() int {
 
 		if s.notify != nil {
 			notifications = append(notifications, ToolCallAbortedMsg{
-				ChannelID: s.channelID,
-				CallID:    call.ID,
-				ToolName:  call.Tool.Name(),
-				Input:     call.Input,
-				Status:    string(StatusAborted),
-				Reason:    abortErr.Error(),
-				Formatted: call.Tool.Format(call.Input, "", abortErr),
+				ChannelID:  s.channelID,
+				LingID:     s.lingID,
+				MinisterID: s.ministerID,
+				CallID:     call.ID,
+				ToolName:   call.Tool.Name(),
+				Input:      call.Input,
+				Status:     string(StatusAborted),
+				Reason:     abortErr.Error(),
+				Formatted:  call.Tool.Format(call.Input, "", abortErr),
 			})
 		}
 
@@ -317,54 +340,66 @@ func (s *CoreToolScheduler) ClearQueue() int {
 
 // Messages for bubbletea
 type ToolCallScheduledMsg struct {
-	ChannelID string `msgpack:"channel_id"`
-	CallID    string `msgpack:"call_id"`
-	ToolName  string `msgpack:"tool_name"`
-	Input     string `msgpack:"input"`
-	Status    string `msgpack:"status"`
-	Formatted string `msgpack:"formatted,omitempty"`
+	ChannelID  string `msgpack:"channel_id"`
+	LingID     string `msgpack:"ling_id,omitempty"`
+	MinisterID string `msgpack:"minister_id,omitempty"`
+	CallID     string `msgpack:"call_id"`
+	ToolName   string `msgpack:"tool_name"`
+	Input      string `msgpack:"input"`
+	Status     string `msgpack:"status"`
+	Formatted  string `msgpack:"formatted,omitempty"`
 }
 type ToolCallExecutingMsg struct {
-	ChannelID string `msgpack:"channel_id"`
-	CallID    string `msgpack:"call_id"`
-	ToolName  string `msgpack:"tool_name"`
-	Input     string `msgpack:"input"`
-	Status    string `msgpack:"status"`
-	Formatted string `msgpack:"formatted,omitempty"`
+	ChannelID  string `msgpack:"channel_id"`
+	LingID     string `msgpack:"ling_id,omitempty"`
+	MinisterID string `msgpack:"minister_id,omitempty"`
+	CallID     string `msgpack:"call_id"`
+	ToolName   string `msgpack:"tool_name"`
+	Input      string `msgpack:"input"`
+	Status     string `msgpack:"status"`
+	Formatted  string `msgpack:"formatted,omitempty"`
 }
 type ToolCallWaitingForApprovalMsg struct {
-	ChannelID string `msgpack:"channel_id"`
-	CallID    string `msgpack:"call_id"`
-	ToolName  string `msgpack:"tool_name"`
-	Input     string `msgpack:"input"`
-	Status    string `msgpack:"status"`
-	Command   string `msgpack:"command"`
-	Formatted string `msgpack:"formatted,omitempty"`
+	ChannelID  string `msgpack:"channel_id"`
+	LingID     string `msgpack:"ling_id,omitempty"`
+	MinisterID string `msgpack:"minister_id,omitempty"`
+	CallID     string `msgpack:"call_id"`
+	ToolName   string `msgpack:"tool_name"`
+	Input      string `msgpack:"input"`
+	Status     string `msgpack:"status"`
+	Command    string `msgpack:"command"`
+	Formatted  string `msgpack:"formatted,omitempty"`
 }
 type ToolCallSuccessMsg struct {
-	ChannelID string `msgpack:"channel_id"`
-	CallID    string `msgpack:"call_id"`
-	ToolName  string `msgpack:"tool_name"`
-	Input     string `msgpack:"input"`
-	Status    string `msgpack:"status"`
-	Result    string `msgpack:"result"`
-	Formatted string `msgpack:"formatted,omitempty"`
+	ChannelID  string `msgpack:"channel_id"`
+	LingID     string `msgpack:"ling_id,omitempty"`
+	MinisterID string `msgpack:"minister_id,omitempty"`
+	CallID     string `msgpack:"call_id"`
+	ToolName   string `msgpack:"tool_name"`
+	Input      string `msgpack:"input"`
+	Status     string `msgpack:"status"`
+	Result     string `msgpack:"result"`
+	Formatted  string `msgpack:"formatted,omitempty"`
 }
 type ToolCallErrorMsg struct {
-	ChannelID string `msgpack:"channel_id"`
-	CallID    string `msgpack:"call_id"`
-	ToolName  string `msgpack:"tool_name"`
-	Input     string `msgpack:"input"`
-	Status    string `msgpack:"status"`
-	Error     string `msgpack:"error"`
-	Formatted string `msgpack:"formatted,omitempty"`
+	ChannelID  string `msgpack:"channel_id"`
+	LingID     string `msgpack:"ling_id,omitempty"`
+	MinisterID string `msgpack:"minister_id,omitempty"`
+	CallID     string `msgpack:"call_id"`
+	ToolName   string `msgpack:"tool_name"`
+	Input      string `msgpack:"input"`
+	Status     string `msgpack:"status"`
+	Error      string `msgpack:"error"`
+	Formatted  string `msgpack:"formatted,omitempty"`
 }
 type ToolCallAbortedMsg struct {
-	ChannelID string `msgpack:"channel_id"`
-	CallID    string `msgpack:"call_id"`
-	ToolName  string `msgpack:"tool_name"`
-	Input     string `msgpack:"input"`
-	Status    string `msgpack:"status"`
-	Reason    string `msgpack:"reason"`
-	Formatted string `msgpack:"formatted,omitempty"`
+	ChannelID  string `msgpack:"channel_id"`
+	LingID     string `msgpack:"ling_id,omitempty"`
+	MinisterID string `msgpack:"minister_id,omitempty"`
+	CallID     string `msgpack:"call_id"`
+	ToolName   string `msgpack:"tool_name"`
+	Input      string `msgpack:"input"`
+	Status     string `msgpack:"status"`
+	Reason     string `msgpack:"reason"`
+	Formatted  string `msgpack:"formatted,omitempty"`
 }

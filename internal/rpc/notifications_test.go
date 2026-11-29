@@ -261,3 +261,25 @@ func TestNotificationRegistriesAreSymmetric(t *testing.T) {
 		assert.True(t, methods[method], "method %q has a decoder but no sender type", method)
 	}
 }
+
+func TestToolCallLingAttributionRoundTrip(t *testing.T) {
+	cases := []any{
+		runners.ToolCallScheduledMsg{ChannelID: "e1122", LingID: "ling-1", MinisterID: "forge", CallID: "c1", ToolName: "read_file"},
+		runners.ToolCallExecutingMsg{ChannelID: "e1122", LingID: "ling-1", MinisterID: "forge", CallID: "c1", ToolName: "read_file"},
+		runners.ToolCallWaitingForApprovalMsg{ChannelID: "e1122", LingID: "ling-1", MinisterID: "forge", CallID: "c1", ToolName: "run_shell_command", Command: "ls"},
+		runners.ToolCallSuccessMsg{ChannelID: "e1122", LingID: "ling-1", MinisterID: "forge", CallID: "c1", ToolName: "read_file", Result: "ok"},
+		runners.ToolCallErrorMsg{ChannelID: "e1122", LingID: "ling-1", MinisterID: "forge", CallID: "c1", ToolName: "read_file", Error: "fail"},
+		runners.ToolCallAbortedMsg{ChannelID: "e1122", LingID: "ling-1", MinisterID: "forge", CallID: "c1", ToolName: "read_file", Reason: "aborted"},
+	}
+	for _, want := range cases {
+		method, ok := methodForType(want)
+		require.True(t, ok)
+		dec, ok := methodToDecoder[method]
+		require.True(t, ok)
+		raw, err := wire.Encode(want)
+		require.NoError(t, err)
+		got, err := dec(raw)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+}

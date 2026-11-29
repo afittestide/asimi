@@ -43,9 +43,10 @@ Court behavior is configured under `[court]`:
 poll_interval = "5s"               # Ritual Guard polling interval
 step_idle_timeout = "5m"           # Max *silence* before aborting a step
 runner_flatline_timeout = "15m"    # Stop/remove idle per-edict containers (0 disables)
+max_parallel_lings = 3             # Concurrent ready lings per edict (default: 3; 0 disables ignition)
 ```
 
-Two of these deserve explanation:
+Three of these deserve explanation:
 
 - **`step_idle_timeout`** is an **idle** timer, not a wall-clock deadline. It
   resets on *every* notification from the minister — stream chunks, tool calls,
@@ -56,6 +57,9 @@ Two of these deserve explanation:
   no activity, that container is stopped and removed (a later ritual recreates
   it against the same on-disk worktree). An edict with a running or queued
   ritual is never flatlined.
+- **`max_parallel_lings`** sets how many ready lings of an edict run
+  concurrently in the edict's worktree. It defaults to `3` when unset; set it
+  explicitly to `0` to disable automatic ling ignition.
 
 ## Environment variables
 

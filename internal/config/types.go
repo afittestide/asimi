@@ -203,8 +203,8 @@ type CourtConfig struct {
 	// before it is stopped and removed (default 15m). 0 disables the sweep.
 	RunnerFlatlineTimeout time.Duration `koanf:"runner_flatline_timeout"`
 	// MaxParallelLings gates and bounds automatic execution of ready lings per
-	// edict. <= 0 disables automatic ignition (default 0); N > 0 runs up to N
-	// ready lings concurrently in the edict's worktree.
+	// edict. <= 0 disables automatic ignition; N > 0 runs up to N ready lings
+	// concurrently in the edict's worktree (default 3).
 	MaxParallelLings int `koanf:"max_parallel_lings"`
 }
 
@@ -216,12 +216,17 @@ const DefaultOutputLimit = 500
 // before the Court stops and removes it.
 const DefaultRunnerFlatlineTimeout = 15 * time.Minute
 
+// DefaultMaxParallelLings is the default cap on concurrent ready lings per
+// edict when court.max_parallel_lings is unset.
+const DefaultMaxParallelLings = 3
+
 // DefaultCourtConfig returns the default configuration.
 func DefaultCourtConfig() *CourtConfig {
 	return &CourtConfig{
 		StepIdleTimeout:       5 * time.Minute,
 		OutputLimit:           DefaultOutputLimit,
 		RunnerFlatlineTimeout: DefaultRunnerFlatlineTimeout,
+		MaxParallelLings:      DefaultMaxParallelLings,
 	}
 }
 

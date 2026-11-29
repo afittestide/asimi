@@ -3,9 +3,11 @@
 ## v0.18.0
 
 ### Full Parallelism
-- Ling ignition on by default — the engine already runs each ling in the edict's
-  worktree (e923), and e1088 wired `[court] max_parallel_lings` into Court
-  construction; flipping the default above `0` is the remaining ruling
+- Ling ignition on by default — the engine runs each ling in the edict's
+  worktree (e923), e1088 wired `[court] max_parallel_lings` into Court
+  construction, and e1122 flips the default to `max_parallel_lings = 3` (with
+  explicit `0` still disabling ignition) alongside compact per-tab
+  `[L1]`/`[L2]` attribution across prose, thinking, banners, and tool calls
 - Drafting ritual — mints its own edict at step 0, long-lived per-minister sessions,
   serialized lings (e1009; the Ruler's mechanism and its four open forks are recorded
   in `intent/letters/e940.md`, Letter 4)

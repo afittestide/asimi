@@ -532,12 +532,12 @@ type Session struct {
 	systemPrompt string
 	channelID    string
 
-	// lingID / ministerID attribute this session's stream messages to the ling
-	// that owns them. They are set on every per-ling ignition session — the court
-	// cannot know how many lings will share the "e<N>" tab, so the TUI decides at
-	// render time whether to show the visible token (it does so only when two or
-	// more distinct owners landed). Empty for interactive sessions and ritual
-	// steps, which therefore render exactly as before.
+	// lingID / ministerID attribute this session's stream chunks and tool call
+	// notifications (propagated to CoreToolScheduler) to the ling that owns
+	// them. The TUI always renders attributed ling output with its compact
+	// per-tab ordinal prefix ("[L1] ", "[L2] ", ...). Empty for interactive
+	// sessions and non-ling ritual steps, which render unchanged without a
+	// prefix.
 	lingID     string
 	ministerID string
 
@@ -705,11 +705,15 @@ func (s *Session) SetPersister(p SessionPersister) {
 }
 
 // SetLingAttribution marks this session as the stream owner of a ling, so its
-// StreamChunkMsgs carry the ling and minister identity to the TUI. A blank
-// lingID clears the attribution (plain interactive or ritual-step session).
+// StreamChunkMsgs and tool call notifications carry the ling and minister
+// identity to the TUI. A blank lingID clears the attribution (plain
+// interactive or ritual-step session).
 func (s *Session) SetLingAttribution(lingID, ministerID string) {
 	s.lingID = lingID
 	s.ministerID = ministerID
+	if s.scheduler != nil {
+		s.scheduler.SetLingAttribution(lingID, ministerID)
+	}
 }
 
 // SetAtifRecorder attaches an ATIF trajectory recorder. The recorder is

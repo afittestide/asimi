@@ -420,9 +420,16 @@ func LoadProjectConfig(projectRoot string, resolveKeys bool) (*Config, error) {
 
 	// Runner flatline timeout defaults to 15m when unset. An explicit 0 in the
 	// config file disables the sweep, so the default must be applied only when
-	// the key is absent (DefaultConfig's Court is the zero value).
+	// the key is absent.
 	if !k.Exists("court.runner_flatline_timeout") {
 		config.Court.RunnerFlatlineTimeout = DefaultRunnerFlatlineTimeout
+	}
+
+	// MaxParallelLings defaults to 3 when unset. An explicit 0 in the config
+	// file disables automatic ling ignition, so the default must be applied
+	// only when the key is absent.
+	if !k.Exists("court.max_parallel_lings") {
+		config.Court.MaxParallelLings = DefaultMaxParallelLings
 	}
 
 	// Backward-compat: old config files may have a [shogunate] section

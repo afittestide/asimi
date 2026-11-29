@@ -148,8 +148,8 @@ func TestDefaultConfig_CourtDefaults(t *testing.T) {
 	if got != want {
 		t.Fatalf("DefaultConfig().Court = %+v, want %+v", got, want)
 	}
-	if got.MaxParallelLings != 0 {
-		t.Errorf("default MaxParallelLings = %d, want 0", got.MaxParallelLings)
+	if got.MaxParallelLings != DefaultMaxParallelLings {
+		t.Errorf("default MaxParallelLings = %d, want %d", got.MaxParallelLings, DefaultMaxParallelLings)
 	}
 }
 

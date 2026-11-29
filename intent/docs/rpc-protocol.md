@@ -202,18 +202,28 @@ in `internal/rpc/notifications.go`.
 | `event`                     | `{channel_id, event_type, edict_key, message, payload}`                          |
 | `zhengming.pending`         | `{request_id, edict_key, minister_id, questions, priority}` (used for clarifications, edict suggestions, and general `propose` gates including `mcp_classification` with `edict_key.id = 0` and `minister_id = "rites"`) |
 | `zhengming.answered`        | `{request_id, answer}`                                                           |
-| `ritual.step`               | `{channel_id, ritual_name, execution_id, edict_id, step_name, step_index, total_steps, status, message}` |
-| `runner.container_launched` | `{message, container_id}`                                                        |
+| `ritual.step`                    | `{channel_id, ritual_name, execution_id, edict_id, step_name, step_index, total_steps, status, message}` |
+| `runner.container_launched`      | `{message, container_id}`                                                        |
+| `toolcall.scheduled`             | `{channel_id, call_id, tool_name, input, status, formatted?, ling_id?, minister_id?}` |
+| `toolcall.executing`             | `{channel_id, call_id, tool_name, input, status, formatted?, ling_id?, minister_id?}` |
+| `toolcall.waiting_for_approval`  | `{channel_id, call_id, tool_name, input, status, command, formatted?, ling_id?, minister_id?}` |
+| `toolcall.success`               | `{channel_id, call_id, tool_name, input, status, result, formatted?, ling_id?, minister_id?}` |
+| `toolcall.error`                 | `{channel_id, call_id, tool_name, input, status, error, formatted?, ling_id?, minister_id?}` |
+| `toolcall.aborted`               | `{channel_id, call_id, tool_name, input, status, reason, formatted?, ling_id?, minister_id?}` |
 
-**Ling attribution rider.** `ling_id` / `minister_id` are set on the stream
-notifications of a *ling* session (an edict's work item, run under a minister).
-Several lings of one edict stream into the same `e<N>` channel, so these fields
-are what let the TUI tell their output apart — see the Channel↔Tab contract
-below for cardinality. They are `omitempty` and empty for
-every other stream (interactive minister tabs, ritual steps, single-ling
-edicts), which keeps old decoders working and unattributed rendering unchanged.
-`stream.chunk` is the only notification that carries `minister_id`; the terminal
-notifications carry `ling_id` alone.
+**Ling attribution rider.** `ling_id` / `minister_id` are set on the stream and
+tool-call notifications of a *ling* session (an edict's work item, run under a
+minister). Several lings of one edict stream into the same `e<N>` channel, so
+these fields let the TUI attribute every chunk, tool call, and terminal event
+to its per-tab ordinal (`[L1]`, `[L2]`, …) — see the Channel↔Tab contract below
+for cardinality. They are `omitempty` and empty for non-ling streams
+(interactive minister tabs and non-ling ritual steps), which keeps old decoders
+working and unattributed rendering unchanged. `stream.chunk` and all six
+`toolcall.*` notifications carry both `ling_id` and `minister_id`; the terminal
+`stream.*` notifications carry `ling_id` alone. The `event` notification for
+`ling_started` also carries `description` (short task summary) in `payload` so
+the TUI can emit its one-line `[L1] <minister> · <shortID> — <description>`
+banner without an extra DB lookup.
 
 **Delivery guarantees**: in arrival order per connection (notifications
 run on a single dispatcher goroutine). Drop on slow consumer: if the

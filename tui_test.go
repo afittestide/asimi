@@ -9307,8 +9307,9 @@ func TestStreamChunkMsg_AttributesConcurrentLings(t *testing.T) {
 		"each block must belong to exactly one ling — no cross-ling bleed")
 
 	view := chat.Viewport.View()
-	assert.Contains(t, view, "[forge/ling-1]")
-	assert.Contains(t, view, "[judge/ling-2]")
+	assert.Contains(t, view, "[L1] forge says")
+	assert.Contains(t, view, "[L2] judge says")
+	assert.Contains(t, view, "[L1] more")
 }
 
 // TestStreamChunkMsg_UnattributedRendersUnchanged verifies backwards
@@ -10016,16 +10017,16 @@ func TestStreamErrorMsg_PerLingBannerNamesTheLing(t *testing.T) {
 	chat.FlushDirty()
 	// The banner MESSAGE must carry the token; the viewport also holds the
 	// blocks' own prefixed lines, so checking the view alone would not prove it.
-	require.Contains(t, strings.Join(bannerLines(chat), "\n"), "[forge/ling-1]",
-		"the failure banner must name the ling that died, with the same token the blocks use")
-	assert.Contains(t, chat.Viewport.View(), "[forge/ling-2] two",
+	require.Contains(t, strings.Join(bannerLines(chat), "\n"), "[L1]",
+		"the failure banner must name the ling that died, with the same ordinal token the blocks use")
+	assert.Contains(t, chat.Viewport.View(), "[L2] two",
 		"the surviving ling's block is untouched")
 }
 
-// TestTerminalBanners_UnprefixedWhenSingleOwner verifies the banner prefix obeys
-// the same rule as block rendering: a single-ling tab shows no attribution, so
-// single-ling and ritual-step presentation is unchanged.
-func TestTerminalBanners_UnprefixedWhenSingleOwner(t *testing.T) {
+// TestTerminalBanners_PrefixedForSingleLing verifies the compact [L1] prefix
+// is always shown on ling outputs (even for a single-ling tab), while
+// unattributed tabs (Owner == "") stay unprefixed.
+func TestTerminalBanners_PrefixedForSingleLing(t *testing.T) {
 	model := newTestModel(t)
 	model.addTab(ritualTabLabel("e887"), "ritual", "e887", nil)
 	model.Update(court.StreamStartMsg{ChannelID: "e887"})
@@ -10038,7 +10039,8 @@ func TestTerminalBanners_UnprefixedWhenSingleOwner(t *testing.T) {
 
 	chat := m.tabs.ChatByTab("e887")
 	chat.FlushDirty()
-	assert.NotContains(t, chat.Viewport.View(), "[", "a lone owner needs no attribution token")
+	assert.Contains(t, chat.Viewport.View(), "[L1] solo", "even a lone ling shows its compact ordinal prefix")
+	assert.Contains(t, strings.Join(bannerLines(chat), "\n"), "[L1]", "terminal banner carries [L1]")
 }
 
 // TestStreamCompleteMsg_SingleLingUsesAttributedFinalize pins the behaviour delta
@@ -10074,10 +10076,9 @@ func TestStreamCompleteMsg_SingleLingUsesAttributedFinalize(t *testing.T) {
 }
 
 // TestTerminalBanners_NameLingForEveryAttributedTerminal verifies the remaining
-// two banners carry the same attribution token as the blocks: an interrupt and a
-// truncation of one ling must say WHICH ling, from the ruler's point of view.
-// The token matches the block rendering ([minister/ling]) because the minister
-// is resolved from the ling's own blocks, not carried on the terminal message.
+// two banners carry the same compact per-tab ordinal prefix ("[L1]") resolved
+// via ChatComponent.LingLabel as the blocks: an interrupt and a truncation of
+// one ling must say WHICH ling ended, from the ruler's point of view.
 func TestTerminalBanners_NameLingForEveryAttributedTerminal(t *testing.T) {
 	terminals := map[string]struct {
 		msg      tea.Msg
@@ -10085,11 +10086,11 @@ func TestTerminalBanners_NameLingForEveryAttributedTerminal(t *testing.T) {
 	}{
 		"interrupt": {
 			msg:      court.StreamInterruptedMsg{ChannelID: "e1006", PartialContent: "one", LingID: "ling-1"},
-			contains: "[forge/ling-1]",
+			contains: "[L1]",
 		},
 		"max tokens": {
 			msg:      court.StreamMaxTokensReachedMsg{ChannelID: "e1006", Content: "cut", LingID: "ling-1"},
-			contains: "[forge/ling-1]",
+			contains: "[L1]",
 		},
 	}
 	for name, tc := range terminals {
@@ -10108,10 +10109,126 @@ func TestTerminalBanners_NameLingForEveryAttributedTerminal(t *testing.T) {
 			require.NotEmpty(t, banners)
 			assert.Contains(t, strings.Join(banners, "\n"), tc.contains,
 				"the %s banner must name the ling that ended", name)
-			assert.Contains(t, chat.Viewport.View(), "[forge/ling-2] two",
+			assert.Contains(t, chat.Viewport.View(), "[L2] two",
 				"the surviving ling's block is untouched")
 		})
 	}
+}
+
+func TestEventLingStartedAndFailed_OneLineBanners(t *testing.T) {
+	model := newTestModel(t)
+	m := *model
+
+	// EventLingStarted auto-creates the ritual tab, assigns L1, and emits the
+	// one-line mapping banner.
+	newModel, _ := m.Update(court.EventNotificationMsg{
+		ChannelID: "e1122",
+		EventType: storage.EventLingStarted,
+		Payload: storage.JSON{
+			"ling_id":     "74183c66ba0507ba",
+			"minister":    "forge",
+			"description": "wire ling attribution",
+		},
+	})
+	m = newModel.(TUIModel)
+
+	chat := m.tabs.ChatByTab("e1122")
+	require.NotNil(t, chat)
+	chat.FlushDirty()
+	assert.Contains(t, chat.Viewport.View(), "[L1] forge · 74183c66 — wire ling attribution")
+
+	// Subsequent chunks for the same ling reuse L1.
+	newModel, _ = m.Update(court.StreamChunkMsg{
+		ChannelID:  "e1122",
+		Text:       "working",
+		LingID:     "74183c66ba0507ba",
+		MinisterID: "forge",
+	})
+	m = newModel.(TUIModel)
+	chat = m.tabs.ChatByTab("e1122")
+	chat.FlushDirty()
+	assert.Contains(t, chat.Viewport.View(), "[L1] working")
+
+	// Pre-stream EventLingFailed for a second ling assigns L2 and emits the failure banner.
+	newModel, _ = m.Update(court.EventNotificationMsg{
+		ChannelID: "e1122",
+		EventType: storage.EventLingFailed,
+		Payload: storage.JSON{
+			"ling_id":  "abcdef1234567890",
+			"minister": "judge",
+			"error":    "minister not found",
+		},
+	})
+	m = newModel.(TUIModel)
+	chat = m.tabs.ChatByTab("e1122")
+	chat.FlushDirty()
+	assert.Contains(t, chat.Viewport.View(), "[L2] ❌ minister not found")
+
+	// StreamErrorMsg followed by EventLingFailed for the same ling suppresses the duplicate banner.
+	newModel, _ = m.Update(court.StreamErrorMsg{
+		ChannelID: "e1122",
+		Err:       errors.New("provider boom"),
+		LingID:    "74183c66ba0507ba",
+	})
+	m = newModel.(TUIModel)
+	beforeCount := len(m.tabs.ChatByTab("e1122").Messages)
+	newModel, _ = m.Update(court.EventNotificationMsg{
+		ChannelID: "e1122",
+		EventType: storage.EventLingFailed,
+		Payload: storage.JSON{
+			"ling_id":  "74183c66ba0507ba",
+			"minister": "forge",
+			"error":    "provider boom",
+		},
+	})
+	m = newModel.(TUIModel)
+	assert.Equal(t, beforeCount, len(m.tabs.ChatByTab("e1122").Messages),
+		"EventLingFailed must not duplicate an error already reported by StreamErrorMsg")
+
+	// Post-stream failure (e.g. commitLing after StreamCompleteMsg) IS emitted.
+	newModel, _ = m.Update(court.EventNotificationMsg{
+		ChannelID: "e1122",
+		EventType: storage.EventLingStarted,
+		Payload: storage.JSON{
+			"ling_id":     "short123",
+			"minister":    "forge",
+			"description": "commit test",
+		},
+	})
+	m = newModel.(TUIModel)
+	newModel, _ = m.Update(court.StreamCompleteMsg{ChannelID: "e1122", LingID: "short123"})
+	m = newModel.(TUIModel)
+	newModel, _ = m.Update(court.EventNotificationMsg{
+		ChannelID: "e1122",
+		EventType: storage.EventLingFailed,
+		Payload: storage.JSON{
+			"ling_id":  "short123",
+			"minister": "forge",
+			"error":    "git commit failed",
+		},
+	})
+	m = newModel.(TUIModel)
+	chat = m.tabs.ChatByTab("e1122")
+	chat.FlushDirty()
+	assert.Contains(t, chat.Viewport.View(), "[L3] ❌ git commit failed")
+
+	// EventLingFailed with empty ling_id (e.g. worktree_ensure_failed) must not create an empty ritual tab.
+	newModel, _ = m.Update(court.EventNotificationMsg{
+		ChannelID: "e9999",
+		EventType: storage.EventLingFailed,
+		Payload: storage.JSON{
+			"error":  "ensure edict worktree: disk full",
+			"reason": "worktree_ensure_failed",
+		},
+	})
+	m = newModel.(TUIModel)
+	assert.Nil(t, m.tabs.TabByTarget("e9999"),
+		"edict-level ling_failed without ling_id must not create an empty ritual tab")
+
+	// formatLingStartBanner edge cases: short ID (<=8 chars), missing minister, missing description.
+	assert.Equal(t, "[L1] forge · abc123 — task", formatLingStartBanner("L1", "forge", "abc123", "task"))
+	assert.Equal(t, "[L1] abc123 — task", formatLingStartBanner("L1", "", "abc123", "task"))
+	assert.Equal(t, "[L1] forge · abc123", formatLingStartBanner("L1", "forge", "abc123", ""))
 }
 
 // trustDialogSeams is the concrete-seam set gh #180 asks the Ruler to judge:

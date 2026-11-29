@@ -1691,12 +1691,27 @@ func TestLoadProjectConfig_MaxParallelLingsAndFlatlineZero(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
 
-	t.Run("unset defaults to 0", func(t *testing.T) {
+	t.Run("unset defaults to 3", func(t *testing.T) {
 		projectDir := t.TempDir()
 		cfg, err := LoadProjectConfig(projectDir, false)
 		require.NoError(t, err)
-		assert.Equal(t, 0, cfg.Court.MaxParallelLings)
+		assert.Equal(t, DefaultMaxParallelLings, cfg.Court.MaxParallelLings)
 		assert.Equal(t, DefaultRunnerFlatlineTimeout, cfg.Court.RunnerFlatlineTimeout)
+	})
+
+	t.Run("explicit max_parallel_lings = 0 disables ignition", func(t *testing.T) {
+		projectDir := t.TempDir()
+		agentsDir := filepath.Join(projectDir, ".agents")
+		require.NoError(t, os.MkdirAll(agentsDir, 0o755))
+
+		projectConfig := `[court]
+max_parallel_lings = 0
+`
+		require.NoError(t, os.WriteFile(filepath.Join(agentsDir, "asimi.conf"), []byte(projectConfig), 0o644))
+
+		cfg, err := LoadProjectConfig(projectDir, false)
+		require.NoError(t, err)
+		assert.Equal(t, 0, cfg.Court.MaxParallelLings)
 	})
 
 	t.Run("max_parallel_lings = 5 and runner_flatline_timeout = 0s", func(t *testing.T) {

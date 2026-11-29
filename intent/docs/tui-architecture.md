@@ -693,41 +693,68 @@ The TUI handles streaming responses from the AI through the Court's message type
 - `court.StreamCompleteMsg` — Marks the end of a streaming response (carries `LingID` for lings)
 - `court.StreamInterruptedMsg` / `StreamErrorMsg` / `StreamMaxTokensReachedMsg` /
   `StreamContextOverflowMsg` — Terminal events; each carries `LingID` for lings
+- `runners.ToolCallScheduledMsg` / `ToolCallExecutingMsg` /
+  `ToolCallWaitingForApprovalMsg` / `ToolCallSuccessMsg` / `ToolCallErrorMsg` /
+  `ToolCallAbortedMsg` — Tool-call lifecycle notifications; each carries
+  `LingID` / `MinisterID` when emitted by a ling's `CoreToolScheduler`
+- `court.EventNotificationMsg` — Court events including `storage.EventLingStarted`
+  (carrying `ling_id`, `minister`, and `description`) and `storage.EventLingFailed`
 
 ### Ling output attribution
 
-Several lings of one edict run concurrently and stream into the **same** `e<N>`
-tab, so a chunk's `ChannelID` alone cannot say who produced it. Every ling
-session is stamped with its identity (`Session.SetLingAttribution`) and rides
-`LingID` + `MinisterID` on each chunk and `LingID` on each terminal message.
+Several lings of one edict can run concurrently and stream into the **same**
+`e<N>` tab, so a message's `ChannelID` alone cannot say who produced it. Every
+ling session stamps its identity (`Session.SetLingAttribution`), which also
+propagates to `CoreToolScheduler.SetLingAttribution`, so `LingID` + `MinisterID`
+ride on every stream chunk and all six `runners.ToolCall*Msg` notifications, and
+`LingID` rides on every terminal stream notification.
 
 On the TUI side:
 
-- `ChatComponent.AddAIChunkOwned` / `AddThinkingChunkOwned` start a **new block
-  whenever the owner changes**, so concurrent lings never merge into one
-  unattributable block. Block splitting is unconditional.
-- The visible `[minister/ling]` prefix is emitted only when the chat holds more
-  than one distinct `Owner` (`hasMultipleOwners`). A single-ling edict therefore
-  renders exactly as it did before attribution existed, and a ritual step (no
-  owner at all) is untouched.
-- Terminal banners (error, interrupted/ABORTED, truncation) carry the **same**
-  `[minister/ling]` token as the blocks. The minister is resolved from the ling's
-  own blocks (`ChatComponent.OwnerMinisterFor`) rather than widened onto the
-  terminal wire messages, so the banner and the block it explains can never
-  disagree. `lingBanner` applies the multi-owner rule too.
-- `ChatComponent.FinalizeLingAIMessages(owner)` finalizes only one ling's blocks;
+- **Per-tab ordinals (`[L1]`, `[L2]`, …):** `ChatComponent` tracks per-tab
+  ordinals (`lingOrdinals`, reset on `Clear()`). `ChatComponent.LingLabel(lingID)`
+  assigns `"L1"`, `"L2"`, … in first-seen order for non-empty `lingID` (returning
+  `""` when empty), and `lingPrefix(lingID)` formats `"[L1] "` (or `""`).
+- **One-line start and failure banners:** On `storage.EventLingStarted`, the TUI
+  auto-creates the edict's ritual tab if missing, pins the ling's ordinal via
+  `chat.LingLabel(lingID)`, and emits a one-line mapping banner:
+  `[L1] <minister> · <shortID> — <description>` (using an 8-char ID prefix when
+  longer than 8 chars, omitting missing fields cleanly). On
+  `storage.EventLingFailed` (e.g. a failure before streaming starts, such as a
+  missing minister or commit failure), the TUI emits `[L1] ❌ <error>` if not
+  already reported.
+- **Always-on prefix for ling output, untouched non-ling tabs:** Whenever
+  `msg.Owner != ""`, the compact `[L1] ` prefix is rendered unconditionally
+  (even when only one ling runs in the tab) across every ling-owned message type:
+  - Thinking (`MessageTypeThinking`): `[L1] 💭   ...` (accounting for prefix
+    width in word wrapping).
+  - AI prose (`MessageTypeAI`, `MessageTypeAISuccess`, `MessageTypeAIFailure`):
+    `<status emoji>[L1] <markdown>`.
+  - Tool calls (`HandleToolCallScheduled`, `HandleToolCallExecuting`,
+    `HandleToolCallSuccess`, `HandleToolCallError`, `HandleToolCallAborted`):
+    `Owner` (`msg.LingID`) and `OwnerMinister` (`msg.MinisterID`) are stamped on
+    the `ChatMessage` (on append and preserved/updated across in-place `CallID`
+    updates), and `c.lingPrefix(owner)` is rendered across system, markdown, and
+    table message views.
+  - Terminal banners: `lingBanner(chat, lingID, text)` always prepends
+    `chat.lingPrefix(lingID)` whenever `lingID != ""`.
+  - Non-ling ritual steps and interactive minister tabs (`Owner == ""`) emit no
+    prefix and render byte-for-byte unchanged.
+- **Lossless raw debug history:** `AddToRawHistory` continues to record full
+  `[minister/lingID]` attribution via `lingAttributed` so debug logs preserve
+  complete ling identities.
+- **Unconditional block splitting & lifecycle:** `ChatComponent.AddAIChunkOwned`
+  / `AddThinkingChunkOwned` start a **new block whenever the owner changes**, so
+  concurrent lings never merge into one unattributable block.
+  `ChatComponent.FinalizeLingAIMessages(owner)` finalizes only one ling's blocks;
   `FinalizeDeadLingAIMessages(live, asFailure)` closes the blocks of lings that
-  failed, were interrupted, timed out or were cancelled.
-- `TUIModel.streamingLings` tracks which lings are live per channel, so one
-  ling's completion does not stop the tab while its siblings still stream, and
-  the last one still stops it and runs the completion callback.
-- Every handler resolves its tab with `TabByTarget`, never `ChatByTab`: a
-  terminal event for a closed channel must not fall back to the active tab.
-
-Known limit: tool-call messages (`runners.ToolCall*Msg`) carry no ling token, so
-a tool call made by one ling appears in the shared tab unattributed. Closing
-that needs a rider on the runner message types (a different package and a
-different contract) and is tracked as a follow-up, not part of this edict.
+  failed, were interrupted, timed out, or were cancelled.
+- **Per-channel live tracking & safe routing:** `TUIModel.streamingLings` tracks
+  which lings are live per channel, so one ling's completion does not stop the
+  tab while its siblings still stream, and the last one still stops it and runs
+  the completion callback. Every handler resolves its tab with `TabByTarget`,
+  never `ChatByTab`: a terminal event for a closed channel must not fall back to
+  the active tab.
 
 ### Message Flow
 

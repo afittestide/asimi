@@ -427,3 +427,107 @@ func TestCoreToolScheduler_QueueExceedsMaxConcurrency(t *testing.T) {
 	assert.GreaterOrEqual(t, atomic.LoadInt32(&maxConcurrent), int32(1),
 		"at least 1 tool should have run")
 }
+
+func TestCoreToolScheduler_LingAttribution(t *testing.T) {
+	t.Run("attributed scheduler stamps LingID and MinisterID on all messages", func(t *testing.T) {
+		var mu sync.Mutex
+		var msgs []any
+		scheduler := NewCoreToolScheduler(func(m any) {
+			mu.Lock()
+			msgs = append(msgs, m)
+			mu.Unlock()
+		})
+		scheduler.SetLingAttribution("ling-abc", "forge")
+
+		okTool := &mockTool{
+			name: "ok-tool",
+			callFunc: func(ctx context.Context, input string) (string, error) {
+				return "done", nil
+			},
+		}
+		errTool := &mockTool{
+			name: "err-tool",
+			callFunc: func(ctx context.Context, input string) (string, error) {
+				return "", fmt.Errorf("boom")
+			},
+		}
+		blockTool := &mockTool{
+			name: "block-tool",
+			callFunc: func(ctx context.Context, input string) (string, error) {
+				<-ctx.Done()
+				return "", ctx.Err()
+			},
+		}
+
+		<-scheduler.Schedule(context.Background(), okTool, "in1")
+		<-scheduler.Schedule(context.Background(), errTool, "in2")
+		abortCh := scheduler.Schedule(context.Background(), blockTool, "in3")
+		time.Sleep(20 * time.Millisecond)
+		scheduler.ClearQueue()
+		<-abortCh
+
+		mu.Lock()
+		defer mu.Unlock()
+		var sawScheduled, sawExecuting, sawSuccess, sawError, sawAborted bool
+		for _, m := range msgs {
+			switch v := m.(type) {
+			case ToolCallScheduledMsg:
+				sawScheduled = true
+				assert.Equal(t, "ling-abc", v.LingID)
+				assert.Equal(t, "forge", v.MinisterID)
+			case ToolCallExecutingMsg:
+				sawExecuting = true
+				assert.Equal(t, "ling-abc", v.LingID)
+				assert.Equal(t, "forge", v.MinisterID)
+			case ToolCallSuccessMsg:
+				sawSuccess = true
+				assert.Equal(t, "ling-abc", v.LingID)
+				assert.Equal(t, "forge", v.MinisterID)
+			case ToolCallErrorMsg:
+				sawError = true
+				assert.Equal(t, "ling-abc", v.LingID)
+				assert.Equal(t, "forge", v.MinisterID)
+			case ToolCallAbortedMsg:
+				sawAborted = true
+				assert.Equal(t, "ling-abc", v.LingID)
+				assert.Equal(t, "forge", v.MinisterID)
+			}
+		}
+		assert.True(t, sawScheduled && sawExecuting && sawSuccess && sawError && sawAborted,
+			"expected all five lifecycle message types")
+	})
+
+	t.Run("unattributed scheduler emits empty LingID and MinisterID", func(t *testing.T) {
+		var mu sync.Mutex
+		var msgs []any
+		scheduler := NewCoreToolScheduler(func(m any) {
+			mu.Lock()
+			msgs = append(msgs, m)
+			mu.Unlock()
+		})
+		okTool := &mockTool{
+			name: "plain-tool",
+			callFunc: func(ctx context.Context, input string) (string, error) {
+				return "ok", nil
+			},
+		}
+		<-scheduler.Schedule(context.Background(), okTool, "in")
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.NotEmpty(t, msgs)
+		for _, m := range msgs {
+			switch v := m.(type) {
+			case ToolCallScheduledMsg:
+				assert.Empty(t, v.LingID)
+				assert.Empty(t, v.MinisterID)
+			case ToolCallExecutingMsg:
+				assert.Empty(t, v.LingID)
+				assert.Empty(t, v.MinisterID)
+			case ToolCallSuccessMsg:
+				assert.Empty(t, v.LingID)
+				assert.Empty(t, v.MinisterID)
+			}
+		}
+	})
+}

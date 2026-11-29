@@ -962,9 +962,10 @@ Configured in `internal/config/types.go` under `CourtConfig`, set via `.agents/a
 
 ```toml
 [court]
-poll_interval = "5s"        # Ritual Guard polling interval (default: 5s)
-step_idle_timeout = "5m"    # Max silence before aborting a step (default: 5m)
+poll_interval = "5s"             # Ritual Guard polling interval (default: 5s)
+step_idle_timeout = "5m"         # Max silence before aborting a step (default: 5m)
 runner_flatline_timeout = "15m"  # Stop/remove idle per-edict containers (default: 15m; 0 disables)
+max_parallel_lings = 3           # Concurrent lings per edict (default: 3; 0 disables ignition)
 ```
 
 `step_idle_timeout` is an **idle** timer, not a wall-clock deadline: it resets
@@ -979,7 +980,10 @@ container is stopped and removed (a later ritual for the edict recreates it
 against the same on-disk worktree). An edict with a running or queued ritual is
 never flatlined, and the edict's container is torn down immediately when its
 worktree is removed on the ruler's seal. `0` disables the sweep.
-```
+
+`max_parallel_lings` caps how many ready lings of an edict run concurrently in
+the edict's worktree. It defaults to `3` when unset; setting it explicitly to
+`0` (or a negative value) disables automatic ling ignition.
 
 ### Project Rituals
 

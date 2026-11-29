@@ -1732,18 +1732,42 @@ func lingAttributed(msg court.StreamChunkMsg, text string) string {
 	return fmt.Sprintf("[%s] %s", msg.LingID, text)
 }
 
-// lingBanner prefixes a terminal banner with its ling attribution. It uses the
-// same "[minister/ling]" token the blocks use, resolving the minister from the
-// ling's own blocks rather than adding a minister field to the terminal
-// messages. The prefix is shown only when the tab actually holds several lings
-// (the block rendering rule), so a single-ling edict's banners stay
-// byte-for-byte as before while a multi-ling tab names which ling (and
-// minister) failed, was interrupted or was truncated.
+// lingBanner prefixes a terminal banner with its compact per-tab ling ordinal
+// ("[L1] "), preserving any leading newlines so the prefix sits on the banner
+// line itself. When lingID is empty (non-ling ritual steps and interactive
+// tabs), the text passes through unchanged.
 func lingBanner(chat *ChatComponent, lingID, text string) string {
-	if lingID == "" || !chat.hasMultipleOwners() {
+	if lingID == "" {
 		return text
 	}
-	return lingPrefix(lingID, chat.OwnerMinisterFor(lingID)) + text
+	trimmed := strings.TrimLeft(text, "\n")
+	lead := text[:len(text)-len(trimmed)]
+	return lead + chat.lingPrefix(lingID) + trimmed
+}
+
+// formatLingStartBanner formats the one-line mapping banner emitted when a ling
+// starts: "[L1] <minister> · <shortID> — <description>", omitting missing
+// fields cleanly.
+func formatLingStartBanner(label, minister, lingID, desc string) string {
+	shortID := lingID
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
+	var head []string
+	if minister != "" {
+		head = append(head, minister)
+	}
+	if shortID != "" {
+		head = append(head, shortID)
+	}
+	line := "[" + label + "]"
+	if len(head) > 0 {
+		line += " " + strings.Join(head, " · ")
+	}
+	if desc != "" {
+		line += " — " + desc
+	}
+	return line
 }
 
 // isTerminalRitualStatus reports whether a RitualStepMsg status ends the
@@ -2757,6 +2781,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		chat := tab.Content.Chat
 		chat.AddToRawHistory("STREAM_ERROR", fmt.Sprintf("AI streaming error: %v", msg.Err))
 		slog.Error("court.StreamErrorMsg", "error", msg.Err)
+		if msg.LingID != "" {
+			chat.MarkLingErrorReported(msg.LingID)
+		}
 
 		connErr := isConnError(msg.Err)
 
@@ -3179,6 +3206,34 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			chat.AddToRawHistory("CONTEXT", text)
 			m.commandLine.AddToast(text, "success", 3*time.Second)
+		case storage.EventLingStarted:
+			if isRitualChannel(msg.ChannelID) {
+				m.addTab(ritualTabLabel(msg.ChannelID), "ritual", msg.ChannelID, nil)
+				chat = m.tabs.ChatByTab(msg.ChannelID)
+			}
+			lingID, _ := msg.Payload["ling_id"].(string)
+			minister, _ := msg.Payload["minister"].(string)
+			desc, _ := msg.Payload["description"].(string)
+			if lingID != "" {
+				chat.ClearLingErrorReported(lingID)
+				banner := formatLingStartBanner(chat.LingLabel(lingID), minister, lingID, desc)
+				chat.AddToRawHistory("LING_STARTED", banner)
+				chat.AddMessage(banner)
+			}
+		case storage.EventLingFailed:
+			lingID, _ := msg.Payload["ling_id"].(string)
+			errText, _ := msg.Payload["error"].(string)
+			if lingID != "" && errText != "" {
+				if isRitualChannel(msg.ChannelID) {
+					m.addTab(ritualTabLabel(msg.ChannelID), "ritual", msg.ChannelID, nil)
+					chat = m.tabs.ChatByTab(msg.ChannelID)
+				}
+				if !chat.LingErrorReported(lingID) {
+					banner := chat.lingPrefix(lingID) + "❌ " + errText
+					chat.AddToRawHistory("LING_FAILED", banner)
+					chat.AddMessage(banner)
+				}
+			}
 		case storage.EventRitualCompleted:
 			ritualName, _ := msg.Payload["ritual"].(string)
 			duration, _ := msg.Payload["duration"].(string)
