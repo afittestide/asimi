@@ -153,7 +153,7 @@ func renderWelcomeHeader(width int, updateAvail, configCreated bool) string {
 		Width(width)
 
 	parts := []string{
-		titleStyle.Render("Asimi - A sandboxed imperial court for project rulers"),
+		titleStyle.Render("Asimi - An Imperial Court for Project Rulers"),
 		versionStyle.Render("Version: " + utils.AsimiVersion),
 	}
 
@@ -176,7 +176,7 @@ func renderWelcomeHeader(width int, updateAvail, configCreated bool) string {
 			configStyle.Render("📝 User's config file created at ~/.config/asimi/asimi.conf"))
 	}
 
-	parts = append(parts, hintStyle.Render("vi-like UI (INSERT/ESC) · :help · :qa to quit Asimi"))
+	parts = append(parts, hintStyle.Render("vi-like UI (INSERT/ESC) · :help · :qa to quit"))
 
 	return lipgloss.JoinVertical(lipgloss.Center, parts...)
 }

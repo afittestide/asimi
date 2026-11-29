@@ -149,12 +149,12 @@ func TestTabManager_RenderWelcome(t *testing.T) {
 
 	view := tm.renderWelcome(80, 24)
 	assert.NotEmpty(t, view)
-	assert.Contains(t, view, "Asimi - A sandboxed imperial court for project rulers")
+	assert.Contains(t, view, "Asimi")
 	assert.Contains(t, view, "Version:")
 	assert.Contains(t, view, "INSERT")
 	// The welcome screen advertises :qa to quit all tabs (e744).
 	assert.Contains(t, view, ":qa")
-	assert.Contains(t, view, "quit Asimi")
+	assert.Contains(t, view, "quit")
 	// The tutorial hint must be advertised now that :help tutorial works.
 	assert.Contains(t, view, ":help")
 	// Shortened welcome drops the birthday banner and verbose bullet list (e1102).

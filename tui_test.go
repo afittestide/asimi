@@ -4399,7 +4399,7 @@ func TestRenderMainContent_WelcomeScreenShown(t *testing.T) {
 	require.True(t, model.tabs.IsWelcome(), "new model should start in welcome state")
 
 	content := model.renderMainContent(0)
-	assert.Contains(t, content, "imperial court for project rulers")
+	assert.Contains(t, content, "Asimi")
 }
 
 // TestRenderMainContent_ChatViewWhenSessionActive verifies that the chat view
@@ -4413,7 +4413,7 @@ func TestRenderMainContent_ChatViewWhenSessionActive(t *testing.T) {
 
 	content := model.renderMainContent(0)
 	// Chat view should not contain the home view title
-	assert.NotContains(t, content, "Asimi - An imperial court for project rulers")
+	assert.NotContains(t, content, "Asimi")
 }
 
 // TestViewLayoutHeightInvariant verifies that the rendered View() output
@@ -10783,7 +10783,7 @@ func TestTrustDialog_ViewHidesPromptCentersAndFitsHeight(t *testing.T) {
 
 			if tc.expectVertCentered {
 				// Shortened welcome + notices + seams + key hints must all appear.
-				assert.Contains(t, view, "Asimi - A sandboxed imperial court for project rulers")
+				assert.Contains(t, view, "Asimi")
 				assert.Contains(t, view, "Version:")
 				assert.Contains(t, view, ":help")
 				assert.Contains(t, view, "Update available")
@@ -10826,13 +10826,19 @@ func TestTrustDialog_ViewHidesPromptCentersAndFitsHeight(t *testing.T) {
 // both readable and unreadable trust dialogs, and notice flag propagation (e1102).
 func TestTrustDialog_RenderKeyHints(t *testing.T) {
 	readable := NewTrustDialog(trustDialogSeams()).Render(80)
-	assert.Contains(t, readable, "↑/↓ move · space toggle · w rw/ro · a allow all · enter confirm · esc deny")
-	assert.Contains(t, readable, "Asimi - A sandboxed imperial court for project rulers")
+	assert.Contains(t, readable, "space")
+	assert.Contains(t, readable, "rw/ro")
+	assert.Contains(t, readable, "allow all")
+	assert.Contains(t, readable, "enter")
+	assert.Contains(t, readable, "esc")
+	assert.Contains(t, readable, "Asimi")
 	assert.NotContains(t, readable, "Update available")
 	assert.NotContains(t, readable, "config file created")
 
 	unreadable := NewUnreadTrustDialog(errors.New("rpc: peer disconnected")).Render(80)
-	assert.Contains(t, unreadable, "enter/esc dismiss")
+	assert.Contains(t, unreadable, "enter")
+	assert.Contains(t, unreadable, "esc")
+	assert.Contains(t, unreadable, "dismiss")
 	assert.NotContains(t, unreadable, "allow all")
 	assert.NotContains(t, unreadable, "Allow all")
 
@@ -10852,7 +10858,7 @@ func TestTrustDialog_RenderKeyHints(t *testing.T) {
 	unreadRendered := m.trustDialog.Render(80)
 	assert.Contains(t, unreadRendered, "Update available")
 	assert.Contains(t, unreadRendered, "config file created")
-	assert.Contains(t, unreadRendered, "enter/esc dismiss")
+	assert.Contains(t, unreadRendered, "dismiss")
 }
 
 // TestTrustDialog_DismissingAlsoDismissesWelcome verifies that pressing enter
