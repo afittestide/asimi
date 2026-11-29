@@ -4195,3 +4195,241 @@ func TestGetCourtStatus_PerRealmAndDerivedStatuses(t *testing.T) {
 	_, hasSealed := got[14]
 	assert.False(t, hasSealed, "edict with (ruler, earth) must be excluded from open court status")
 }
+
+type recordingRunner struct {
+	runners.Runner
+	mu       sync.Mutex
+	commands []string
+}
+
+func (r *recordingRunner) Run(ctx context.Context, input runners.Input) (runners.Output, error) {
+	r.mu.Lock()
+	r.commands = append(r.commands, input.Command)
+	r.mu.Unlock()
+	return r.Runner.Run(ctx, input)
+}
+
+func (r *recordingRunner) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.commands))
+	copy(out, r.commands)
+	return out
+}
+
+func initTestGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-b", "main")
+	runGit(t, dir, "config", "user.email", "test@example.com")
+	runGit(t, dir, "config", "user.name", "Test")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".agents/worktrees/\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o644))
+	runGit(t, dir, "add", ".gitignore", "README.md")
+	runGit(t, dir, "commit", "-m", "init")
+	return dir
+}
+
+func TestCheckCleanWorkingDirectory_FreshRootStatus(t *testing.T) {
+	t.Run("clean then dirty root bypasses stale cache", func(t *testing.T) {
+		dir := initTestGitRepo(t)
+		repoInfo := repo.GetRepoInfoForRoot(dir)
+		// Prime the cache while clean.
+		require.True(t, repoInfo.IsClean())
+
+		runner := NewRitualRunner(NewRitualRegistry(), nil, nil, nil, nil, slog.Default(), repoInfo)
+
+		// Clean root tree succeeds.
+		res, err := runner.checkCleanWorkingDirectory(context.Background(), nil)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"status": "clean"}, res)
+
+		// Create a real linked worktree that stays clean while the root tree becomes dirty.
+		rel := worktree.RelPath(1120)
+		abs := filepath.Join(dir, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+		runGit(t, dir, "worktree", "add", "-B", worktree.Branch(1120), abs)
+
+		// Dirty a tracked file in the root tree after RepoInfo was cached as clean.
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("dirty\n"), 0o644))
+
+		// Even with a worktree-routed exec whose worktree is clean, checkCleanWorkingDirectory
+		// inspects ProjectRoot fresh and catches the dirty root.
+		execWithWT := &RitualExecution{
+			repoInfo: repoInfo,
+		}
+		execWithWT.repoInfo.WorktreePath = rel
+
+		_, err = runner.checkCleanWorkingDirectory(context.Background(), execWithWT)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "working directory is not clean")
+	})
+
+	t.Run("inspects root not linked worktree", func(t *testing.T) {
+		dir := initTestGitRepo(t)
+		rel := worktree.RelPath(1120)
+		abs := filepath.Join(dir, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+		runGit(t, dir, "worktree", "add", "-B", worktree.Branch(1120), abs)
+
+		// Dirty the linked worktree while leaving the root working tree clean.
+		require.NoError(t, os.WriteFile(filepath.Join(abs, "README.md"), []byte("dirty in worktree\n"), 0o644))
+
+		repoInfo := repo.GetRepoInfoForRoot(dir)
+		runner := NewRitualRunner(NewRitualRegistry(), nil, nil, nil, nil, slog.Default(), repoInfo)
+		execWithWT := &RitualExecution{
+			repoInfo: repoInfo,
+		}
+		execWithWT.repoInfo.WorktreePath = rel
+
+		res, err := runner.checkCleanWorkingDirectory(context.Background(), execWithWT)
+		require.NoError(t, err, "dirty worktree must not fail clean-root check when root is clean")
+		assert.Equal(t, map[string]string{"status": "clean"}, res)
+	})
+
+	t.Run("staged change in root is detected fresh", func(t *testing.T) {
+		dir := initTestGitRepo(t)
+		repoInfo := repo.GetRepoInfoForRoot(dir)
+		require.True(t, repoInfo.IsClean())
+
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "staged.txt"), []byte("staged change\n"), 0o644))
+		runGit(t, dir, "add", "staged.txt")
+
+		runner := NewRitualRunner(NewRitualRegistry(), nil, nil, nil, nil, slog.Default(), repoInfo)
+		_, err := runner.checkCleanWorkingDirectory(context.Background(), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "working directory is not clean")
+	})
+
+	t.Run("gitless preserves explicit response", func(t *testing.T) {
+		runner := NewRitualRunner(NewRitualRegistry(), nil, nil, nil, nil, slog.Default(), repo.RepoInfo{
+			ProjectRoot: t.TempDir(),
+			HasVCS:      false,
+		})
+		res, err := runner.checkCleanWorkingDirectory(context.Background(), nil)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"status": "no git repository — the borderlands are all",
+		}, res)
+	})
+}
+
+func TestMergeWorktree_DirtyRootFailsBeforeMerge(t *testing.T) {
+	dir := initTestGitRepo(t)
+
+	// Create a real edict worktree and branch with committed work so landing
+	// would rebase and squash-merge if the clean-root guard did not stop it.
+	rel := worktree.RelPath(1120)
+	abs := filepath.Join(dir, rel)
+	require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+	runGit(t, dir, "worktree", "add", "-B", worktree.Branch(1120), abs)
+	require.NoError(t, os.WriteFile(filepath.Join(abs, "feature.txt"), []byte("edict work\n"), 0o644))
+	runGit(t, abs, "add", "feature.txt")
+	runGit(t, abs, "commit", "-m", "edict work")
+
+	// Initialize RepoInfo while clean, then dirty the root working tree.
+	repoInfo := repo.GetRepoInfoForRoot(dir)
+	require.True(t, repoInfo.IsClean())
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("uncommitted borderlands\n"), 0o644))
+
+	db := setupRitualTestDB(t)
+	registry := NewRitualRegistry()
+	rituals, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	for _, r := range rituals {
+		require.NoError(t, registry.Register(r))
+	}
+
+	rec := &recordingRunner{Runner: runners.NewHostRunner(0, dir)}
+	runner := NewRitualRunner(registry, nil, nil, db, rec, slog.Default(), repoInfo)
+	runner.mutationRunner = func(string) runners.Runner { return rec }
+	mu := &sync.Mutex{}
+	runner.blessedBranchLock = func(string) *sync.Mutex { return mu }
+	ek := testEK(1120)
+	exec, err := runner.Start(context.Background(), mergeWorktreeRitual, ek, map[string]string{"edict_id": "1120"}, func(any) {})
+	require.NoError(t, err)
+
+	err = runner.Run(context.Background(), exec)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "working directory is not clean")
+
+	// No rebase or squash-merge command may have reached the runner.
+	for _, cmd := range rec.snapshot() {
+		assert.NotContains(t, cmd, "rebase", "guard must fail before git rebase reaches the runner: %q", cmd)
+		assert.NotContains(t, cmd, "merge --squash", "guard must fail before git merge --squash reaches the runner: %q", cmd)
+	}
+
+	// Blessed-branch lease must be released cleanly on background failure.
+	require.True(t, mu.TryLock(), "blessed-branch lease must be released after guard failure")
+	mu.Unlock()
+
+	// Root working tree and edict worktree must remain untouched (no stash, reset, or merge).
+	content, err := os.ReadFile(filepath.Join(dir, "README.md"))
+	require.NoError(t, err)
+	assert.Equal(t, "uncommitted borderlands\n", string(content))
+	_, err = os.Stat(filepath.Join(dir, "feature.txt"))
+	assert.True(t, os.IsNotExist(err), "edict branch must not have been merged into dirty root")
+	_, err = os.Stat(abs)
+	assert.NoError(t, err, "edict worktree must stay intact when root guard rejects landing")
+}
+
+func TestMergeWorktree_CleanRootLandsNormally(t *testing.T) {
+	dir := initTestGitRepo(t)
+	baseline := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+
+	rel := worktree.RelPath(1120)
+	abs := filepath.Join(dir, rel)
+	require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+	runGit(t, dir, "worktree", "add", "-B", worktree.Branch(1120), abs)
+	require.NoError(t, os.WriteFile(filepath.Join(abs, "feature.txt"), []byte("clean landing\n"), 0o644))
+	runGit(t, abs, "add", "feature.txt")
+	runGit(t, abs, "commit", "-m", "edict work")
+
+	repoInfo := repo.GetRepoInfoForRoot(dir)
+	require.True(t, repoInfo.IsClean())
+
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}))
+	ek := testEK(1120)
+	require.NoError(t, db.Create(&storage.Edict{
+		ID: ek.ID, Username: ek.Username, Project: ek.Project, Intent: "fix: guard merge-worktree on clean root",
+	}).Error)
+
+	registry := NewRitualRegistry()
+	rituals, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	for _, r := range rituals {
+		require.NoError(t, registry.Register(r))
+	}
+
+	hostRunner := runners.NewHostRunner(0, dir)
+	runner := NewRitualRunner(registry, nil, nil, db, hostRunner, slog.Default(), repoInfo)
+	runner.mutationRunner = func(string) runners.Runner { return hostRunner }
+	mu := &sync.Mutex{}
+	runner.blessedBranchLock = func(string) *sync.Mutex { return mu }
+
+	exec, err := runner.Start(context.Background(), mergeWorktreeRitual, ek, map[string]string{"edict_id": "1120"}, func(any) {})
+	require.NoError(t, err)
+
+	require.NoError(t, runner.Run(context.Background(), exec))
+	assert.Equal(t, RitualStateCompleted, exec.State)
+	assert.Equal(t, "clean", exec.Data["status"])
+
+	// Blessed-branch lease must be released after completion.
+	require.True(t, mu.TryLock(), "blessed-branch lease must be released after landing")
+	mu.Unlock()
+
+	// Work landed on main as a single squash commit and worktree + branch were retired.
+	subject := strings.TrimSpace(gitOutput(t, dir, "log", "-1", "--format=%s"))
+	assert.Contains(t, subject, "e1120")
+	assert.Equal(t, 1, commitCount(t, dir, baseline+"..HEAD"))
+
+	landed, err := os.ReadFile(filepath.Join(dir, "feature.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "clean landing\n", string(landed))
+
+	_, err = os.Stat(abs)
+	assert.True(t, os.IsNotExist(err), "worktree must be removed after clean landing")
+	branches := strings.TrimSpace(gitOutput(t, dir, "branch", "--list", worktree.Branch(1120)))
+	assert.Empty(t, branches, "edict branch must be deleted after clean landing")
+}

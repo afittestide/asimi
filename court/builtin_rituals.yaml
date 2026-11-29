@@ -70,6 +70,7 @@
   background:
     - the edict branch exists
     - a lock on the blessed branch
+    - a clear working directory
   steps:
     - name: landing
       minister: forge

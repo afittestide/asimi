@@ -508,11 +508,13 @@ func TestMergeWorktreeRitual_LoadsWithTriggerAndOneStep(t *testing.T) {
 	assert.Equal(t, "landing", def.Steps[0].Name)
 	assert.Equal(t, "retry", def.Steps[0].OnFailure)
 
-	// The fail-fast guard (e1111) runs before the lock: an edict with no
-	// branch fails the ritual immediately, before any merge work or retry.
-	require.Len(t, def.Background, 2, "merge-worktree must guard the branch before taking the lock")
+	// The fail-fast guard (e1111) runs before the lock, and the clean-root
+	// guard (e1120) runs before landing: an edict with no branch or a dirty
+	// root tree fails the ritual immediately, before any merge work or retry.
+	require.Len(t, def.Background, 3, "merge-worktree must guard the branch, lock, and clean root tree")
 	assert.Equal(t, "the edict branch exists", def.Background[0])
 	assert.Equal(t, "a lock on the blessed branch", def.Background[1])
+	assert.Equal(t, "a clear working directory", def.Background[2])
 
 	require.Len(t, def.Triggers, 1)
 	assert.Equal(t, "seal_granted", def.Triggers[0].Event)
@@ -6297,8 +6299,11 @@ func TestMergeWorktreeRitual_DeclaresBlessedBranchLock(t *testing.T) {
 	}
 	require.NotNil(t, def, "merge-worktree must load")
 
-	require.Contains(t, def.Background, "a lock on the blessed branch",
-		"merge-worktree must opt into the repo-scoped lease")
+	require.Equal(t, []string{
+		"the edict branch exists",
+		"a lock on the blessed branch",
+		"a clear working directory",
+	}, def.Background, "merge-worktree must guard branch existence, blessed-branch lease, and clean root tree")
 	require.Len(t, def.Steps, 1, "the lease must not add a step: exactly one step (landing)")
 
 	entry, err := NewStepDefRegistry().Match("a lock on the blessed branch")

@@ -190,6 +190,7 @@ Context variables provide information to steps. They are referenced in templates
 | `the project metadata` | Project language, structure info |
 | `the infrastructure templates` | Template files for project init |
 | `Asimi's versions` | Current and latest version info |
+| `a clear working directory` | Verifies a fresh status of the root working tree (`ProjectRoot`) has no uncommitted changes without mutating it; fails if dirty, or reports the gitless state explicitly when no git repository is present |
 
 ### Providing Context with `given`
 
@@ -426,7 +427,11 @@ A medium-complexity workflow that adds a War planning phase before forging. War 
 
 ### merge-worktree
 
-Lands a sealed edict's worktree as a single squash commit into the blessed branch. Triggered by the `seal_granted` event for the ruler's seal; the forge resolves any conflicts.
+Lands a sealed edict's worktree as a single squash commit into the blessed branch. Triggered by the `seal_granted` event for the ruler's seal; the forge resolves any conflicts. Before running `landing`, `background` enforces three guards:
+
+- `the edict branch exists` — confirms the edict's branch is present.
+- `a lock on the blessed branch` — acquires the lock so landings serialize cleanly.
+- `a clear working directory` — checks a fresh status of the root working tree and fails immediately before any rebase or squash-merge runs if uncommitted changes are present, without mutating the tree.
 
 **Steps:** landing
 

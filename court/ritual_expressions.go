@@ -1016,7 +1016,10 @@ func inventoryProjectFiles(root string) ([]string, error) {
 	return files, nil
 }
 
-// checkCleanWorkingDirectory verifies the working directory is clean (no unstaged changes).
+// checkCleanWorkingDirectory verifies the root working tree is clean (no uncommitted changes).
+// It always inspects exec.repoInfo.ProjectRoot (the root working tree that
+// merge-worktree would mutate), never a worktree-routed view, and evaluates a
+// fresh status rather than trusting a stale cached RepoInfo.
 // On gitless ground cleanliness is not defined — report the gitless state
 // explicitly instead of vacuously claiming a clean tree.
 func (r *RitualRunner) checkCleanWorkingDirectory(ctx context.Context, exec *RitualExecution) (interface{}, error) {
@@ -1026,6 +1029,13 @@ func (r *RitualRunner) checkCleanWorkingDirectory(ctx context.Context, exec *Rit
 		return map[string]string{
 			"status": "no git repository — the borderlands are all",
 		}, nil
+	}
+	if repoInfo.ProjectRoot != "" {
+		fresh := repo.GetRepoInfoForRoot(repoInfo.ProjectRoot)
+		if !fresh.IsClean() {
+			return nil, fmt.Errorf("working directory is not clean: %v", fresh)
+		}
+		return map[string]string{"status": "clean"}, nil
 	}
 	if !repoInfo.IsClean() {
 		return nil, fmt.Errorf("working directory is not clean: %v", repoInfo)
