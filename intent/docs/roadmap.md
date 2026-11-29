@@ -37,11 +37,6 @@ v0.20.0 nvim client development.
 
 Ref: https://github.com/afittestide/asimi/issues/158
 
-### Carry-over test debt
-- Standing since the 0.16.0 stock-take: the tilde-expansion tests from e992 and
-  the 13 `EnsureEdictWorktree` / `:switch` test funcs from e952 exist only as
-  uncommitted worktree diffs, not in `main`
-
 ## v0.19.0
 
 ### Software Factory sandbox
