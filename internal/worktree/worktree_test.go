@@ -125,7 +125,7 @@ func TestCopyIgnored(t *testing.T) {
 		t.Fatalf("CopyIgnored: %v", err)
 	}
 	joined := strings.Join(mock.commands, "\n")
-	for _, needle := range []string{"--others", "--ignored", "--exclude-standard", "tar --null", ".agents/worktrees/*", "tar -xf - -C"} {
+	for _, needle := range []string{"set -o pipefail", "--others", "--ignored", "--exclude-standard", ".agents/worktrees/*", "cp -P -p"} {
 		if !strings.Contains(joined, needle) {
 			t.Errorf("CopyIgnored command missing %q: %s", needle, joined)
 		}
@@ -142,18 +142,12 @@ func TestCopyIgnored(t *testing.T) {
 	}
 	// The unbounded form (no pathspecs) must be gone: git would otherwise list
 	// every ignored file.
-	if strings.Contains(joined, "--exclude-standard | tar") {
+	if strings.Contains(joined, "--exclude-standard |") {
 		t.Errorf("CopyIgnored still uses the unbounded ignored copy: %s", joined)
 	}
-	// Best-effort: an unreadable entry must be skipped, not fatal.
-	if !strings.Contains(joined, "--ignore-failed-read") {
-		t.Errorf("CopyIgnored must pass --ignore-failed-read: %s", joined)
-	}
-	// GNU tar treats --exclude as positional: placed after -T it is
-	// silently ignored, re-opening the recursive copy bug.
-	exclude, list := strings.Index(joined, "--exclude="), strings.Index(joined, "-T -")
-	if exclude == -1 || list == -1 || exclude > list {
-		t.Errorf("--exclude must precede -T: %s", joined)
+	// Must not rely on GNU-only tar flags rejected by macOS bsdtar.
+	if strings.Contains(joined, "--ignore-failed-read") {
+		t.Errorf("CopyIgnored must not use GNU-only --ignore-failed-read: %s", joined)
 	}
 }
 
@@ -174,33 +168,30 @@ func TestCopyIgnored_EmptyGlobsIsNoop(t *testing.T) {
 	}
 }
 
-// TestCopyIgnored_WarnsOnSkippedEntry pins the best-effort contract: tar's
-// per-file warning (an unreadable/vanished ignored entry skipped via
-// --ignore-failed-read) must not fail the copy, and the skipped path must be
-// surfaced so the operator can see what did not travel.
+// TestCopyIgnored_WarnsOnSkippedEntry pins the best-effort contract: an
+// unreadable/vanished ignored entry skipped by the copy loop must not fail the
+// copy, and the skipped path must be surfaced so the operator can see what did
+// not travel.
 func TestCopyIgnored_WarnsOnSkippedEntry(t *testing.T) {
 	root := t.TempDir()
 	abs := filepath.Join(root, ".agents", "worktrees", "e1")
 	mock := &recordingRunner{outputs: map[string]runners.Output{
-		"tar --null": {Output: "tar: .venv/bin/python: Warning: Cannot open: Permission denied\n", ExitCode: "0"},
+		"git ls-files -z": {Output: "asimi-worktree-skipped: .venv/bin/python\n", ExitCode: "0"},
 	}}
 
 	if err := CopyIgnored(context.Background(), mock, root, abs, []string{".env"}); err != nil {
 		t.Fatalf("a skipped entry must not fail the copy: %v", err)
 	}
-	if !strings.Contains(strings.Join(mock.commands, "\n"), "--ignore-failed-read") {
-		t.Errorf("expected --ignore-failed-read in %v", mock.commands)
-	}
 }
 
 // TestCopyIgnored_WarnNamesSkippedPath is the observable contract of the
-// best-effort copy: the path tar skipped must appear in a Warn record, not be
+// best-effort copy: the skipped path must appear in a Warn record, not be
 // silently dropped (silently dropping an anomaly is itself a defect).
 func TestCopyIgnored_WarnNamesSkippedPath(t *testing.T) {
 	root := t.TempDir()
 	abs := filepath.Join(root, ".agents", "worktrees", "e1")
 	mock := &recordingRunner{outputs: map[string]runners.Output{
-		"tar --null": {Output: "tar: node_modules/pkg/index.js: Warning: Cannot open: Permission denied\n", ExitCode: "0"},
+		"git ls-files -z": {Output: "asimi-worktree-skipped: node_modules/pkg/index.js\n", ExitCode: "0"},
 	}}
 
 	var buf bytes.Buffer
@@ -213,6 +204,118 @@ func TestCopyIgnored_WarnNamesSkippedPath(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "node_modules/pkg/index.js") {
 		t.Errorf("skipped path must be surfaced in a Warn record, got %q", buf.String())
+	}
+}
+
+// TestCopyIgnored_RealGit_NestedSymlinkSpacesAndSkipped exercises CopyIgnored's
+// portable shell loop end-to-end against real git and bash: nested directories,
+// filenames with spaces, symlinks preserved without dereferencing, exclusion of
+// .agents/worktrees/*, and best-effort skip logging when a single entry fails
+// to copy (tested via a blocked destination path so it runs even as root).
+func TestCopyIgnored_RealGit_NestedSymlinkSpacesAndSkipped(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	root := t.TempDir()
+	runGit(t, root, "init", "-b", "main")
+	runGit(t, root, "config", "user.email", "test@example.com")
+	runGit(t, root, "config", "user.name", "Test")
+	gitignore := "*.env\nlink.local\nblocked/\n.agents/worktrees/\n"
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(gitignore), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "init")
+
+	// Nested ignored file.
+	if err := os.MkdirAll(filepath.Join(root, "sub", "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "dir", "nested.env"), []byte("NESTED=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Ignored file with spaces in name.
+	if err := os.WriteFile(filepath.Join(root, "my local.env"), []byte("SPACED=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Ignored symlink (must be preserved as a symlink via cp -P -p).
+	if err := os.Symlink("README.md", filepath.Join(root, "link.local")); err != nil {
+		t.Fatal(err)
+	}
+	// Ignored file under .agents/worktrees/ matching *.env must still be excluded.
+	nestedWT := filepath.Join(root, ".agents", "worktrees", "e999")
+	if err := os.MkdirAll(nestedWT, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedWT, "wt.env"), []byte("NOPE=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Ignored file whose copy will fail even as root because the destination
+	// has a regular file where its parent directory must be created.
+	if err := os.MkdirAll(filepath.Join(root, "blocked"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "blocked", "child.env"), []byte("BLOCKED=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	abs := filepath.Join(root, ".agents", "worktrees", "e42")
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(abs, "blocked"), []byte("not-a-dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prev)
+
+	runner := &realLightRunner{root: root}
+	globs := []string{"*.env", "link.local"}
+	if err := CopyIgnored(context.Background(), runner, root, abs, globs); err != nil {
+		t.Fatalf("CopyIgnored must skip individual copy failures without failing: %v", err)
+	}
+
+	if got, err := os.ReadFile(filepath.Join(abs, "sub", "dir", "nested.env")); err != nil || string(got) != "NESTED=1\n" {
+		t.Errorf("nested ignored file = (%q, %v), want NESTED=1", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(abs, "my local.env")); err != nil || string(got) != "SPACED=1\n" {
+		t.Errorf("spaced ignored file = (%q, %v), want SPACED=1", string(got), err)
+	}
+	target, err := os.Readlink(filepath.Join(abs, "link.local"))
+	if err != nil {
+		t.Errorf("symlink ignored file was not preserved as symlink: %v", err)
+	} else if target != "README.md" {
+		t.Errorf("symlink target = %q, want README.md", target)
+	}
+	if _, err := os.Stat(filepath.Join(abs, ".agents", "worktrees")); !os.IsNotExist(err) {
+		t.Errorf(".agents/worktrees must never be copied even when matched by globs, stat err = %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "blocked/child.env") {
+		t.Errorf("expected Warn log naming skipped path blocked/child.env, got %q", logBuf.String())
+	}
+}
+
+// TestCopyIgnored_RealGit_PipefailPropagatesGitError proves that a failing
+// `git ls-files` producer is never silently swallowed as EOF by the consumer
+// loop (which was the silent-zero-copy failure mode on macOS).
+func TestCopyIgnored_RealGit_PipefailPropagatesGitError(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	nonGitRoot := t.TempDir()
+	abs := t.TempDir()
+	runner := &realLightRunner{root: nonGitRoot}
+
+	if err := CopyIgnored(context.Background(), runner, nonGitRoot, abs, []string{".env"}); err == nil {
+		t.Fatal("CopyIgnored must return an error when git ls-files fails")
 	}
 }
 
@@ -774,7 +877,7 @@ func TestEnsure_RealGit(t *testing.T) {
 	runGit(t, root, "init", "-b", "main")
 	runGit(t, root, "config", "user.email", "test@example.com")
 	runGit(t, root, "config", "user.name", "Test")
-	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("local.env\n.gocache/\njobs/\nasimi\n.venv/\n.agents/worktrees/\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("local.env\nlocked.local\n.gocache/\njobs/\nasimi\n.venv/\n.agents/worktrees/\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("hello\n"), 0o644); err != nil {
@@ -813,9 +916,9 @@ func TestEnsure_RealGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An allowlisted but unreadable entry: the copy is best-effort, so the
-	// ritual must still succeed (tar's --ignore-failed-read skips it with a
-	// warning). Skipped when the test runs as root, where mode 000 is still
-	// readable and the file simply travels.
+	// ritual must still succeed (the portable `cp -P -p` loop skips it and
+	// emits a warning). Skipped when the test runs as root, where mode 000 is
+	// still readable and the file simply travels.
 	if os.Getuid() != 0 {
 		if err := os.WriteFile(filepath.Join(root, "locked.local"), []byte("LOCKED\n"), 0o644); err != nil {
 			t.Fatal(err)

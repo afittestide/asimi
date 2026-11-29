@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3933,6 +3934,7 @@ func TestSetContextParams_UsernameFallbackToOSUser(t *testing.T) {
 
 type mockCourtClient struct {
 	courtapi.Client      // embed to satisfy interface; nil receivers panic on unused methods
+	mu                   sync.Mutex
 	publishedEvents      []publishedEvent
 	edictKeyFn           func(uint) storage.EdictKey
 	zhengmingResponses   []zhengmingResponse
@@ -4024,8 +4026,18 @@ func (m *mockCourtClient) EnsureEdictWorktree(_ context.Context, edictID uint) (
 }
 
 func (m *mockCourtClient) HandleZhengmingResponse(_ context.Context, requestID, answer string) error {
+	m.mu.Lock()
 	m.zhengmingResponses = append(m.zhengmingResponses, zhengmingResponse{requestID: requestID, answer: answer})
+	m.mu.Unlock()
 	return nil
+}
+
+func (m *mockCourtClient) getZhengmingResponses() []zhengmingResponse {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]zhengmingResponse, len(m.zhengmingResponses))
+	copy(out, m.zhengmingResponses)
+	return out
 }
 
 func (m *mockCourtClient) GetEdictSeals(_ storage.EdictKey) ([]storage.Seal, error) {
@@ -5370,8 +5382,9 @@ func TestHandleAnsweringComplete_ChatAnswerDeliveredToCourt(t *testing.T) {
 		Answers:   []string{tools.AnswerChat},
 	})
 
-	require.Len(t, mock.zhengmingResponses, 1, "HandleZhengmingResponse should be called for [chat] answer")
-	resp := mock.zhengmingResponses[0]
+	responses := mock.getZhengmingResponses()
+	require.Len(t, responses, 1, "HandleZhengmingResponse should be called for [chat] answer")
+	resp := responses[0]
 	assert.Equal(t, "req-chat-1", resp.requestID)
 	assert.Equal(t, tools.AnswerChat, resp.answer)
 }
@@ -5389,15 +5402,16 @@ func TestAnsweringChatMsg_ArmsCaptureThenSubmitsAsAnswer(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "req-capture-1", updated.pendingZhengmingChatRequestID,
 		"selecting Chat should arm chat-capture")
-	assert.Empty(t, mock.zhengmingResponses, "No response should be sent until text is submitted")
+	assert.Empty(t, mock.getZhengmingResponses(), "No response should be sent until text is submitted")
 
 	// Next submitted prompt becomes the answer.
 	newModel, _ = updated.handleCustomMessages(SubmitPromptMsg{Prompt: "my typed reply"})
 	updated, ok = newModel.(TUIModel)
 	require.True(t, ok)
 	assert.Empty(t, updated.pendingZhengmingChatRequestID, "chat-capture should be cleared after submit")
-	require.Len(t, mock.zhengmingResponses, 1, "typed text should be delivered as the zhengming answer")
-	resp := mock.zhengmingResponses[0]
+	responses := mock.getZhengmingResponses()
+	require.Len(t, responses, 1, "typed text should be delivered as the zhengming answer")
+	resp := responses[0]
 	assert.Equal(t, "req-capture-1", resp.requestID)
 	assert.Equal(t, "my typed reply", resp.answer)
 }
@@ -5437,8 +5451,9 @@ func TestAnsweringChatMsg_KeepsGateOpen(t *testing.T) {
 	assert.NotContains(t, updated.prompt().OpenAnsweringRequests(), "gate-chat",
 		"submitting the chat answer retires the gate")
 	assert.Empty(t, updated.pendingZhengmingOn("e42"))
-	require.Len(t, mock.zhengmingResponses, 1)
-	assert.Equal(t, "here is my answer", mock.zhengmingResponses[0].answer)
+	responses := mock.getZhengmingResponses()
+	require.Len(t, responses, 1)
+	assert.Equal(t, "here is my answer", responses[0].answer)
 }
 
 // TestAnsweringReplyGoesToTheActiveGate verifies a typed reply is delivered to
@@ -5474,8 +5489,9 @@ func TestAnsweringReplyGoesToTheActiveGate(t *testing.T) {
 	updated, ok := newModel.(TUIModel)
 	require.True(t, ok)
 
-	require.Len(t, mock.zhengmingResponses, 1)
-	assert.Equal(t, "gate-2", mock.zhengmingResponses[0].requestID,
+	responses := mock.getZhengmingResponses()
+	require.Len(t, responses, 1)
+	assert.Equal(t, "gate-2", responses[0].requestID,
 		"the reply belongs to the gate the Ruler was answering, not the oldest open one")
 	assert.Contains(t, updated.prompt().OpenAnsweringRequests(), "gate-1",
 		"the untouched gate must still be open")
@@ -5514,8 +5530,9 @@ func TestAnsweringChatReplyGoesToTheChattedGate(t *testing.T) {
 	updated, ok = newModel.(TUIModel)
 	require.True(t, ok)
 
-	require.Len(t, mock.zhengmingResponses, 1)
-	assert.Equal(t, "gate-2", mock.zhengmingResponses[0].requestID,
+	responses := mock.getZhengmingResponses()
+	require.Len(t, responses, 1)
+	assert.Equal(t, "gate-2", responses[0].requestID,
 		"the chat reply must answer the gate the Ruler chatted about")
 	assert.Equal(t, []string{"gate-1"}, updated.pendingZhengmingOn("e42"),
 		"answering gate-2 must not retire gate-1")
@@ -5574,7 +5591,7 @@ func TestChatSentinelRetiredWithItsGate(t *testing.T) {
 	newModel, _ = current.handleCustomMessages(SubmitPromptMsg{Prompt: "start a brand new task"})
 	current, ok = newModel.(TUIModel)
 	require.True(t, ok)
-	for _, r := range mock.zhengmingResponses {
+	for _, r := range mock.getZhengmingResponses() {
 		assert.NotEqual(t, "start a brand new task", r.answer,
 			"an unrelated prompt must not be delivered as an answer to %q", r.requestID)
 	}
@@ -5605,9 +5622,10 @@ func TestMinisterTabGateIsAnswerableByTyping(t *testing.T) {
 	newModel, _ = current.handleCustomMessages(SubmitPromptMsg{Prompt: "my answer"})
 	current, ok = newModel.(TUIModel)
 	require.True(t, ok)
-	require.Len(t, mock.zhengmingResponses, 1)
-	assert.Equal(t, "gate-min", mock.zhengmingResponses[0].requestID)
-	assert.Equal(t, "my answer", mock.zhengmingResponses[0].answer)
+	responses := mock.getZhengmingResponses()
+	require.Len(t, responses, 1)
+	assert.Equal(t, "gate-min", responses[0].requestID)
+	assert.Equal(t, "my answer", responses[0].answer)
 	assert.Empty(t, current.prompt().OpenAnsweringRequests(),
 		"answering the gate retires it")
 }
@@ -5886,7 +5904,7 @@ func TestAnsweringChatMsg_EdictMenu_DispatchesChatAction(t *testing.T) {
 	assert.Nil(t, updated.prompt().answering, "should exit answering mode")
 	assert.Empty(t, updated.pendingZhengmingChatRequestID,
 		"edict menu Chat must NOT arm zhengming chat-capture")
-	assert.Empty(t, mock.zhengmingResponses,
+	assert.Empty(t, mock.getZhengmingResponses(),
 		"edict menu Chat must NOT deliver a zhengming response")
 	assert.NotNil(t, cmd, "should dispatch the edict Chat action")
 }
@@ -6389,7 +6407,7 @@ func TestAnsweredMsg_EdictActionMenu_Cancel_DoesNotCallZhengming(t *testing.T) {
 	updated, ok := newModel.(TUIModel)
 	require.True(t, ok)
 	assert.Nil(t, updated.prompt().answering, "should exit answering mode")
-	assert.Empty(t, mock.zhengmingResponses, "should NOT call HandleZhengmingResponse for edict menu cancel")
+	assert.Empty(t, mock.getZhengmingResponses(), "should NOT call HandleZhengmingResponse for edict menu cancel")
 }
 
 func TestAnsweringEditMsg_EdictActionMenu_ExitsAnsweringMode(t *testing.T) {
@@ -7884,11 +7902,13 @@ func TestSubmitToCourt_RitualTabPendingZhengming_DeliveredAsAnswer(t *testing.T)
 	// goroutine, so poll briefly for the court call.
 	require.Nil(t, cmd)
 	require.Eventually(t, func() bool {
-		return len(mock.zhengmingResponses) == 1
+		return len(mock.getZhengmingResponses()) == 1
 	}, time.Second, 5*time.Millisecond, "typed text should be delivered as the zhengming answer")
 
-	assert.Equal(t, "req-ritual-1", mock.zhengmingResponses[0].requestID)
-	assert.Equal(t, "my typed reply", mock.zhengmingResponses[0].answer)
+	responses := mock.getZhengmingResponses()
+	require.Len(t, responses, 1)
+	assert.Equal(t, "req-ritual-1", responses[0].requestID)
+	assert.Equal(t, "my typed reply", responses[0].answer)
 
 	// The ritual must not be paused and no minister prompt submitted.
 	assert.Empty(t, mock.pausedChannels, "PauseRitual must not be called for a zhengming answer")
@@ -7921,7 +7941,7 @@ func TestSubmitToCourt_RitualTabNoPendingZhengming_StillPauses(t *testing.T) {
 
 	assert.Equal(t, []string{"e892"}, mock.pausedChannels,
 		"a ritual interjection without a pending zhengming still pauses the ritual")
-	assert.Empty(t, mock.zhengmingResponses,
+	assert.Empty(t, mock.getZhengmingResponses(),
 		"no zhengming answer may be recorded when none is pending")
 }
 
@@ -11387,9 +11407,11 @@ func TestGateAnsweredOpensSessionTab(t *testing.T) {
 	_ = cmd
 
 	// The answer was appended (existing path, unchanged).
-	require.Eventually(t, func() bool { return len(mock.zhengmingResponses) == 1 }, time.Second, 5*time.Millisecond)
-	assert.Equal(t, "gate-a", mock.zhengmingResponses[0].requestID)
-	assert.Equal(t, "Yes", mock.zhengmingResponses[0].answer)
+	require.Eventually(t, func() bool { return len(mock.getZhengmingResponses()) == 1 }, time.Second, 5*time.Millisecond)
+	responses := mock.getZhengmingResponses()
+	require.Len(t, responses, 1)
+	assert.Equal(t, "gate-a", responses[0].requestID)
+	assert.Equal(t, "Yes", responses[0].answer)
 
 	// And a new tab for the asking edict opened and became active.
 	assert.NotNil(t, final.tabs.TabByTarget("e42"),

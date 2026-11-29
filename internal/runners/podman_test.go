@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -532,6 +533,7 @@ type mockPodmanServer struct {
 	// /exec/{id}/json; the zero value keeps the current behaviour, so the
 	// many existing newMockPodmanServer call sites are unaffected.
 	execStdout   []byte
+	onExecStart  func(execID string)
 	execExitCode int
 	// containersJSON is served for GET /containers/json (janitor listing);
 	// infoJSON for GET /info (free-space); pruneCount counts POST
@@ -750,7 +752,11 @@ func handleExecRequest(w http.ResponseWriter, r *http.Request, parts []string, m
 		} else {
 			msg = []byte("__ASIMI_HEALTHY\n")
 		}
+		hook := m.onExecStart
 		m.mu.Unlock()
+		if hook != nil {
+			hook(parts[4])
+		}
 		if len(msg) > 0 {
 			header := make([]byte, 8)
 			header[0] = 1 // fd=1 (stdout)
@@ -2761,3 +2767,155 @@ func TestMandateRebindIsRaceFree(t *testing.T) {
 
 	wg.Wait()
 }
+
+// TestPodmanRunnerConcurrentExecAndJanitorIsRaceFree verifies Edict 1119:
+// concurrent execCommand/Run calls (which trigger upstream podman's
+// newUpgradeRequest in-place mutation of conn.Client.Transport) must not race
+// with each other or with janitor/disk-guard calls sharing the same r.conn
+// (ListSandboxes, RemoveSandbox, SandboxFreeMiB, PruneSandboxArtifacts).
+func TestPodmanRunnerConcurrentExecAndJanitorIsRaceFree(t *testing.T) {
+	mock := newMockPodmanServer("", http.StatusNotFound)
+	defer mock.close()
+
+	mock.mu.Lock()
+	mock.containersJSON = `[{"Id":"c1","Names":["/asimi-shell-test-race-e1"],"Labels":{"asimi.project":"test-race","asimi.owner_pid":"111"}}]`
+	mock.infoJSON = `{"store":{"graphRootAllocated":4294967296,"graphRootUsed":1073741824}}`
+	mock.mu.Unlock()
+
+	host := mock.start(t)
+	connCtx := makeConnCtx(t, host)
+
+	projectRoot := t.TempDir()
+	makeSandboxFiles(t, projectRoot)
+	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{ProjectRoot: projectRoot, Slug: "test/race"}, "e1", nil)
+	runner.conn = connCtx
+	runner.checkImage = func(context.Context) error { return nil }
+	require.NoError(t, runner.initialize(context.Background()))
+
+	const iterations = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, iterations*6)
+
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				if _, err := runner.Run(context.Background(), Input{Command: "echo ok"}); err != nil {
+					errCh <- fmt.Errorf("Run: %w", err)
+				}
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < iterations; j++ {
+			if _, err := runner.ListSandboxes(context.Background()); err != nil {
+				errCh <- fmt.Errorf("ListSandboxes: %w", err)
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < iterations; j++ {
+			if _, err := runner.SandboxFreeMiB(context.Background()); err != nil {
+				errCh <- fmt.Errorf("SandboxFreeMiB: %w", err)
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < iterations; j++ {
+			if err := runner.RemoveSandbox(context.Background(), "orphan"); err != nil {
+				errCh <- fmt.Errorf("RemoveSandbox: %w", err)
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < iterations; j++ {
+			if _, err := runner.PruneSandboxArtifacts(context.Background()); err != nil {
+				errCh <- fmt.Errorf("PruneSandboxArtifacts: %w", err)
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+}
+
+// TestPodmanRunnerBlockingExecDoesNotBlockConcurrentCalls verifies that a
+// long-running ExecStartAndAttach does not block concurrent exec, healthcheck,
+// or janitor calls on the same PodmanRunner.
+func TestPodmanRunnerBlockingExecDoesNotBlockConcurrentCalls(t *testing.T) {
+	mock := newMockPodmanServer("", http.StatusNotFound)
+	defer mock.close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unlock()
+	var blocked atomic.Bool
+
+	mock.mu.Lock()
+	mock.containersJSON = `[{"Id":"c1","Names":["/asimi-shell-test-nonblock-e1"],"Labels":{"asimi.project":"test-nonblock","asimi.owner_pid":"111"}}]`
+	mock.onExecStart = func(string) {
+		if blocked.CompareAndSwap(false, true) {
+			close(started)
+			<-release
+		}
+	}
+	mock.mu.Unlock()
+
+	host := mock.start(t)
+	connCtx := makeConnCtx(t, host)
+
+	projectRoot := t.TempDir()
+	makeSandboxFiles(t, projectRoot)
+	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{ProjectRoot: projectRoot, Slug: "test/nonblock"}, "e1", nil)
+	runner.conn = connCtx
+	runner.checkImage = func(context.Context) error { return nil }
+	require.NoError(t, runner.initialize(context.Background()))
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(context.Background(), Input{Command: "sleep 60"})
+		firstDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first exec never entered ExecStartAndAttach")
+	}
+
+	// While the first exec is blocked inside ExecStartAndAttach, concurrent
+	// exec, healthcheck, and janitor calls must all complete without waiting.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, err := runner.Run(ctx, Input{Command: "echo concurrent"})
+	require.NoError(t, err, "concurrent Run must not block behind an in-flight exec")
+
+	require.NoError(t, runner.healthcheck(ctx), "healthcheck must not block behind an in-flight exec")
+
+	_, err = runner.ListSandboxes(ctx)
+	require.NoError(t, err, "ListSandboxes must not block behind an in-flight exec")
+
+	unlock()
+	require.NoError(t, <-firstDone)
+}
+

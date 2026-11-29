@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -236,17 +237,16 @@ func (r *PodmanRunner) initialize(ctx context.Context) error {
 		return MandateVoidError{OwnerPID: m.OwnerPID}
 	}
 
-	r.mu.Lock()
-	hasConnection := r.conn != nil
-	r.mu.Unlock()
+	conn := r.currentConn()
 
-	if !hasConnection {
+	if conn == nil {
 		if err := r.preflightSandbox(ctx); err != nil {
 			return err
 		}
 
 		slog.Debug("establishing podman connection")
-		conn, err := r.establishConn(context.Background())
+		var err error
+		conn, err = r.establishConn(context.Background())
 		if err != nil {
 			return fmt.Errorf("failed to connect to podman: %w", err)
 		}
@@ -254,13 +254,11 @@ func (r *PodmanRunner) initialize(ctx context.Context) error {
 		r.conn = conn
 		r.mu.Unlock()
 		slog.Debug("podman connection established")
-	} else if r.conn.Err() != nil {
-		slog.Info("podman connection cancelled, re-establishing", "error", r.conn.Err())
-		r.mu.Lock()
-		r.conn = nil
-		r.mu.Unlock()
+	} else if conn.Err() != nil {
+		slog.Info("podman connection cancelled, re-establishing", "error", conn.Err())
 
-		conn, err := r.establishConn(context.Background())
+		var err error
+		conn, err = r.establishConn(context.Background())
 		if err != nil {
 			return fmt.Errorf("failed to reconnect to podman: %w", err)
 		}
@@ -281,7 +279,7 @@ func (r *PodmanRunner) initialize(ctx context.Context) error {
 
 		slog.Debug("ensuring container for this instance", "containerName", r.containerName)
 
-		inspectData, err := containers.Inspect(r.conn, r.containerName, nil)
+		inspectData, err := containers.Inspect(conn, r.containerName, nil)
 		// A container created under a different authority may not be adopted:
 		// its mounts were baked in at create time, so reusing it would enforce
 		// someone else's grant. Remove it and create a fresh one from THIS
@@ -298,7 +296,7 @@ func (r *PodmanRunner) initialize(ctx context.Context) error {
 				"wantOwner", strconv.Itoa(r.ownerPIDForContainer()))
 			forceTrue := true
 			volumesTrue := true
-			if _, rmErr := containers.Remove(r.conn, r.containerName, &containers.RemoveOptions{Force: &forceTrue, Volumes: &volumesTrue}); rmErr != nil {
+			if _, rmErr := containers.Remove(conn, r.containerName, &containers.RemoveOptions{Force: &forceTrue, Volumes: &volumesTrue}); rmErr != nil {
 				r.mu.Lock()
 				r.containerStarted = false
 				r.mu.Unlock()
@@ -312,14 +310,14 @@ func (r *PodmanRunner) initialize(ctx context.Context) error {
 				r.sendContainerLaunched(fmt.Sprintf("%d", inspectData.State.Pid))
 			} else {
 				slog.Debug("starting existing container", "containerName", r.containerName)
-				if err := containers.Start(r.conn, r.containerName, nil); err != nil {
+				if err := containers.Start(conn, r.containerName, nil); err != nil {
 					r.mu.Lock()
 					r.containerStarted = false
 					r.mu.Unlock()
 					return fmt.Errorf("failed to start existing container: %w", err)
 				}
 				slog.Debug("existing container started", "containerName", r.containerName)
-				startedInspect, err := containers.Inspect(r.conn, r.containerName, nil)
+				startedInspect, err := containers.Inspect(conn, r.containerName, nil)
 				if err != nil {
 					r.mu.Lock()
 					r.containerStarted = false
@@ -344,11 +342,11 @@ func (r *PodmanRunner) initialize(ctx context.Context) error {
 
 		// Container may still be starting (another goroutine is creating it).
 		// Retry with backoff to avoid immediately resetting containerStarted.
-		inspectData, err := containers.Inspect(r.conn, r.containerName, nil)
+		inspectData, err := containers.Inspect(conn, r.containerName, nil)
 		if err != nil {
 			for retry := 0; retry < 5; retry++ {
 				time.Sleep(10 * time.Millisecond)
-				if inspectData, err = containers.Inspect(r.conn, r.containerName, nil); err == nil {
+				if inspectData, err = containers.Inspect(conn, r.containerName, nil); err == nil {
 					break
 				}
 			}
@@ -379,7 +377,7 @@ func (r *PodmanRunner) initialize(ctx context.Context) error {
 
 			forceTrue := true
 			volumesTrue := true
-			if _, rmErr := containers.Remove(r.conn, r.containerName, &containers.RemoveOptions{Force: &forceTrue, Volumes: &volumesTrue}); rmErr != nil {
+			if _, rmErr := containers.Remove(conn, r.containerName, &containers.RemoveOptions{Force: &forceTrue, Volumes: &volumesTrue}); rmErr != nil {
 				return fmt.Errorf("failed to remove unhealthy container: %w", rmErr)
 			}
 
@@ -754,18 +752,20 @@ func (r *PodmanRunner) createContainer(ctx context.Context) (string, error) {
 
 	s.Mounts = mounts
 
+	conn := r.currentConn()
+
 	slog.Debug("calling CreateWithSpec")
-	createResponse, err := containers.CreateWithSpec(r.conn, s, nil)
+	createResponse, err := containers.CreateWithSpec(conn, s, nil)
 	if err != nil {
 		if strings.Contains(err.Error(), "is already in use") {
 			slog.Info("container name already in use, removing stale container", "containerName", r.containerName)
 			force := true
 			volumes := true
-			if _, rmErr := containers.Remove(r.conn, r.containerName, &containers.RemoveOptions{Force: &force, Volumes: &volumes}); rmErr != nil {
+			if _, rmErr := containers.Remove(conn, r.containerName, &containers.RemoveOptions{Force: &force, Volumes: &volumes}); rmErr != nil {
 				return "", fmt.Errorf("failed to remove stale container: %w", rmErr)
 			}
 			slog.Info("stale container removed, retrying creation", "containerName", r.containerName)
-			createResponse, err = containers.CreateWithSpec(r.conn, s, nil)
+			createResponse, err = containers.CreateWithSpec(conn, s, nil)
 			if err != nil {
 				return "", fmt.Errorf("failed to create container after removing stale one: %w", err)
 			}
@@ -776,7 +776,7 @@ func (r *PodmanRunner) createContainer(ctx context.Context) (string, error) {
 	slog.Debug("container created", "containerID", createResponse.ID)
 
 	slog.Debug("starting container", "containerID", createResponse.ID)
-	if err := containers.Start(r.conn, createResponse.ID, nil); err != nil {
+	if err := containers.Start(conn, createResponse.ID, nil); err != nil {
 		return "", fmt.Errorf("failed to start container: %w", err)
 	}
 	slog.Debug("container started successfully", "containerID", createResponse.ID)
@@ -857,8 +857,15 @@ func (r *PodmanRunner) execCommand(ctx context.Context, command string) (string,
 		WithAttachError(true)
 
 	slog.Debug("starting exec session", "execID", execID)
-	if err := containers.ExecStartAndAttach(ctx, execID, opts); err != nil {
-		return "", -1, fmt.Errorf("exec start failed: %w", err)
+	// Upstream podman's newUpgradeRequest mutates conn.Client.Transport in
+	// place without synchronization and never restores it. Clone the
+	// bindings.Connection and http.Client per attach so concurrent execs,
+	// healthchecks, and janitor calls never race on the shared transport.
+	attachCtx, cleanupAttach := isolateAttachConn(ctx)
+	attachErr := containers.ExecStartAndAttach(attachCtx, execID, opts)
+	cleanupAttach()
+	if attachErr != nil {
+		return "", -1, fmt.Errorf("exec start failed: %w", attachErr)
 	}
 
 	inspectData, err := containers.ExecInspect(ctx, execID, nil)
@@ -967,6 +974,47 @@ func (r *PodmanRunner) Restart(ctx context.Context) error {
 
 	slog.Info("container attachment restarted - will reconnect on next command")
 	return nil
+}
+
+// isolatedConnCtx wraps a podman bindings context so bindings.GetClient
+// receives a per-attach *bindings.Connection without exposing the unexported
+// bindings clientKey.
+type isolatedConnCtx struct {
+	context.Context
+	conn *bindings.Connection
+}
+
+func (c isolatedConnCtx) Value(key any) any {
+	v := c.Context.Value(key)
+	if _, ok := v.(*bindings.Connection); ok {
+		return c.conn
+	}
+	return v
+}
+
+// isolateAttachConn clones the *bindings.Connection and *http.Client stored in
+// ctx so upstream podman's newUpgradeRequest can mutate Client.Transport
+// without racing against concurrent API calls on the shared runner connection.
+func isolateAttachConn(ctx context.Context) (context.Context, func()) {
+	orig, err := bindings.GetClient(ctx)
+	if err != nil || orig == nil || orig.Client == nil {
+		return ctx, func() {}
+	}
+	clientCopy := *orig.Client
+	connCopy := *orig
+	connCopy.Client = &clientCopy
+	cleanup := func() {
+		if t, ok := connCopy.Client.Transport.(*http.Transport); ok && t != orig.Client.Transport {
+			t.CloseIdleConnections()
+		}
+	}
+	return isolatedConnCtx{Context: ctx, conn: &connCopy}, cleanup
+}
+
+func (r *PodmanRunner) currentConn() context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conn
 }
 
 func (r *PodmanRunner) Close(ctx context.Context) error {

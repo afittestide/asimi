@@ -21,9 +21,10 @@ import (
 	"github.com/afittestide/asimi/internal/runners"
 )
 
-// tarWarningPattern matches GNU tar's per-file warning lines, e.g.
-// "tar: locked.env: Warning: Cannot open: Permission denied".
-var tarWarningPattern = regexp.MustCompile(`(?m)^tar: (.+): Warning: `)
+// skippedFilePattern matches the per-file warning emitted by CopyIgnored's
+// shell loop when an individual ignored file cannot be copied (e.g. permission
+// denied or vanished mid-copy).
+var skippedFilePattern = regexp.MustCompile(`(?m)^asimi-worktree-skipped: (.+)$`)
 
 // Branch returns the deterministic branch name for an edict.
 func Branch(edictID uint) string {
@@ -135,10 +136,10 @@ func discardPartialWorktree(ctx context.Context, r runners.Runner, root, abs, br
 // binaries, logs and jobs/ do not multiply per edict. An empty globs list is an
 // explicit no-op — there is nothing to carry.
 //
-// The copy is best-effort: tar's --ignore-failed-read skips an individual
-// unreadable (or vanished) entry and still exits zero, and each skipped entry
-// is surfaced as a slog.Warn naming its path. A single bad ignored file must
-// not sink a ritual.
+// The copy is best-effort: the portable `git ls-files -z` + `cp -P -p` shell
+// loop skips an individual unreadable (or vanished) entry and still exits zero,
+// and each skipped entry is surfaced as a slog.Warn naming its path. A single
+// bad ignored file must not sink a ritual.
 func CopyIgnored(ctx context.Context, r runners.Runner, root, abs string, globs []string) error {
 	if r == nil {
 		return fmt.Errorf("worktree: no runner configured")
@@ -155,18 +156,25 @@ func CopyIgnored(ctx context.Context, r runners.Runner, root, abs string, globs 
 	for _, g := range globs {
 		quoted = append(quoted, shellescape.Quote(g))
 	}
-	// .agents/worktrees is itself gitignored, so without the tar --exclude a
-	// new worktree would copy every other worktree — and any nested copies
-	// they carry — into itself, growing the tree on every edict. --exclude
-	// must precede -T: GNU tar treats it as positional and silently drops it
-	// when it follows a file list.
-	cmd := fmt.Sprintf("cd %s && git ls-files -z --others --ignored --exclude-standard -- %s | tar --null --ignore-failed-read --exclude=%s -T - -cf - | tar -xf - -C %s",
-		shellescape.Quote(root), strings.Join(quoted, " "), shellescape.Quote(".agents/worktrees/*"), shellescape.Quote(abs))
+	// .agents/worktrees is itself gitignored, so the loop skips it to prevent
+	// a new worktree from copying every other worktree into itself.
+	// set -o pipefail ensures a git ls-files failure is never silently
+	// swallowed as EOF by the consumer loop.
+	cmd := fmt.Sprintf(
+		"set -o pipefail && cd %s && git ls-files -z --others --ignored --exclude-standard -- %s | "+
+			"while IFS= read -r -d '' f; do "+
+			"case \"$f\" in .agents/worktrees/*) continue ;; esac; "+
+			"dest=%s/\"$f\"; "+
+			"if ! mkdir -p -- \"$(dirname -- \"$dest\")\" 2>/dev/null || ! cp -P -p -- \"$f\" \"$dest\" 2>/dev/null; then "+
+			"printf 'asimi-worktree-skipped: %%s\\n' \"$f\"; "+
+			"fi; "+
+			"done",
+		shellescape.Quote(root), strings.Join(quoted, " "), shellescape.Quote(abs))
 	out, err := run(ctx, r, cmd, "copy gitignored files into worktree")
 	if err != nil {
 		return err
 	}
-	for _, m := range tarWarningPattern.FindAllStringSubmatch(out.Output, -1) {
+	for _, m := range skippedFilePattern.FindAllStringSubmatch(out.Output, -1) {
 		slog.Warn("worktree: skipped ignored file during copy", "path", m[1])
 	}
 	return nil
