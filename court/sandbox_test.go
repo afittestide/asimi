@@ -51,6 +51,59 @@ func TestBashrcGitShimPresent(t *testing.T) {
 		"git shim must block --force flag")
 }
 
+// TestTemplateDockerfileBaseImageAndToolchain guards the merged template's base
+// image and toolchain self-heal: the golang:1-trixie base plus a standalone
+// `ENV GOTOOLCHAIN=auto` (the golang base pins GOTOOLCHAIN=local, which fails
+// builds after a go.mod toolchain bump). GOTOOLCHAIN must stay on its own ENV
+// line, before the throttle ENV whose shape throttleEnvRe anchors on.
+func TestTemplateDockerfileBaseImageAndToolchain(t *testing.T) {
+	require.NotEmpty(t, dotagentsDockerfile)
+	assert.Regexp(t, `(?m)^FROM\s+golang:1-trixie\s*$`, dotagentsDockerfile,
+		"template must use the golang:1-trixie base image")
+	assert.Regexp(t, `(?m)^ENV\s+GOTOOLCHAIN=auto\s*$`, dotagentsDockerfile,
+		"template must override GOTOOLCHAIN on its own ENV line so the sandbox self-heals to the go.mod toolchain")
+	assert.Less(t,
+		strings.Index(dotagentsDockerfile, "ENV GOTOOLCHAIN=auto"),
+		strings.Index(dotagentsDockerfile, "ENV GOFLAGS=-p=2"),
+		"GOTOOLCHAIN ENV must come before the throttle ENV")
+}
+
+// TestTemplateDockerfilePackageList guards the template's tool package install:
+// the union of the template's and the live sandbox's packages, installed
+// alphabetically with --no-install-recommends and apt list cleanup.
+func TestTemplateDockerfilePackageList(t *testing.T) {
+	require.NotEmpty(t, dotagentsDockerfile)
+	m := regexp.MustCompile(`(?s)apt-get update && apt-get install -y --no-install-recommends \\\n(.*?)\n    && rm -rf /var/lib/apt/lists/\*`).
+		FindStringSubmatch(dotagentsDockerfile)
+	require.NotNil(t, m, "template must install packages with --no-install-recommends and clean apt lists")
+	var got []string
+	for _, line := range strings.Split(m[1], "\n") {
+		if pkg := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), " \\")); pkg != "" {
+			got = append(got, pkg)
+		}
+	}
+	want := []string{
+		"apt-transport-https", "ca-certificates", "curl", "gh", "git", "gnupg",
+		"google-cloud-cli", "just", "libbtrfs-dev", "libdevmapper-dev",
+		"libgpgme-dev", "pkg-config", "ripgrep", "sqlite3", "wget",
+	}
+	assert.Equal(t, want, got,
+		"template package list must be exactly the sorted union; a drift breaks new-project parity with the live sandbox")
+}
+
+// TestTemplateDockerfileCMDIsExecFormBash guards edict 1131's CMD resolution:
+// the template keeps `CMD ["/bin/bash"]`. Exec form does not interpret `&&`,
+// so a single-element `CMD ["just install && /bin/bash"]` would execve the
+// whole string as one literal binary name and fail (the live file's known
+// defect); host-side `just install` per worktree covers dependencies.
+func TestTemplateDockerfileCMDIsExecFormBash(t *testing.T) {
+	require.NotEmpty(t, dotagentsDockerfile)
+	assert.Regexp(t, `(?m)^CMD\s+\["/bin/bash"\]\s*$`, dotagentsDockerfile,
+		"template CMD must be the exec form [\"/bin/bash\"]")
+	assert.NotRegexp(t, `(?m)^CMD.*just install`, dotagentsDockerfile,
+		"the shell-literal && inside exec form CMD is a known defect — never propagate it into the template")
+}
+
 // TestDockerfileInstallsRuntimeCorrectly verifies that the Dockerfile installs
 // asimi_runtime.sh into /etc/bash.bashrc and bashrc as /root/.bashrc.
 func TestDockerfileInstallsRuntimeCorrectly(t *testing.T) {
@@ -113,8 +166,8 @@ func TestDockerfileThrottleIsEnvDefault(t *testing.T) {
 // live sandbox image must install the gcloud CLI from Google's apt repo so
 // ministers and rituals can run `gcloud` inside the sandbox, and it must
 // disable gcloud's interactive prompts because `podman exec` has no TTY.
-// Only the live file is guarded — the embedded template stays minimal, as the
-// Ruler scoped gcloud to this repo.
+// This guard protects the live file; since edict 1131 the embedded template
+// carries the same gcloud setup and its own template tests cover it.
 func TestLiveDockerfileInstallsGoogleCloudCLI(t *testing.T) {
 	dockerfile := readRootFile(t, ".agents/sandbox/Dockerfile")
 
