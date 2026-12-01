@@ -20,7 +20,7 @@ const (
 )
 
 // Update this before each release
-var AsimiVersion = "0.18.0"
+var AsimiVersion = "0.19.0-dev"
 
 // ReleaseInfo holds information about a GitHub release.
 type ReleaseInfo struct {
