@@ -1552,6 +1552,38 @@ func TestModelContextSize_BifrostMaxTokensSum(t *testing.T) {
 	assert.Equal(t, 150_000, sess.getModelContextSize())
 }
 
+func TestModelContextSize_ConfigOverrideWins(t *testing.T) {
+	t.Parallel()
+
+	// An explicit [llm] context_window override beats every other resolution
+	// path — including the provider-reported window. A gateway may advertise
+	// a stale or default window (e.g. 8192 for a 1M-token model); the
+	// operator's word is final. The override is exact and must not seed the
+	// shared modelContextByKey cache.
+	const key = "cohere:override-model"
+	modelContextByKey.Delete(key)
+	defer modelContextByKey.Delete(key)
+
+	ctxLen := 70_000
+	model := schemas.Model{ID: "override-model", ContextLength: &ctxLen}
+	mock := &mocks.MockProvider{ModelsResponse: []schemas.Model{model}}
+
+	sess, err := NewSession(mock, &SessionConfig{LLM: internalconfig.LLMConfig{
+		Provider:      "cohere",
+		Model:         "override-model",
+		ContextWindow: 1_000_000,
+	}}, nil, nil, func(any) {}, "", "")
+	require.NoError(t, err)
+
+	assert.Equal(t, 1_000_000, sess.getModelContextSize())
+	assert.False(t, sess.contextSizeIsApprox(), "an operator override is exact, not an estimate")
+	_, cached := modelContextByKey.Load(key)
+	assert.False(t, cached, "the override must not seed the shared provider-reported cache")
+
+	// The memo serves the override on every render-path call.
+	assert.Equal(t, 1_000_000, sess.GetContextInfo().TotalTokens)
+}
+
 func TestModelContextSize_RegexFastPath(t *testing.T) {
 	t.Parallel()
 

@@ -1438,9 +1438,9 @@ func (s *Session) currentContextKey() (key, provider, modelName string) {
 }
 
 // getModelContextSize returns the context window size for the current model.
-// The provider-reported window (bifrost list-models) is the source of truth
-// and is probed first; only when the provider reports nothing does the
-// registry supply an approximate fallback. Exact values are shared via
+// Otherwise the provider-reported window (bifrost list-models) is the source
+// of truth and is probed first; only when the provider reports nothing does
+// the registry supply an approximate fallback. Exact values are shared via
 // modelContextByKey; an estimate is memoized per-session only.
 func (s *Session) getModelContextSize() int {
 	key, provider, modelName := s.currentContextKey()
@@ -1450,6 +1450,16 @@ func (s *Session) getModelContextSize() int {
 	// TUI's per-render GetContextInfo() from re-probing bifrost on keystrokes.
 	if s.ctxSizeSet && s.ctxSizeKey == key {
 		return s.ctxSize
+	}
+
+	// Explicit operator override wins over everything — including what the
+	// endpoint advertises. Gateways commonly advertise stale or default
+	// windows (e.g. context_window=8192 for a 1M-token model) that would
+	// otherwise starve the autocompact budget and misreport free space.
+	if s.config != nil && s.config.ContextWindow > 0 {
+		slog.Info("using context size from config override", "size", s.config.ContextWindow)
+		s.rememberContextSize(key, s.config.ContextWindow, false)
+		return s.config.ContextWindow
 	}
 
 	// Shared lazy path: a provider-reported value already learned for this
@@ -1472,6 +1482,7 @@ func (s *Session) getModelContextSize() int {
 		}
 		modelContextByKey.Store(key, info.ContextLength) // real provider value, safe to share
 		s.rememberContextSize(key, info.ContextLength, false)
+		slog.Info("using context size reported by provider", "size", info.ContextLength)
 		return info.ContextLength
 	}
 
