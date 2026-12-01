@@ -305,7 +305,7 @@ func TestEnsureUserConfigExists(t *testing.T) {
 
 		content, err := os.ReadFile(configPath)
 		require.NoError(t, err)
-		assert.Contains(t, string(content), "# Asimi Default Configuration File")
+		assert.Contains(t, string(content), "# Asimi Configuration File")
 		assert.Contains(t, string(content), "[llm]")
 	})
 

@@ -150,11 +150,15 @@ func parseContextOverflowLimit(err error) int {
 	return n
 }
 
-// parseMaxOutputLimit extracts the provider-reported output cap from an
-// error of the form "max_completion_token (262144) exceeds model maximum
-// (131072)". The capture is the model's true maximum. It returns 0 when the
-// message does not carry a well-formed count.
-var maxOutputLimitPattern = regexp.MustCompile(`max_completion_tokens? \(\d+\) exceeds model maximum \((\d+)\)`)
+// parseMaxOutputLimit extracts the provider-reported output cap from a
+// max-completion-token rejection. Two wordings are recognized:
+//   - vertex: "max_completion_tokens (262144) exceeds model maximum (131072)"
+//   - bedrock: "The maximum tokens you requested exceeds the model limit of 128000"
+//
+// The capture is the model's true maximum. It returns 0 when the message
+// does not carry a well-formed count, so a malformed message never
+// fabricates a cap.
+var maxOutputLimitPattern = regexp.MustCompile(`max_completion_tokens? \(\d+\) exceeds model maximum \((\d+)\)|maximum tokens you requested exceeds the model limit of (\d+)`)
 
 // parseMaxOutputLimit extracts the provider-reported output token cap from a
 // max-completion-token rejection. It returns 0 when the message does not
@@ -167,11 +171,15 @@ func parseMaxOutputLimit(err error) int {
 	if len(m) < 2 {
 		return 0
 	}
-	n, convErr := strconv.Atoi(m[1])
+	digits := m[1]
+	if digits == "" {
+		digits = m[2]
+	}
+	n, convErr := strconv.Atoi(digits)
 	if convErr != nil || n <= 0 {
 		return 0
 	}
-	return n
+	return n-1
 }
 
 // autoRecoveryCompactPrompt is the summarisation instruction used when Asimi

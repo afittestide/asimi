@@ -4301,6 +4301,101 @@ func TestMaxCompletionTokens_LearnsCapFromErrorAndRetries(t *testing.T) {
 	assert.Equal(t, 131_072, v)
 }
 
+// rejectThenAcceptBedrockProvider rejects the first chat request with
+// Bedrock's max-completion-token wording, records the requested caps, and
+// accepts the retry.
+type rejectThenAcceptBedrockProvider struct {
+	calls int
+	sent  []*int
+}
+
+func (p *rejectThenAcceptBedrockProvider) ListModelsRequest(_ *schemas.BifrostContext, _ *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
+	return &schemas.BifrostListModelsResponse{}, nil
+}
+
+func (p *rejectThenAcceptBedrockProvider) ListAllModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
+	return p.ListModelsRequest(ctx, req)
+}
+
+func (p *rejectThenAcceptBedrockProvider) ChatCompletionRequest(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	p.calls++
+	if req.Params != nil && req.Params.MaxCompletionTokens != nil {
+		v := *req.Params.MaxCompletionTokens
+		p.sent = append(p.sent, &v)
+	}
+	if p.calls == 1 {
+		status := 400
+		return nil, &schemas.BifrostError{
+			StatusCode: &status,
+			Error: &schemas.ErrorField{
+				Message: "The maximum tokens you requested exceeds the model limit of 128000",
+				Type:    strPtr("invalid_request_error"),
+			},
+		}
+	}
+	content := "ok"
+	return &schemas.BifrostChatResponse{
+		Choices: []schemas.BifrostResponseChoice{{
+			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &content},
+			},
+			FinishReason: strPtr("stop"),
+		}},
+	}, nil
+}
+
+func (p *rejectThenAcceptBedrockProvider) ChatCompletionStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	_, bifrostErr := p.ChatCompletionRequest(ctx, req)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	ch := make(chan *schemas.BifrostStreamChunk, 1)
+	content := "ok"
+	ch <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{
+		Choices: []schemas.BifrostResponseChoice{{
+			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &content},
+			},
+			FinishReason: strPtr("stop"),
+		}},
+	}}
+	close(ch)
+	return ch, nil
+}
+
+func (p *rejectThenAcceptBedrockProvider) EmbeddingRequest(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+	return nil, nil
+}
+
+// e1132: a Bedrock rejection carrying "The maximum tokens you requested
+// exceeds the model limit of N" teaches the true cap; the request is retried
+// once with N.
+func TestMaxCompletionTokens_LearnsCapFromBedrockErrorAndRetries(t *testing.T) {
+	// Not t.Parallel(): asserts on the shared modelMaxOutputByKey cache.
+	modelMaxOutputByKey.Delete("bedrock:e1132-cap-model")
+
+	prov := &rejectThenAcceptBedrockProvider{}
+	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
+		Provider: "bedrock",
+		Model:    "e1132-cap-model",
+	}}, nil, nil, func(any) {}, "", "")
+	require.NoError(t, err)
+	sess.RegisterCourtTools([]Tool{&mockTool{name: "e1132-tool"}})
+
+	_, err = sess.AskWithStreaming(context.Background(), "ping", nil)
+	require.NoError(t, err)
+
+	// The retry sent the cap parsed out of the Bedrock rejection.
+	require.Len(t, prov.sent, 2, "first request rejected, retry accepted")
+	assert.Equal(t, 262_144, *prov.sent[0])
+	assert.Equal(t, 128_000, *prov.sent[1])
+
+	// The learned cap is shared for the provider:model.
+	v, ok := modelMaxOutputByKey.Load("bedrock:e1132-cap-model")
+	require.True(t, ok, "learned cap must be shared")
+	assert.Equal(t, 128_000, v)
+}
+
 // rejectThenAcceptProvider rejects the first chat request with a vertex-style
 // max-completion-token error, records the requested caps, and accepts the
 // retry.
