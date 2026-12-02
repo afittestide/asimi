@@ -2506,7 +2506,7 @@ func TestSession_CompactHistory_BoundedByTrimming(t *testing.T) {
 	// The assembled prompt must fit the budget (window minus system + reserve),
 	// i.e. never exceed the window that triggered the overflow.
 	window := sess.getModelContextSize()
-	reserve := sess.maxCompletionTokens()
+	reserve := sess.outputReserve()
 	if quarter := window / 4; quarter > 0 && reserve > quarter {
 		reserve = quarter
 	}
@@ -4174,14 +4174,13 @@ func TestSetLingAttribution_ClearsWithBlankLingID(t *testing.T) {
 	assert.Empty(t, sess.ministerID)
 }
 
-// --- e1069: provider-reported MaxOutputTokens caps MaxCompletionTokens ---
+// --- e1069: provider-reported MaxOutputTokens sizes the output reserve ---
 
 // maxOutputProbeProvider advertises a model with the given output cap and
 // records every MaxCompletionTokens the session sends, so tests can assert
 // what the request actually carried.
 type maxOutputProbeProvider struct {
 	listCalls int
-	chatCalls int
 	maxOut    int // advertised MaxOutputTokens; 0 = advertise none
 	sent      []*int
 }
@@ -4202,7 +4201,6 @@ func (p *maxOutputProbeProvider) ListAllModels(ctx *schemas.BifrostContext, req 
 }
 
 func (p *maxOutputProbeProvider) ChatCompletionRequest(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
-	p.chatCalls++
 	if req.Params != nil && req.Params.MaxCompletionTokens != nil {
 		v := *req.Params.MaxCompletionTokens
 		p.sent = append(p.sent, &v)
@@ -4238,9 +4236,10 @@ func (p *maxOutputProbeProvider) ChatCompletionStreamRequest(ctx *schemas.Bifros
 }
 
 // e1069: a model whose provider metadata reports MaxOutputTokens below the
-// 262144 blanket default must send that advertised value in
-// params.MaxCompletionTokens instead of the default.
-func TestMaxCompletionTokens_UsesProviderReportedCap(t *testing.T) {
+// 262144 default sizes the output reserve from that advertised value, while
+// the request carries no MaxCompletionTokens at all — the field is nil on the
+// wire so bifrost supplies the provider's model-aware default.
+func TestOutputReserve_UsesProviderReportedCap(t *testing.T) {
 	// Not t.Parallel(): asserts on the shared modelMaxOutputByKey cache.
 	modelMaxOutputByKey.Delete("openai:e1069-cap-model")
 
@@ -4252,12 +4251,11 @@ func TestMaxCompletionTokens_UsesProviderReportedCap(t *testing.T) {
 	require.NoError(t, err)
 	sess.RegisterCourtTools([]Tool{&mockTool{name: "e1069-tool"}})
 
-	assert.Equal(t, 131_072, sess.maxCompletionTokens())
+	assert.Equal(t, 131_072, sess.outputReserve())
 
 	_, err = sess.AskWithStreaming(context.Background(), "ping", nil)
 	require.NoError(t, err)
-	require.NotEmpty(t, prov.sent, "the request must carry MaxCompletionTokens when tools are enabled")
-	assert.Equal(t, 131_072, *prov.sent[0])
+	assert.Empty(t, prov.sent, "the request must not carry MaxCompletionTokens; nil delegates to the provider default")
 
 	// The provider-reported cap is shared and cached per provider:model: a
 	// second session must not re-probe for the cap.
@@ -4267,13 +4265,13 @@ func TestMaxCompletionTokens_UsesProviderReportedCap(t *testing.T) {
 		Model:    "e1069-cap-model",
 	}}, nil, nil, func(any) {}, "", "")
 	require.NoError(t, err)
-	assert.Equal(t, 131_072, sess2.maxCompletionTokens())
+	assert.Equal(t, 131_072, sess2.outputReserve())
 	assert.Equal(t, listCallsBefore, prov.listCalls, "provider-reported cap is shared; second session must not re-probe")
 }
 
 // e1069: with no provider-reported cap, the hardcoded map wins; with neither,
-// the 262144 default applies.
-func TestMaxCompletionTokens_FallbackChain(t *testing.T) {
+// the 262144 default applies to the reserve.
+func TestOutputReserve_FallbackChain(t *testing.T) {
 	// Not t.Parallel(): asserts on the shared modelMaxOutputByKey cache.
 	modelMaxOutputByKey.Delete("openai:e1069-cap-model")
 
@@ -4285,7 +4283,7 @@ func TestMaxCompletionTokens_FallbackChain(t *testing.T) {
 	require.NoError(t, err)
 
 	// No provider cap, model unknown to the map: the blanket default.
-	assert.Equal(t, 262_144, sess.maxCompletionTokens())
+	assert.Equal(t, 262_144, sess.outputReserve())
 
 	// No provider cap, model in the hardcoded map: the map wins.
 	mapped, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
@@ -4293,225 +4291,14 @@ func TestMaxCompletionTokens_FallbackChain(t *testing.T) {
 		Model:    "minimax.minimax-m2.5",
 	}}, nil, nil, func(any) {}, "", "")
 	require.NoError(t, err)
-	assert.Equal(t, 8_192, mapped.maxCompletionTokens())
+	assert.Equal(t, 8_192, mapped.outputReserve())
 
 	// The unanswered probe is memoized per session, not shared: a later call
 	// must not re-probe, but a fresh session may probe again.
-	_ = sess.maxCompletionTokens()
+	_ = sess.outputReserve()
 	callsAfterFirst := prov.listCalls
-	_ = sess.maxCompletionTokens()
+	_ = sess.outputReserve()
 	assert.Equal(t, callsAfterFirst, prov.listCalls, "unanswered probe must not re-probe per keystroke")
-}
-
-// e1069: a provider rejection carrying "max_completion_tokens (...) exceeds
-// model maximum (N)" teaches the true cap; the request is retried once with N.
-func TestMaxCompletionTokens_LearnsCapFromErrorAndRetries(t *testing.T) {
-	// Not t.Parallel(): asserts on the shared modelMaxOutputByKey cache.
-	modelMaxOutputByKey.Delete("openai:e1069-cap-model")
-
-	// The provider rejects the first request with the vertex-style message
-	// and accepts the retry once the cap is learned.
-	prov := &rejectThenAcceptProvider{}
-	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
-		Provider: "openai",
-		Model:    "e1069-cap-model",
-	}}, nil, nil, func(any) {}, "", "")
-	require.NoError(t, err)
-	sess.RegisterCourtTools([]Tool{&mockTool{name: "e1069-tool"}})
-
-	_, err = sess.AskWithStreaming(context.Background(), "ping", nil)
-	require.NoError(t, err)
-
-	// The retry sent the cap parsed out of the rejection.
-	require.Len(t, prov.sent, 2, "first request rejected, retry accepted")
-	assert.Equal(t, 262_144, *prov.sent[0])
-	assert.Equal(t, 131_072, *prov.sent[1])
-
-	// The learned cap is shared for the provider:model.
-	v, ok := modelMaxOutputByKey.Load("openai:e1069-cap-model")
-	require.True(t, ok, "learned cap must be shared")
-	assert.Equal(t, 131_072, v)
-}
-
-// rejectThenAcceptBedrockProvider rejects the first chat request with
-// Bedrock's max-completion-token wording, records the requested caps, and
-// accepts the retry.
-type rejectThenAcceptBedrockProvider struct {
-	calls int
-	sent  []*int
-}
-
-func (p *rejectThenAcceptBedrockProvider) ListModelsRequest(_ *schemas.BifrostContext, _ *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	return &schemas.BifrostListModelsResponse{}, nil
-}
-
-func (p *rejectThenAcceptBedrockProvider) ListAllModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	return p.ListModelsRequest(ctx, req)
-}
-
-func (p *rejectThenAcceptBedrockProvider) ChatCompletionRequest(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
-	p.calls++
-	if req.Params != nil && req.Params.MaxCompletionTokens != nil {
-		v := *req.Params.MaxCompletionTokens
-		p.sent = append(p.sent, &v)
-	}
-	if p.calls == 1 {
-		status := 400
-		return nil, &schemas.BifrostError{
-			StatusCode: &status,
-			Error: &schemas.ErrorField{
-				Message: "The maximum tokens you requested exceeds the model limit of 128000",
-				Type:    strPtr("invalid_request_error"),
-			},
-		}
-	}
-	content := "ok"
-	return &schemas.BifrostChatResponse{
-		Choices: []schemas.BifrostResponseChoice{{
-			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
-				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &content},
-			},
-			FinishReason: strPtr("stop"),
-		}},
-	}, nil
-}
-
-func (p *rejectThenAcceptBedrockProvider) ChatCompletionStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	_, bifrostErr := p.ChatCompletionRequest(ctx, req)
-	if bifrostErr != nil {
-		return nil, bifrostErr
-	}
-	ch := make(chan *schemas.BifrostStreamChunk, 1)
-	content := "ok"
-	ch <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{
-		Choices: []schemas.BifrostResponseChoice{{
-			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
-				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &content},
-			},
-			FinishReason: strPtr("stop"),
-		}},
-	}}
-	close(ch)
-	return ch, nil
-}
-
-func (p *rejectThenAcceptBedrockProvider) EmbeddingRequest(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
-	return nil, nil
-}
-
-// e1132: a Bedrock rejection carrying "The maximum tokens you requested
-// exceeds the model limit of N" teaches the true cap; the request is retried
-// once with N.
-func TestMaxCompletionTokens_LearnsCapFromBedrockErrorAndRetries(t *testing.T) {
-	// Not t.Parallel(): asserts on the shared modelMaxOutputByKey cache.
-	modelMaxOutputByKey.Delete("bedrock:e1132-cap-model")
-
-	prov := &rejectThenAcceptBedrockProvider{}
-	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
-		Provider: "bedrock",
-		Model:    "e1132-cap-model",
-	}}, nil, nil, func(any) {}, "", "")
-	require.NoError(t, err)
-	sess.RegisterCourtTools([]Tool{&mockTool{name: "e1132-tool"}})
-
-	_, err = sess.AskWithStreaming(context.Background(), "ping", nil)
-	require.NoError(t, err)
-
-	// The retry sent the cap parsed out of the Bedrock rejection.
-	require.Len(t, prov.sent, 2, "first request rejected, retry accepted")
-	assert.Equal(t, 262_144, *prov.sent[0])
-	assert.Equal(t, 128_000, *prov.sent[1])
-
-	// The learned cap is shared for the provider:model.
-	v, ok := modelMaxOutputByKey.Load("bedrock:e1132-cap-model")
-	require.True(t, ok, "learned cap must be shared")
-	assert.Equal(t, 128_000, v)
-}
-
-// rejectThenAcceptProvider rejects the first chat request with a vertex-style
-// max-completion-token error, records the requested caps, and accepts the
-// retry.
-type rejectThenAcceptProvider struct {
-	calls int
-	sent  []*int
-}
-
-func (p *rejectThenAcceptProvider) ListModelsRequest(_ *schemas.BifrostContext, _ *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	return &schemas.BifrostListModelsResponse{}, nil
-}
-
-func (p *rejectThenAcceptProvider) ListAllModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	return p.ListModelsRequest(ctx, req)
-}
-
-func (p *rejectThenAcceptProvider) ChatCompletionRequest(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
-	p.calls++
-	if req.Params != nil && req.Params.MaxCompletionTokens != nil {
-		v := *req.Params.MaxCompletionTokens
-		p.sent = append(p.sent, &v)
-	}
-	if p.calls == 1 {
-		status := 400
-		return nil, &schemas.BifrostError{
-			StatusCode: &status,
-			Error: &schemas.ErrorField{
-				Message: "max_completion_tokens (262144) exceeds model maximum (131072)",
-				Type:    strPtr("invalid_request_error"),
-			},
-		}
-	}
-	content := "ok"
-	return &schemas.BifrostChatResponse{
-		Choices: []schemas.BifrostResponseChoice{{
-			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
-				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &content},
-			},
-			FinishReason: strPtr("stop"),
-		}},
-	}, nil
-}
-
-func (p *rejectThenAcceptProvider) ChatCompletionStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	_, bifrostErr := p.ChatCompletionRequest(ctx, req)
-	if bifrostErr != nil {
-		ch := make(chan *schemas.BifrostStreamChunk, 1)
-		ch <- &schemas.BifrostStreamChunk{BifrostError: bifrostErr}
-		close(ch)
-		return ch, nil
-	}
-	ch := make(chan *schemas.BifrostStreamChunk, 1)
-	content := "ok"
-	ch <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{
-		Choices: []schemas.BifrostResponseChoice{{
-			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
-				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &content},
-			},
-			FinishReason: strPtr("stop"),
-		}},
-	}}
-	close(ch)
-	return ch, nil
-}
-
-// e1069: parseMaxOutputLimit extracts the model maximum from a rejection
-// message and rejects malformed input.
-func TestParseMaxOutputLimit(t *testing.T) {
-	err := errors.New("max_completion_tokens (262144) exceeds model maximum (131072)")
-	assert.Equal(t, 131_072, parseMaxOutputLimit(err))
-
-	// Case-insensitive and plural-tolerant.
-	upper := errors.New("Max_Completion_Token (1000) EXCEEDS MODEL MAXIMUM (900)")
-	assert.Equal(t, 900, parseMaxOutputLimit(upper))
-
-	// Malformed messages never fabricate a cap.
-	for _, m := range []string{
-		"exceeds model maximum",
-		"max_completion_tokens exceeds model maximum (abc)",
-		"max_completion_tokens (5) exceeds model maximum (0)",
-	} {
-		assert.Equalf(t, 0, parseMaxOutputLimit(errors.New(m)), "malformed %q", m)
-	}
-	assert.Equal(t, 0, parseMaxOutputLimit(nil))
 }
 
 // e1075 regression: an unsupported provider must never be probed at session
@@ -4542,7 +4329,7 @@ func TestProviderProbe_UnsupportedNeverProbed(t *testing.T) {
 	assert.Equal(t, 0, prov.listCalls, "unsupported provider must never be re-probed")
 
 	// The output-cap path shares the same guard.
-	assert.Equal(t, 262_144, sess.maxCompletionTokens())
+	assert.Equal(t, 262_144, sess.outputReserve())
 	assert.Equal(t, 0, prov.listCalls, "unsupported provider must never be probed for output cap")
 
 	// A second session for the same unsupported provider also never probes.

@@ -150,38 +150,6 @@ func parseContextOverflowLimit(err error) int {
 	return n
 }
 
-// parseMaxOutputLimit extracts the provider-reported output cap from a
-// max-completion-token rejection. Two wordings are recognized:
-//   - vertex: "max_completion_tokens (262144) exceeds model maximum (131072)"
-//   - bedrock: "The maximum tokens you requested exceeds the model limit of 128000"
-//
-// The capture is the model's true maximum. It returns 0 when the message
-// does not carry a well-formed count, so a malformed message never
-// fabricates a cap.
-var maxOutputLimitPattern = regexp.MustCompile(`max_completion_tokens? \(\d+\) exceeds model maximum \((\d+)\)|maximum tokens you requested exceeds the model limit of (\d+)`)
-
-// parseMaxOutputLimit extracts the provider-reported output token cap from a
-// max-completion-token rejection. It returns 0 when the message does not
-// carry a well-formed count, so a malformed message never fabricates a cap.
-func parseMaxOutputLimit(err error) int {
-	if err == nil {
-		return 0
-	}
-	m := maxOutputLimitPattern.FindStringSubmatch(strings.ToLower(err.Error()))
-	if len(m) < 2 {
-		return 0
-	}
-	digits := m[1]
-	if digits == "" {
-		digits = m[2]
-	}
-	n, convErr := strconv.Atoi(digits)
-	if convErr != nil || n <= 0 {
-		return 0
-	}
-	return n-1
-}
-
 // autoRecoveryCompactPrompt is the summarisation instruction used when Asimi
 // auto-recovers from a context-overflow rejection. The interactive :compact
 // command supplies its own prompt.
@@ -521,16 +489,12 @@ type Session struct {
 	contextRecoveryDone bool
 	atifRecorder        atifRecorder // ATIF trajectory recorder (non-nil when --atif is set)
 
-	// maxOutputLearned guards the single max-completion-token retry per call:
-	// after a provider rejection teaches the true output cap, the request is
-	// re-sent once; a second rejection is a hard failure.
-	maxOutputLearned bool
-
 	// Per-session output-cap memo. maxOut is the resolved cap for the current
 	// provider:model (0 = provider reports none); maxOutSet guards it so the
 	// unresolved case is memoized per session instead of re-probing bifrost on
 	// every keystroke. Only a provider-reported value ever reaches
-	// modelMaxOutputByKey; a "none" answer stays session-local.
+	// modelMaxOutputByKey; a "none" answer stays session-local. The memo feeds
+	// outputReserve only — it is never sent on a request.
 	maxOutKey    string
 	maxOut       int
 	maxOutSet    bool
@@ -1198,8 +1162,9 @@ var modelContextSizes = []modelContextRule{
 	{regexp.MustCompile(`^googleai:.*$`), 1_000_000},
 }
 
-// modelMaxOutputTokens caps MaxCompletionTokens for models with provider-side
-// output limits below the default. Key matches the model ID exactly.
+// modelMaxOutputTokens caps the output reserve for models with provider-side
+// output limits below the default. It never reaches the wire — chat requests
+// send no MaxCompletionTokens. Key matches the model ID exactly.
 var modelMaxOutputTokens = map[string]int{
 	"minimax.minimax-m2.5": 8192,
 }
@@ -1296,10 +1261,10 @@ func ApproximateContextSize(provider, model string) int {
 var modelContextByKey sync.Map // map[string]int
 
 // modelMaxOutputByKey caches provider-reported output caps, keyed
-// "provider:model". Lazily populated on first miss from the provider probe
-// or from a value parsed out of a max-completion-token rejection. It holds
-// exact provider-reported values only — never a registry estimate. Shared
-// across all sessions — one network call per model.
+// "provider:model". Lazily populated on first miss from the provider probe;
+// it sizes the compaction reserve only and is never sent on a request. It
+// holds exact provider-reported values only — never a registry estimate.
+// Shared across all sessions — one network call per model.
 var modelMaxOutputByKey sync.Map // map[string]int
 
 // providerModelInfo is the result of a list-models probe: the advertised
@@ -1473,7 +1438,7 @@ func (s *Session) getModelContextSize() int {
 	// The registry can overestimate for self-hosted OpenAI-compatible
 	// proxies, so it must never win over what the endpoint advertises.
 	// The same probe carries the advertised output cap; seed it into
-	// modelMaxOutputByKey so maxCompletionTokens never re-probes.
+	// modelMaxOutputByKey so outputReserve never re-probes.
 	// An unsupported provider resolves to zeros here without any probe
 	// (e1075): no network call, no bifrost runtime provider queue.
 	if info := s.lookupProviderModel(provider, modelName); info.ContextLength > 0 {
@@ -1642,12 +1607,14 @@ const (
 	compactSectionOverhead  = 16
 )
 
-// maxCompletionTokens returns the output cap applied to chat requests. Kept in
-// one place so the compaction budget and generateLLMResponse agree. Cap order:
-// provider-reported MaxOutputTokens (exact, shared via modelMaxOutputByKey),
-// else the hardcoded modelMaxOutputTokens map, else the 262144 default —
-// always the minimum of what applies.
-func (s *Session) maxCompletionTokens() int {
+// outputReserve returns the number of output tokens withheld from the window
+// when sizing the compaction budget. It is never sent on a request: chat
+// requests leave MaxCompletionTokens nil so bifrost supplies the provider's
+// model-aware default. Reserve order: provider-reported MaxOutputTokens
+// (exact, shared via modelMaxOutputByKey), else the hardcoded
+// modelMaxOutputTokens map, else the 262144 default — always the minimum of
+// what applies.
+func (s *Session) outputReserve() int {
 	maxTokens := 262144
 	if s.config != nil {
 		key, provider, modelName := s.currentContextKey()
@@ -1677,7 +1644,7 @@ func (s *Session) maxCompletionTokens() int {
 // where the reserve never swallows more than a quarter of the window.
 func (s *Session) compactBudget() int {
 	window := s.getModelContextSize()
-	reserve := s.maxCompletionTokens()
+	reserve := s.outputReserve()
 	if quarter := window / 4; quarter > 0 && reserve > quarter {
 		reserve = quarter
 	}
@@ -2176,25 +2143,6 @@ func (s *Session) generateLLMResponse(ctx context.Context, stream bool) (*respon
 		if err == nil {
 			return choice, nil
 		}
-		// A max-completion-token rejection carries the model's true output
-		// cap. Learn it, then retry the request once; a second rejection is
-		// a hard failure, not a loop.
-		if cap := parseMaxOutputLimit(err); cap > 0 {
-			if s.maxOutputLearned {
-				return nil, err
-			}
-			s.maxOutputLearned = true
-			defer func() { s.maxOutputLearned = false }()
-			key, _, _ := s.currentContextKey()
-			modelMaxOutputByKey.Store(key, cap)
-			s.maxOutKey, s.maxOut, s.maxOutSet = key, cap, true
-			slog.Info("learned output cap from provider error", "cap", cap)
-			// A partial streamed response must not be duplicated on the retry.
-			if stream {
-				s.resetStreamBuffer()
-			}
-			continue
-		}
 		// Context overflow keeps its dedicated recovery path; the transient
 		// retry loop must never swallow it.
 		if isContextOverflowError(err) {
@@ -2315,14 +2263,19 @@ func (s *Session) doGenerateLLMResponse(ctx context.Context, stream bool) (*resp
 	}
 
 	autoStr := "auto"
-	// Default cap for MaxCompletionTokens when tools are enabled — computed in
-	// one place (maxCompletionTokens) so the request and the compaction
-	// budget can never drift apart.
-	maxTokens := s.maxCompletionTokens()
+	// MaxCompletionTokens is deliberately left nil so bifrost supplies the
+	// provider's model-aware default (GetMaxOutputTokensOrDefault). Sending a
+	// value we resolved ourselves invented a ceiling above real model limits
+	// and triggered over-cap 400s. Omitting it on a self-hosted
+	// OpenAI-compatible proxy with no model metadata means the proxy's own
+	// default applies — often 4096 or lower, smaller than we may want for
+	// agentic output. That is the accepted cost of eliminating the over-cap
+	// rejection class. A pointer to 0 is not the same thing: it serializes an
+	// explicit zero, which openai clamps to 16 tokens and anthropic treats as
+	// an invalid mandatory max_tokens.
 	params := &schemas.ChatParameters{}
 	if defs := s.toolDefsSnapshot(); len(defs) > 0 {
 		params.Tools = defs
-		params.MaxCompletionTokens = &maxTokens
 		params.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: &autoStr}
 	}
 	if s.ReasoningEffort != "" {
