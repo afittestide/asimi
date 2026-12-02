@@ -3,7 +3,7 @@
 # verified local user replaces it. Inside the sandbox this resolves as
 # root/<repo>, so recipes that count on it must run on the host (host-only).
 project_name := `user=$(id -un | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'); url=$(git config --get remote.origin.url 2>/dev/null | sed -E 's/\.git$//; s/\/+$//'); [ -n "$url" ] || url=$PWD; repo=$(basename "$url" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'); printf '%s/%s' "$user" "$repo"`
-now := `date +%Y%m%dT%H%M%S`
+now := `date +%Y%m%d-%H:%M:%S`
 
 # List all available recipes
 default:
