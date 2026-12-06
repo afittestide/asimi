@@ -12014,3 +12014,44 @@ func TestEscCancelsRenderedGateInTUI(t *testing.T) {
 	// And the mode must not have been flipped to vi-normal by the esc.
 	assert.NotEqual(t, "normal", updated.Mode, "esc must not merely toggle vi mode while a gate is armed")
 }
+
+// blockingShellCourt stands in for the court: RunShellCommand blocks until its
+// context is cancelled, the way a long `!sleep` would run.
+type blockingShellCourt struct {
+	courtapi.Client
+}
+
+func (blockingShellCourt) RunShellCommand(ctx context.Context, _ runners.Input) (runners.Output, error) {
+	<-ctx.Done()
+	return runners.Output{ExitCode: "130"}, ctx.Err()
+}
+
+// TestCtrlCCancelsRunningShellCommand covers issue #169: a single CTRL-C must
+// kill a running `!` shell command instead of leaving it to run to completion.
+func TestCtrlCCancelsRunningShellCommand(t *testing.T) {
+	model := newTestModel(t)
+	model.court = blockingShellCourt{}
+
+	started, cmd := model.handleShellCommand("!sleep 300")
+	batch, ok := cmd().(tea.BatchMsg)
+	require.True(t, ok)
+
+	results := make(chan tea.Msg, len(batch))
+	for _, c := range batch {
+		go func(c tea.Cmd) { results <- c() }(c)
+	}
+
+	_, _ = started.(TUIModel).Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case msg := <-results:
+			if _, done := msg.(shellCommandResultMsg); done {
+				return
+			}
+		case <-deadline:
+			require.Fail(t, "CTRL-C did not cancel the running shell command")
+		}
+	}
+}

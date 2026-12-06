@@ -98,8 +98,10 @@ type TUIModel struct {
 	waitingForResponse bool
 	waitingStart       time.Time
 
-	ctrlCLastPress  time.Time // Time of last Ctrl-C press for double-press detection
-	oscFilterActive time.Time // Tracks when we last filtered an OSC/CSI response
+	ctrlCLastPress  time.Time          // Time of last Ctrl-C press for double-press detection
+	shellCtx        context.Context    // Context shared by in-flight `!` shell commands
+	shellCancel     context.CancelFunc // Cancels all in-flight `!` shell commands on CTRL-C
+	oscFilterActive time.Time          // Tracks when we last filtered an OSC/CSI response
 
 	// Host command approval state (FIFO queue of commands awaiting approval)
 	pendingHostApprovals []*runners.ApprovalRequestMsg
@@ -1536,6 +1538,11 @@ func (m TUIModel) handleCtrlC() (tea.Model, tea.Cmd) {
 	// The daemon emits the ABORTED chat line on StreamInterruptedMsg once
 	// the session actually stops; the toast below confirms the keystroke.
 	m.ctrlCLastPress = now
+	if m.shellCancel != nil {
+		m.shellCancel()
+		m.shellCancel = nil
+		m.shellCtx = nil
+	}
 	activeTab := m.tabs.ActiveTab()
 	if activeTab.Streaming {
 		// On a ritual tab, pause instead of killing the ritual goroutine.
@@ -2438,9 +2445,14 @@ func (m TUIModel) handleShellCommand(command string) (tea.Model, tea.Cmd) {
 	m.status.StartCommand()
 	timerTick := m.commandTimerCmd()
 
-	// Execute the shell command using the current shell runner (sandbox or host)
+	// Execute the shell command using the current shell runner (sandbox or host).
+	// Commands share one context until CTRL-C cancels it, so a command that
+	// finishes first cannot orphan or cancel the others.
+	if m.shellCancel == nil {
+		m.shellCtx, m.shellCancel = context.WithCancel(context.Background())
+	}
+	ctx := m.shellCtx
 	return m, tea.Batch(timerTick, func() tea.Msg {
-		ctx := context.Background()
 
 		// User-initiated commands never need approval
 		params := runners.Input{
