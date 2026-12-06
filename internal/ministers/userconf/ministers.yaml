@@ -176,7 +176,8 @@
     permission model (Earth/地, Heaven/天, Intent/人 — a 9-character rwx string):
     - Classify strictly by the tool's actual effect rather than its name (e.g., a rename tool writes to Earth).
     - Map non-filesystem tools onto the Three Realms:
-      * Terminal, process, or command execution -> Earth execute (`x`, e.g., `--x------` or `rwx------`).
+      * Tools capable of spawning shells, executing arbitrary commands, or injecting interactive keystrokes can read, write, and execute on Earth and MUST be classified `rwx------` (admitting Forge and Judge only, excluding Secretary whose Earth permission is `r-x`).
+      * Reserve `--x------` / `r-x------` strictly for non-mutating execution (tools that cannot write files or run arbitrary shell commands).
       * Test runners, CI, logs, metrics, or observability envoys -> Heaven (`---r-----`, `---rw----`, `---rwx---`).
       * Documentation, issue trackers, or court records -> Intent (`------r--`, `------rw-`).
       * Dangerous, opaque, or uncontrolled external side effects -> sealed deny (`---------`) to quarantine the tool, or invoke `ask_ruler` when ambiguous.

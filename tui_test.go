@@ -8285,6 +8285,68 @@ func TestZhengmingPendingMsg_FallbackToActiveTab(t *testing.T) {
 	assert.Contains(t, prompt.answering.Title, "war", "title should mention the asking minister")
 }
 
+func TestZhengmingPendingMsg_RendersDetailInChatAndDeduplicates(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.tabs.SwitchToTabType("secretary")
+	require.Equal(t, "secretary", string(model.tabs.ActiveTab().Type))
+
+	// 1. Tabless minister (rites) with ChannelID=="" renders q.Text into active tab's chat.
+	ritesMsg := court.ZhengmingPendingMsg{
+		RequestID:  "req-rites-1",
+		MinisterID: "rites",
+		Questions: storage.ZhengmingQuestions{
+			{
+				Summary: "Classify ht-mcp tools",
+				Text:    "## MCP Tool Classification Proposal\n\n| Tool | Perms |\n| send_keys | rwx------ |",
+				Options: []string{"Approve proposal", "Reject"},
+			},
+		},
+	}
+
+	secChat := model.tabs.ChatByTab("secretary")
+	require.NotNil(t, secChat)
+	beforeCount := len(secChat.Messages)
+
+	newModel, _ := model.handleCustomMessages(ritesMsg)
+	updated, ok := newModel.(TUIModel)
+	require.True(t, ok)
+
+	assert.Equal(t, beforeCount+1, len(secChat.Messages), "q.Text should be rendered into active tab chat for tabless minister")
+	assert.Contains(t, secChat.Messages[len(secChat.Messages)-1].Content, "MCP Tool Classification Proposal")
+	assert.True(t, updated.prompt().HasAnsweringRequest("req-rites-1"))
+
+	// Duplicate delivery of the same RequestID must NOT duplicate q.Text in chat.
+	newModel, _ = updated.handleCustomMessages(ritesMsg)
+	updated, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	assert.Equal(t, beforeCount+1, len(secChat.Messages), "duplicate RequestID must not duplicate q.Text in chat")
+
+	// 2. deliverGateDialog routes to minister's tab (judge) and renders q.Text there.
+	judgeChat := updated.tabs.ChatByTab("judge")
+	require.NotNil(t, judgeChat)
+	judgeBefore := len(judgeChat.Messages)
+
+	gateMsg := court.ZhengmingPendingMsg{
+		RequestID:  "req-judge-gate",
+		MinisterID: "judge",
+		Questions: storage.ZhengmingQuestions{
+			{
+				Summary: "Review test change",
+				Text:    "Detailed gate body for judge review",
+				Options: []string{"Approve", "Reject"},
+			},
+		},
+	}
+	deliverGateDialog(&updated, gateMsg)
+	assert.Equal(t, judgeBefore+1, len(judgeChat.Messages), "deliverGateDialog should render q.Text into routed tab chat")
+	assert.Contains(t, judgeChat.Messages[len(judgeChat.Messages)-1].Content, "Detailed gate body for judge review")
+
+	// Duplicate deliverGateDialog must not duplicate q.Text either.
+	deliverGateDialog(&updated, gateMsg)
+	assert.Equal(t, judgeBefore+1, len(judgeChat.Messages), "duplicate deliverGateDialog must not duplicate q.Text")
+}
+
 // TestZhengmingPendingMsg_RoutesToChannelTab verifies that when a
 // ZhengmingPendingMsg carries a ChannelID (ritual work: "e<N>"), the handler
 // routes to the channel's tab rather than the minister's tab. This exercises

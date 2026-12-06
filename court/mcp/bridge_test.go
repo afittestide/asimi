@@ -127,6 +127,7 @@ func TestTranslateConfig_StdioAndDefaults(t *testing.T) {
 				ID:        "my-term",
 				Transport: "stdio",
 				Command:   []string{"/usr/local/bin/term-mcp"},
+				Ping:      true,
 			},
 			{
 				ID:      "my_term",
@@ -148,6 +149,8 @@ func TestTranslateConfig_StdioAndDefaults(t *testing.T) {
 	assert.Equal(t, schemas.MCPConnectionTypeSTDIO, c0.ConnectionType)
 	assert.Equal(t, schemas.MCPAuthTypeNone, c0.AuthType)
 	assert.Equal(t, schemas.WhiteList{"*"}, c0.ToolsToExecute)
+	require.NotNil(t, c0.IsPingAvailable)
+	assert.False(t, *c0.IsPingAvailable, "IsPingAvailable must default to *false for stdio servers")
 	require.NotNil(t, c0.StdioConfig)
 	assert.Equal(t, "npx", c0.StdioConfig.Command)
 	assert.Equal(t, []string{"-y", "@modelcontextprotocol/server-filesystem", "."}, c0.StdioConfig.Args)
@@ -158,6 +161,8 @@ func TestTranslateConfig_StdioAndDefaults(t *testing.T) {
 	c2 := got.ClientConfigs[2]
 	assert.Equal(t, "my-term", c1.ID)
 	assert.Equal(t, "my_term", c1.Name)
+	require.NotNil(t, c1.IsPingAvailable)
+	assert.True(t, *c1.IsPingAvailable, "IsPingAvailable must be *true when Ping: true is configured")
 	assert.NoError(t, bifrostmcp.ValidateMCPClientName(c1.Name))
 	assert.Equal(t, "my_term", c2.ID)
 	assert.NotEqual(t, c1.Name, c2.Name)

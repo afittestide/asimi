@@ -174,7 +174,7 @@ func (r *ProposalRegistry) ApplyResponse(ctx context.Context, requestID, answer 
 // ProposalRegistry. It writes nothing itself: on Ruler approval, the Court's
 // HandleZhengmingResponse invokes the kind's ProposalHandler.Apply.
 //
-// Large proposals (or proposals with review_in_editor=true) undergo an $EDITOR
+// Proposals with review_in_editor=true undergo an $EDITOR
 // review pass via reviewInEditor; if status is "ruler_modified", nothing was
 // saved and the caller should integrate the Ruler's edits and call propose again.
 type ProposeTool struct {
@@ -282,7 +282,7 @@ func (t ProposeTool) Call(ctx context.Context, input string) (string, error) {
 }
 
 func reviewProposalInEditor(ctx context.Context, notifyFn func() func(any), display, kind string, forceEditor bool) (string, bool, error) {
-	if !forceEditor && len(display) <= 500 {
+	if !forceEditor {
 		return "", false, nil
 	}
 	var notify func(any)

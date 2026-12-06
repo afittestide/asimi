@@ -206,3 +206,43 @@ func TestProposeTool_EditorReviewRulerModifiedAndReject(t *testing.T) {
 	assert.Empty(t, handler.applied)
 	require.Len(t, handler.rejected, 1)
 }
+
+func TestProposeTool_LargeProposalSkipsEditorByDefault(t *testing.T) {
+	reg := NewProposalRegistry()
+	longDisplay := strings.Repeat("A", 600)
+	handler := &fakeProposalHandler{
+		kind: "mcp_classification",
+		validateFn: func(_ context.Context, _ json.RawMessage) (string, error) {
+			return longDisplay, nil
+		},
+	}
+	require.NoError(t, reg.Register(handler))
+
+	req := &fakeProposalRequester{reqID: "req-large"}
+	editorCalled := false
+	notify := func(msg any) {
+		if _, ok := msg.(EditorRequest); ok {
+			editorCalled = true
+		}
+	}
+
+	tool := ProposeTool{
+		Ctx:       ToolContext{MinisterID: "rites", Username: "daonb", Project: "daonb/asimi"},
+		Registry:  reg,
+		Requester: req,
+		NotifyFn:  func() func(any) { return notify },
+	}
+
+	// Omitted review_in_editor must NOT trigger $EDITOR even when len(display) > 500.
+	res, err := tool.Call(context.Background(), `{"kind":"mcp_classification","summary":"large proposal","payload":{"ok":1}}`)
+	require.NoError(t, err)
+	assert.False(t, editorCalled, "editor must not be invoked when review_in_editor is omitted")
+	assert.Equal(t, 1, req.calls)
+	assert.Contains(t, res, `"status":"proposed"`)
+
+	// Explicit review_in_editor: false must also skip $EDITOR.
+	_, err = tool.Call(context.Background(), `{"kind":"mcp_classification","summary":"large proposal 2","payload":{"ok":2},"review_in_editor":false}`)
+	require.NoError(t, err)
+	assert.False(t, editorCalled, "editor must not be invoked when review_in_editor is false")
+	assert.Equal(t, 2, req.calls)
+}

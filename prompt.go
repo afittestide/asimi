@@ -490,6 +490,15 @@ func (p *PromptComponent) HandleZhengmingPending(msg court.ZhengmingPendingMsg) 
 	})
 }
 
+// HasAnsweringRequest reports whether requestID is currently active or already
+// queued in answering mode.
+func (p *PromptComponent) HasAnsweringRequest(requestID string) bool {
+	if p.answering != nil && !p.answering.NotARequest && p.answering.RequestID == requestID {
+		return true
+	}
+	return p.hasPending(requestID)
+}
+
 // hasPending reports whether requestID is already queued.
 func (p *PromptComponent) hasPending(requestID string) bool {
 	for _, st := range p.pendingAnswering {

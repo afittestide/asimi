@@ -8703,3 +8703,100 @@ func TestLegacyReplacementGateSurvivesKindBackfill(t *testing.T) {
 	require.Len(t, minted, 1, "no second edict may be minted for a replacement approval")
 	require.Equal(t, target.ID, minted[0].ID, "the replacement must land on the intended edict")
 }
+
+// TestCourt_AllDiscoveredProposed_RecognizesRejected pins the edict-1106 fix:
+// a Ruler rejection that lands before Rites finishes its closing turn must
+// count as handled, so proposeMCPToolsWithRites exits cleanly instead of
+// falling through to parseMCPToolProposals and logging a false
+// "MCP tool classification proposer failed" warning.
+func TestCourt_AllDiscoveredProposed_RecognizesRejected(t *testing.T) {
+	db := setupCourtTestDB(t)
+	s := NewCourt(db, &config.CourtConfig{Project: "test/mcp-rejected"}, nil, slog.Default())
+
+	mgr := &fakeCourtMCPManager{
+		clients: []schemas.MCPClientState{
+			{
+				Name:            "ht",
+				ExecutionConfig: &schemas.MCPClientConfig{ID: "ht", Name: "ht"},
+				State:           schemas.MCPConnectionStateConnected,
+			},
+		},
+		toolsByClient: map[string][]schemas.ChatTool{
+			"ht": {makeCourtMCPChatTool("ht-send_keys", "Send keystrokes to terminal")},
+		},
+	}
+	s.mcpManagerFactory = func(context.Context, schemas.MCPConfig) (courtmcp.MCPClientManager, error) {
+		return mgr, nil
+	}
+	s.SetMCPConfig(config.MCPConfig{
+		Servers: []config.MCPServerConfig{{ID: "ht", Command: []string{"/usr/bin/ht-mcp"}}},
+	})
+
+	require.NoError(t, s.Start(context.Background()))
+	defer func() { require.NoError(t, s.Stop()) }()
+	require.NoError(t, s.ApplyMandate(config.Selections{
+		MCPServers: map[string]bool{"ht": true},
+	}))
+
+	bridge := s.currentMCPBridge()
+	require.NotNil(t, bridge)
+
+	var desc courtmcp.ToolDescriptor
+	require.Eventually(t, func() bool {
+		for _, srv := range bridge.Status() {
+			if srv.ID != "ht" {
+				continue
+			}
+			for _, ts := range srv.Tools {
+				desc = courtmcp.ToolDescriptor{
+					ServerID:    "ht",
+					Name:        "send_keys",
+					Description: "Send keystrokes to terminal",
+					SchemaHash:  ts.SchemaHash,
+				}
+				return ts.SchemaHash != ""
+			}
+		}
+		return false
+	}, 5*time.Second, 20*time.Millisecond)
+	require.NotEmpty(t, desc.SchemaHash, "discovery must record the tool schema hash")
+
+	discovered := []courtmcp.ToolDescriptor{desc}
+
+	// Before any Ruler decision the tool is merely discovered: not handled.
+	assert.False(t, s.allDiscoveredProposed("ht", discovered),
+		"a freshly discovered, undecided tool is not handled")
+
+	// A Ruler rejection for the same schema hash closes the batch. This is the
+	// regression: the previous status-only loop ignored `rejected` and so
+	// reported false, triggering the false proposer-failed warning.
+	bridge.MarkRejected("ht", []courtmcp.ToolProposal{{
+		ToolName:   "send_keys",
+		SchemaHash: desc.SchemaHash,
+	}})
+	assert.True(t, s.allDiscoveredProposed("ht", discovered),
+		"a rejected tool with a matching schema hash must count as handled")
+
+	// A changed schema hash is a new tool: the old rejection must not excuse it.
+	changed := []courtmcp.ToolDescriptor{{
+		ServerID:    "ht",
+		Name:        "send_keys",
+		Description: "Send keystrokes to terminal",
+		SchemaHash:  "changed-schema-hash",
+	}}
+	assert.False(t, s.allDiscoveredProposed("ht", changed),
+		"a changed schema hash must not inherit the stale rejection")
+
+	// An empty batch is never handled.
+	assert.False(t, s.allDiscoveredProposed("ht", nil), "an empty discovery set is not handled")
+}
+
+func TestBuildRitesClassificationPrompt_ShellRubric(t *testing.T) {
+	prompt, err := buildRitesClassificationPrompt("ht", []courtmcp.ToolDescriptor{
+		{Name: "send_keys", Description: "Send keystrokes to terminal", SchemaHash: "abc123"},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, prompt, "rwx------")
+	assert.Contains(t, prompt, "keystrokes")
+	assert.Contains(t, prompt, "non-mutating")
+}

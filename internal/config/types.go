@@ -295,6 +295,7 @@ type MCPServerConfig struct {
 	ID                 string            `koanf:"id"`
 	Command            []string          `koanf:"command"`
 	Env                []string          `koanf:"env"`
+	Ping               bool              `koanf:"ping"`
 	DefaultPermissions string            `koanf:"default_permissions"`
 	Tools              []MCPToolOverride `koanf:"tools"`
 	URL                string            `koanf:"url"`

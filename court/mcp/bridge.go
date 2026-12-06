@@ -62,12 +62,14 @@ func TranslateConfig(cfg config.MCPConfig) (schemas.MCPConfig, error) {
 			envs = append([]string(nil), srv.Env...)
 		}
 
+		ping := srv.Ping
 		clients = append(clients, &schemas.MCPClientConfig{
-			ID:             srv.ID,
-			Name:           clientName,
-			ConnectionType: schemas.MCPConnectionTypeSTDIO,
-			AuthType:       schemas.MCPAuthTypeNone,
-			ToolsToExecute: schemas.WhiteList{"*"},
+			ID:              srv.ID,
+			Name:            clientName,
+			ConnectionType:  schemas.MCPConnectionTypeSTDIO,
+			AuthType:        schemas.MCPAuthTypeNone,
+			ToolsToExecute:  schemas.WhiteList{"*"},
+			IsPingAvailable: &ping,
 			StdioConfig: &schemas.MCPStdioConfig{
 				Command: srv.Command[0],
 				Args:    args,

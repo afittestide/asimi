@@ -76,6 +76,41 @@ func TestRitesMinisterDefinition(t *testing.T) {
 	assert.NotContains(t, ministers.SealChainIDs, ministers.Rites, "rites owns no seal")
 }
 
+// TestRitesMinisterRole_ShellRubric pins the edict-1106 half of the MCP
+// classification rubric that lives in the embedded ministers.yaml. Rites reads
+// THIS text at runtime, not buildRitesClassificationPrompt, so a Go-side test
+// of the prompt builder would not catch a regression in the file the minister
+// actually receives. Tools that can spawn shells or inject keystrokes must be
+// classified rwx------ (Forge and Judge only — the Secretary's Earth access is
+// r-x), and `--x------` / `r-x------` must be reserved for non-mutating
+// execution.
+func TestRitesMinisterRole_ShellRubric(t *testing.T) {
+	defs, err := LoadMinisters()
+	require.NoError(t, err)
+
+	var role string
+	for _, d := range defs {
+		if d.ID == ministers.Rites {
+			role = d.Role
+			break
+		}
+	}
+	require.NotEmpty(t, role, "rites must be a builtin minister with a role")
+
+	assert.Contains(t, role, "spawning shells", "rubric must name shell-spawning tools")
+	assert.Contains(t, role, "keystrokes", "rubric must name keystroke-injecting tools")
+	assert.Contains(t, role, "MUST be classified `rwx------`",
+		"shell/keystroke tools must be pinned to rwx------")
+	assert.Contains(t, role, "non-mutating execution",
+		"rubric must reserve the weaker execute-only modes for non-mutating tools")
+
+	// The old rubric mapped command execution to `--x------`, which would admit
+	// the Secretary (Earth r-x) to a tool that can write and run arbitrary
+	// commands. That mapping must be gone.
+	assert.NotContains(t, role, "command execution -> Earth execute",
+		"the permissive execute-only mapping must not survive")
+}
+
 func TestNewMinister_KanjiInSystemPrompt(t *testing.T) {
 	def := MinisterDef{ID: "test", Kanji: "工部", Role: "You are forge.", Permissions: "rwxrwxrwx"}
 	base := NewMinisterBase(nil, nil, nil, "u", "p", nil)

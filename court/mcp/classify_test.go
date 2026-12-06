@@ -1230,6 +1230,83 @@ func TestClassificationProposalHandler_EndToEnd(t *testing.T) {
 	assert.Nil(t, wrongCmd)
 }
 
+func TestBridge_AllDiscoveredHandled_RecognizesRejected(t *testing.T) {
+	reg := tools.NewToolRegistry()
+	t1 := makeChatTool("term-send_keys", "Send keystrokes", `{"type":"object","properties":{"keys":{"type":"string"}}}`)
+	h1 := SchemaHash("send_keys", "Send keystrokes", t1.Function.Parameters)
+	t2 := makeChatTool("term-read_file", "Read a file", `{"type":"object","properties":{"path":{"type":"string"}}}`)
+	h2 := SchemaHash("read_file", "Read a file", t2.Function.Parameters)
+
+	mgr := &fakeMCPManager{
+		clients: []schemas.MCPClientState{
+			{Name: "term", ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"}, State: schemas.MCPConnectionStateConnected},
+		},
+		toolsByClient: map[string][]schemas.ChatTool{
+			"term": {t1, t2},
+		},
+	}
+
+	bridge, err := NewBridge(BridgeOpts{
+		Config: config.MCPConfig{
+			Servers: []config.MCPServerConfig{{
+				ID:      "term",
+				Command: []string{"/usr/bin/term-mcp"},
+			}},
+		},
+		Registry:     reg,
+		SyncInterval: time.Hour,
+		ManagerFactory: func(context.Context, schemas.MCPConfig) (MCPClientManager, error) {
+			return mgr, nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, bridge.Start(context.Background()))
+	defer func() { require.NoError(t, bridge.Stop()) }()
+
+	discovered := []ToolDescriptor{{Name: "send_keys", SchemaHash: h1}}
+	assert.False(t, bridge.AllDiscoveredHandled("term", nil))
+	assert.False(t, bridge.AllDiscoveredHandled("term", discovered), "unclassified tool is not yet handled")
+
+	bridge.MarkRejected("term", []ToolProposal{{ToolName: "send_keys", SchemaHash: h1}})
+	assert.True(t, bridge.AllDiscoveredHandled("term", discovered), "rejected tool with matching schemaHash must be considered handled")
+
+	// If the tool's schemaHash changes, it is no longer handled by the old rejection.
+	changed := []ToolDescriptor{{Name: "send_keys", SchemaHash: "different-hash"}}
+	assert.False(t, bridge.AllDiscoveredHandled("term", changed), "changed schemaHash must not be considered handled")
+
+	// A rejected entry answers for a descriptor that carries no hash at all:
+	// presence alone is the only evidence available, so it counts. This is the
+	// rule that keeps the `rejected` map authoritative when a caller did not
+	// compute a hash.
+	anonymous := []ToolDescriptor{{Name: "send_keys"}}
+	assert.True(t, bridge.AllDiscoveredHandled("term", anonymous),
+		"a rejected tool with an unknown hash is handled by presence")
+
+	// The status path must still work on its own, and independently of the
+	// rejected map: read_file was never rejected, so only its PROPOSED status
+	// can make it handled. (A single-tool batch would pass on the stale
+	// rejection above and therefore pin nothing.)
+	bridge.MarkProposed("term", []ToolProposal{{ToolName: "read_file", Permissions: "r--------", SchemaHash: h2}})
+	proposedOnly := []ToolDescriptor{{Name: "read_file", SchemaHash: h2}}
+	assert.True(t, bridge.AllDiscoveredHandled("term", proposedOnly),
+		"a proposed tool with no rejection record is handled via its status")
+
+	// And a batch of both handled tools is handled.
+	both := []ToolDescriptor{{Name: "send_keys", SchemaHash: h1}, {Name: "read_file", SchemaHash: h2}}
+	assert.True(t, bridge.AllDiscoveredHandled("term", both),
+		"rejected + proposed covers a two-tool batch")
+
+	// But a batch is only handled when EVERY discovered tool is. A third,
+	// unknown tool must make the whole batch fall through to the proposer.
+	mixed := []ToolDescriptor{
+		{Name: "send_keys", SchemaHash: h1},
+		{Name: "read_file", SchemaHash: h2},
+		{Name: "never_seen", SchemaHash: "h-new"},
+	}
+	assert.False(t, bridge.AllDiscoveredHandled("term", mixed),
+		"one unhandled tool in the batch means the batch is not handled")
+}
+
 type fakeBuiltInTool struct{ name string }
 
 func (f fakeBuiltInTool) Name() string                                 { return f.name }
