@@ -105,6 +105,49 @@ type AnsweringState struct {
 	// counted or listed as open Ruler requests, and answering them is not an
 	// answer to any request.
 	NotARequest bool
+	// Kind is the gate's class, threaded from the Court's ZhengmingPendingMsg
+	// (R5, e1146). The display decision reads this field and nothing else — it
+	// never consults option position, which is the identity e1138's R6
+	// abolished. An absent kind fails closed: the document is rendered rather
+	// than its summary.
+	Kind storage.ZhengmingKind
+	// renderMax is the dialog's line budget, set by the two callers of
+	// answeringQuestionDisplay so height and render agree on where a long
+	// document is windowed. 0 means unbounded.
+	renderMax int
+	// documentShownWhole records whether the last display computation showed
+	// the whole document, so the TUI can skip the tab's duplicate body render.
+	documentShownWhole bool
+}
+
+// answeringStateFromPending builds the answering state the dialog shows for msg.
+//
+// Both HandleZhengmingPending and the tab-suppression probe use it, so the probe
+// prices exactly the state the renderer draws. Building a partial synthetic
+// state (no "Chat" option, no Consent bit) is off by the lines those two cost
+// and produces a probe that disagrees with the dialog it predicts (e1146).
+func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
+	aq := make([]AnsweringQuestion, len(msg.Questions))
+	for i, q := range msg.Questions {
+		aq[i] = AnsweringQuestion{
+			Text:    q.Text,
+			Summary: q.Summary,
+			Options: append(q.Options, "Chat"),
+		}
+	}
+	return &AnsweringState{
+		RequestID: msg.RequestID,
+		Title:     fmt.Sprintf("Zhengming: %s asks", msg.MinisterID),
+		Questions: aq,
+		Answers:   make([]string, len(aq)),
+		// Fail closed on an absent kind (R6, e1138): "absent" must never read as
+		// "ordinary". A gate whose class could not be established — a legacy row,
+		// or a client on a daemon that predates the kind field — is treated as
+		// consent-requiring, so it can never be answered by an accidental keypress.
+		// This mirrors IsAutoAnswerable's failure to close on the empty kind.
+		Consent: msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified,
+		Kind:    msg.Kind,
+	}
 }
 
 // AnsweringQuestion holds a single question with selectable options
@@ -113,6 +156,125 @@ type AnsweringQuestion struct {
 	Summary  string   // Short display text; Text is used if empty
 	Options  []string // 2-4 options from LLM; "Other..." appended automatically
 	Selected int      // cursor position (includes "Other..." entry)
+}
+
+// answeringQuestionDisplay returns the text the answering dialog shows for q.
+//
+// Both CalculateDesiredHeight and viewAnswering call it, so the box cannot be
+// sized for one thing and render another (R5, e1146). Summary substitution
+// survives for operational gates only: a consent gate must show the document
+// it asks the Ruler to consent to, and so must a gate whose kind could not be
+// established (fail closed — a legacy row must not lose its body to a summary).
+func answeringQuestionDisplay(a *AnsweringState, q *AnsweringQuestion, contentWidth int) string {
+	if a == nil {
+		// No state means no gate identity: fail closed and show the document.
+		return windowAnsweringDocument(a, q, contentWidth)
+	}
+	if a.Kind != "" && !a.Kind.IsRulerConsent() && q.Summary != "" {
+		return wordwrap.String(q.Summary, contentWidth)
+	}
+	return windowAnsweringDocument(a, q, contentWidth)
+}
+
+// windowAnsweringDocument shows as much of q's text as the dialog has room for,
+// computed from the document and the available height — never from the summary
+// it replaces. The returned text is already word-wrapped. When the text fits, it
+// is shown whole and the tab render is suppressed so the document is rendered
+// in full exactly once.
+func windowAnsweringDocument(a *AnsweringState, q *AnsweringQuestion, contentWidth int) string {
+	lines := strings.Split(wordwrap.String(q.Text, contentWidth), "\n")
+	budget := answeringDocumentBudget(a, q, contentWidth)
+	if a != nil {
+		// "Shown whole" is only claimed against a real budget. An unsized
+		// dialog (no MaxHeight) cannot establish that a document fits, so it
+		// never suppresses the tab copy: unknown is not evidence.
+		a.documentShownWhole = budget > 0 && len(lines) <= budget
+	}
+	if budget == 0 || len(lines) <= budget {
+		return strings.Join(lines, "\n")
+	}
+	if budget <= 1 {
+		return "… (full text in the tab)"
+	}
+	return strings.Join(lines[:budget-1], "\n") + "\n… (full text in the tab)"
+}
+
+// answeringDocumentBudget returns the number of lines available to the
+// question text, or 0 when the dialog is unbounded.
+func answeringDocumentBudget(a *AnsweringState, q *AnsweringQuestion, contentWidth int) int {
+	if a == nil || a.renderMax <= 0 {
+		return 0
+	}
+	optionWidth := contentWidth - 4
+	if optionWidth <= 0 {
+		optionWidth = 1
+	}
+	// title + blank, then the options, then the consent hint.
+	h := a.renderMax - 2
+	for _, opt := range q.Options {
+		h -= countVisualLines(wordwrap.String(opt, optionWidth))
+	}
+	if a.Consent {
+		h--
+	}
+	if h < 1 {
+		h = 1
+	}
+	return h
+}
+
+// GateShowsDocumentWhole reports whether the answering dialog would display
+// msg's FIRST question in full, priced against the state the dialog actually
+// builds and the geometry it actually renders at. The TUI uses it to decide
+// whether the tab needs its own copy of that question's body, so a gate's
+// document is rendered in full exactly once (R5, e1146).
+//
+// The verdict is about Questions[0] and nothing else: the dialog shows one
+// question at a time, so it can only ever claim to show that one whole. A
+// caller with several questions must apply the verdict to the first question
+// and keep the tab copy of every other — suppressing the whole tab render on a
+// verdict about one question renders the rest nowhere (e1146).
+//
+// It prices answeringStateFromPending — the same constructor
+// HandleZhengmingPending uses — so the probe cannot disagree with the renderer
+// by omitting the "Chat" option or the Consent hint (both cost lines).
+//
+// When the dialog's geometry is not established (no MaxHeight yet) the answer is
+// false: unknown is not evidence that the document fits, so the tab keeps the
+// safe full copy. Callers that know their size must establish it first
+// (see establishAnsweringGeometry) so this case does not arise for a gate on
+// screen.
+func (p *PromptComponent) GateShowsDocumentWhole(msg court.ZhengmingPendingMsg) bool {
+	if len(msg.Questions) == 0 || p.MaxHeight <= 0 {
+		return false
+	}
+	contentWidth := p.Width - 2
+	if contentWidth <= 0 {
+		contentWidth = 1
+	}
+	a := answeringStateFromPending(msg)
+	a.renderMax = p.MaxHeight
+	answeringQuestionDisplay(a, &a.Questions[0], contentWidth)
+	return a.documentShownWhole
+}
+
+// establishAnsweringGeometry syncs the prompt's answering geometry from the
+// screen size the caller knows, exactly as View() would on the next frame, so a
+// geometry-dependent question asked before the first render is asked of the
+// geometry the render will actually use.
+//
+// It syncs unconditionally, because View() does (tui.go sizes the active prompt
+// every frame). Guarding on MaxHeight <= 0 made this a no-op on an already-sized
+// prompt, so a prompt holding another window's geometry — only the active prompt
+// is re-sized on a resize — kept the stale height, and the duplication probe
+// priced the gate against a window that no longer existed (R5, e1146).
+func (p *PromptComponent) establishAnsweringGeometry(screenHeight, width int) {
+	if screenHeight > 0 {
+		p.SetScreenHeight(screenHeight)
+	}
+	if width > 0 && p.Width != width {
+		p.SetWidth(width)
+	}
 }
 
 // NewPromptComponent creates a new prompt component
@@ -282,12 +444,12 @@ func (p *PromptComponent) CalculateDesiredHeight() int {
 		// 1 title + 1 blank + question visual lines + sum of option visual lines
 		h := 2
 
-		// Count visual lines for question text (prefer summary)
-		displayText := q.Text
-		if q.Summary != "" {
-			displayText = q.Summary
-		}
-		h += countVisualLines(wordwrap.String(displayText, contentWidth))
+		// Count visual lines for the displayed question text. One display
+		// function, used by both height and render, so a document cannot be
+		// sized for its summary and then rendered in full (R5, e1146).
+		p.answering.renderMax = p.MaxHeight
+		displayText := answeringQuestionDisplay(p.answering, &q, contentWidth)
+		h += countVisualLines(displayText)
 
 		// Count visual lines for each option
 		for _, opt := range q.Options {
@@ -467,27 +629,7 @@ func (p PromptComponent) ViModeStatus() (enabled bool, mode string, pending stri
 // resolved. A Ruler gate may only be considered satisfied when the Ruler acted
 // on that specific request, so dropping one on the floor is not allowed.
 func (p *PromptComponent) HandleZhengmingPending(msg court.ZhengmingPendingMsg) {
-	aq := make([]AnsweringQuestion, len(msg.Questions))
-	for i, q := range msg.Questions {
-		aq[i] = AnsweringQuestion{
-			Text:    q.Text,
-			Summary: q.Summary,
-			Options: append(q.Options, "Chat"),
-		}
-	}
-
-	p.ShowAnswering(&AnsweringState{
-		RequestID: msg.RequestID,
-		Title:     fmt.Sprintf("Zhengming: %s asks", msg.MinisterID),
-		Questions: aq,
-		Answers:   make([]string, len(aq)),
-		// Fail closed on an absent kind (R6, e1138): "absent" must never read as
-		// "ordinary". A gate whose class could not be established — a legacy row,
-		// or a client on a daemon that predates the kind field — is treated as
-		// consent-requiring, so it can never be answered by an accidental keypress.
-		// This mirrors IsAutoAnswerable's failure to close on the empty kind.
-		Consent: msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified,
-	})
+	p.ShowAnswering(answeringStateFromPending(msg))
 }
 
 // HasAnsweringRequest reports whether requestID is currently active or already
@@ -1188,12 +1330,12 @@ func (p PromptComponent) viewAnswering() string {
 	}
 	b.WriteString(lipgloss.NewStyle().Bold(true).Render(title))
 	b.WriteByte('\n')
-	// Question text (prefer summary for compact display)
-	displayText := q.Text
-	if q.Summary != "" {
-		displayText = q.Summary
-	}
-	b.WriteString(wordwrap.String(displayText, contentWidth))
+	// Question text. A consent gate shows the document it asks the Ruler to
+	// consent to, never its summary; a long document is windowed to the same
+	// budget the height calculation used (R5, e1146).
+	a.renderMax = p.MaxHeight
+	displayText := answeringQuestionDisplay(a, &q, contentWidth)
+	b.WriteString(displayText)
 	b.WriteByte('\n')
 
 	// Render options

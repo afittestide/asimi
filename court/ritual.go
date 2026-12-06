@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -646,8 +647,19 @@ type RitualRunner struct {
 	heartbeatInterval time.Duration                                                                                                                                                                                  // liveness touch interval during a step (0 = default)
 	waitZhengming     func(ctx context.Context, requestID string) (string, error)                                                                                                                                    // injected by Court
 	requestZhengming  func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) // injected by Court
-	isolatedHost      bool                                                                                                                                                                                           // skip sandbox steps when true
-	atifAgentName     string                                                                                                                                                                                         // ATIF agent name for ritual step sessions
+	// updateDraftIntent persists an intent the Ruler edited in $EDITOR. It is
+	// injected by the Court so the gate never writes the edict row itself: the
+	// Court's path refuses a non-draft target and invalidates the seals earned
+	// against the old text. nil means the edit cannot be saved, which is an
+	// error, never a silent drop (R2, e1146).
+	updateDraftIntent func(key storage.EdictKey, intent string) error
+	// reviewOut receives the document when a review is required but no notify
+	// seam exists to reach an editor. Defaults to os.Stderr: a nil notify is
+	// not a review and not consent, so the Ruler still sees the text (R3,
+	// e1146).
+	reviewOut     io.Writer
+	isolatedHost  bool   // skip sandbox steps when true
+	atifAgentName string // ATIF agent name for ritual step sessions
 	// getRunner resolves the per-edict runner for an execution. Injected by
 	// the Court; nil falls back to the Court-wide runner (r.runner).
 	getRunner func(edictID uint) (runners.Runner, error)
@@ -716,6 +728,7 @@ func NewRitualRunner(
 		logger:       logger,
 		maxRetries:   3,
 		repoInfo:     repoInfo,
+		reviewOut:    os.Stderr,
 	}
 }
 
@@ -971,6 +984,13 @@ func (e *RitualExecution) notifyAny(msg any) {
 	if e.notify != nil {
 		e.notify(msg)
 	}
+}
+
+// hasNotify reports whether this execution can reach a host seam. A missing
+// seam means no editor can be opened, so a review must be shown through
+// RitualRunner.reviewOut instead of silently skipped (R3, e1146).
+func (e *RitualExecution) hasNotify() bool {
+	return e.notify != nil
 }
 
 // RitualStepState tracks the state of a step within an execution
@@ -1400,9 +1420,13 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 		exec.stepStates[exec.CurrentStep].Message = result
 
 		// A successful attempt clears any stale failure so a later conditional
-		// act cannot render a previous attempt's error.
+		// act cannot render a previous attempt's error. The Ruler-edit flag is
+		// one-shot in the same place: once a drafting step has run against the
+		// Ruler's text, a later Chancellor-triggered revision must not render
+		// the "preserve the Ruler's words" branch (R2, e1146).
 		if exec.Data != nil {
 			delete(exec.Data, "error")
+			delete(exec.Data, "ruler_edited")
 		}
 
 		// Move to next step (considering dependencies)

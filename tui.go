@@ -133,6 +133,18 @@ type TUIModel struct {
 	// renderedZhengmingBodies tracks request IDs whose full question text has
 	// already been appended to the routed tab's chat viewport.
 	renderedZhengmingBodies map[string]bool
+	// presentedGates holds the gate message each on-screen prompt is asking
+	// about, keyed by request ID. It exists so the tab-copy decision can be
+	// RE-MADE when the geometry changes: the "shown whole" verdict is recomputed
+	// on every render, so a terminal resize (or a tab re-activation) can turn a
+	// fitting document into a windowed one after the fact. Without the message
+	// there is nothing to reconcile against, and the prompt ends up promising a
+	// tab copy that was never written (R5, e1146).
+	presentedGates map[string]court.ZhengmingPendingMsg
+	// gateTabByRequest remembers which tab a gate was routed to, so reconcile
+	// writes the copy into the chat that owns it rather than whichever tab
+	// happens to be active when the resize arrives.
+	gateTabByRequest map[string]string
 	// pendingZhengmingByChannel maps a zhengming request's routing channel
 	// (e.g. a ritual tab "e892") to the request IDs awaiting an answer on it.
 	// It is a list, not a single ID: a second request on the same channel must
@@ -1105,9 +1117,14 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch keyStr {
 		case "tab":
 			m.tabs.NextTab()
+			// The tab the Ruler moved to may hold a gate whose prompt now owns
+			// the screen; its tab copy must reflect the geometry it will be
+			// drawn at (R5, e1146).
+			m.reconcilePresentedGates()
 			return m, nil
 		case "shift+tab":
 			m.tabs.PrevTab()
+			m.reconcilePresentedGates()
 			return m, nil
 		}
 	}
@@ -1269,6 +1286,11 @@ func (m TUIModel) handleViNormalMode(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.tabs.HandlePendingG(key, scrollToTop)
+		// gt/gT activate a tab exactly as tab/shift+tab do, so they need the
+		// same reconciliation: the tab the Ruler moved to may hold a gate whose
+		// prompt now owns the screen, and its tab copy must reflect the
+		// geometry it will be drawn at (R5, e1146).
+		m.reconcilePresentedGates()
 		return m, nil
 	}
 
@@ -1957,6 +1979,10 @@ func (m *TUIModel) retireAnsweredGate(requestID string) {
 	}
 	m.clearPendingZhengmingByRequest(requestID)
 	delete(m.renderedZhengmingBodies, requestID)
+	// Drop the retained gate too: the request is answered, so there is nothing
+	// left to reconcile and no resize may resurrect its body (e1146).
+	delete(m.presentedGates, requestID)
+	delete(m.gateTabByRequest, requestID)
 }
 
 // friendlyConnError converts a raw RPC connection error string into a
@@ -2487,6 +2513,12 @@ func (m TUIModel) handleWindowSizeMsg(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd
 	m.width = msg.Width
 	m.height = msg.Height
 	m.updateComponentDimensions()
+
+	// A resize changes the answering geometry, so the "shown whole" verdict a
+	// gate's tab copy was suppressed on may no longer hold. Re-make the decision
+	// against the new geometry: without this the prompt can start windowing a
+	// document whose only full copy was never written (R5, e1146).
+	m.reconcilePresentedGates()
 
 	return m, nil
 }
@@ -5045,25 +5077,156 @@ func presentZhengmingDialog(m *TUIModel, msg court.ZhengmingPendingMsg) {
 	} else {
 		chat = m.tabs.Content().Chat
 	}
+	// Establish the answering geometry AFTER routing, never before: m.prompt()
+	// resolves through the active tab, so asking before the switch sizes the
+	// prompt of the tab the Ruler is leaving and leaves this gate's fresh prompt
+	// at MaxHeight 0 — the probe then answers "unknown", the tab keeps a copy, and
+	// the next View() renders the document again (R5, e1146).
+	m.prompt().establishAnsweringGeometry(m.height, m.width-2)
+
+	// Remember the gate so the tab-copy decision can be re-made when the
+	// geometry moves under it (resize, tab re-activation). The verdict is
+	// recomputed every frame; the copy is written once, so the record and the
+	// reality must be reconciled rather than trusted.
+	if m.presentedGates == nil {
+		m.presentedGates = make(map[string]court.ZhengmingPendingMsg)
+	}
+	if m.gateTabByRequest == nil {
+		m.gateTabByRequest = make(map[string]string)
+	}
+	m.presentedGates[msg.RequestID] = msg
+	if target != "" {
+		m.gateTabByRequest[msg.RequestID] = target
+	}
+	if createdTab {
+		// The record means "the routed chat holds the copy". A tab this gate
+		// just created holds nothing, so a record left over from a closed tab
+		// would suppress the only write into an empty viewport (e1146).
+		delete(m.renderedZhengmingBodies, msg.RequestID)
+	}
+
 	if chat != nil {
-		if m.renderedZhengmingBodies == nil {
-			m.renderedZhengmingBodies = make(map[string]bool)
-		}
-		if createdTab || !m.renderedZhengmingBodies[msg.RequestID] {
-			m.renderedZhengmingBodies[msg.RequestID] = true
-			for _, q := range msg.Questions {
-				if q.Summary != "" && q.Text != "" && q.Text != q.Summary {
-					chat.AddToRawHistory("CONTEXT", q.Text)
-					chat.AddMessage(q.Text)
-				}
-			}
-		}
+		m.reconcileGateBody(msg, chat)
 		chat.ScrollToBottom()
 	}
 	if target != "" {
 		m.setPendingZhengming(target, msg.RequestID)
 	}
 	m.prompt().HandleZhengmingPending(msg)
+}
+
+// reconcileGateBody makes the tab hold the full body of a gate exactly when the
+// prompt cannot show it whole, and records the write so the two are not
+// duplicated.
+//
+// It is idempotent and it is called from more than one frame, because the
+// "shown whole" verdict is not a constant: answeringQuestionDisplay recomputes
+// it on every render from the available height, so a terminal shrink can turn a
+// fitting document into a windowed one after the copy was suppressed. A
+// decision made once at presentation time then outlives the geometry that
+// justified it, and the prompt promises "full text in the tab" about a tab the
+// body was never written to (R5, e1146).
+//
+// The direction of error is deliberate: a body written when the prompt already
+// shows it is a benign duplicate the Ruler can ignore, while a body lost to a
+// shrink is a document the Ruler cannot read. So callers may reconcile whenever
+// in doubt; this only ever writes.
+func (m *TUIModel) reconcileGateBody(msg court.ZhengmingPendingMsg, chat *ChatComponent) {
+	if chat == nil || msg.RequestID == "" {
+		return
+	}
+	if m.renderedZhengmingBodies == nil {
+		m.renderedZhengmingBodies = make(map[string]bool)
+	}
+	// The copy already exists: writing again would be the duplicate this
+	// invariant forbids.
+	if m.renderedZhengmingBodies[msg.RequestID] {
+		return
+	}
+	// Price the verdict against the geometry the next View() will use. The
+	// probe reads the prompt that owns the gate, so resolve it explicitly
+	// rather than assuming the active tab.
+	gatePrompt := m.promptForGate(msg.RequestID)
+	if gatePrompt == nil {
+		gatePrompt = m.prompt()
+	}
+	gatePrompt.establishAnsweringGeometry(m.height, m.width-2)
+
+	// The probe prices the question the dialog is SHOWING (the first). Its
+	// verdict therefore covers that question only: applying it to the whole
+	// loop suppressed every later question's body as well, and a gate whose
+	// first question fits while a later one does not rendered the later one
+	// nowhere (e1146).
+	shownWhole := gatePrompt.GateShowsDocumentWhole(msg)
+	wroteAny := false
+	for i, q := range msg.Questions {
+		if i == 0 && shownWhole {
+			// The prompt shows this one whole; a tab copy would be the second
+			// render of the same document.
+			continue
+		}
+		if q.Summary != "" && q.Text != "" && q.Text != q.Summary {
+			chat.AddToRawHistory("CONTEXT", q.Text)
+			chat.AddMessage(q.Text)
+			wroteAny = true
+		}
+	}
+	if wroteAny {
+		m.renderedZhengmingBodies[msg.RequestID] = true
+	}
+}
+
+// promptForGate returns the prompt holding requestID's answering state, or nil
+// when the gate is not on any prompt (it was answered, retired, or parked on a
+// tab this model no longer has).
+func (m *TUIModel) promptForGate(requestID string) *PromptComponent {
+	if requestID == "" {
+		return nil
+	}
+	// The routing record is the direct answer: the tab the gate was delivered
+	// to owns its prompt.
+	if target := m.gateTabByRequest[requestID]; target != "" {
+		if p, ok := m.prompts[target]; ok && p != nil {
+			return p
+		}
+	}
+	for _, p := range m.prompts {
+		if p != nil && p.holdsAnswering(requestID) {
+			return p
+		}
+	}
+	return nil
+}
+
+// holdsAnswering reports whether requestID is the request this prompt is
+// showing or has parked. It is a read-only probe: the gate reconciliation asks
+// which prompt owns a request without disturbing that prompt's state.
+func (p *PromptComponent) holdsAnswering(requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	if p.answering != nil && p.answering.RequestID == requestID {
+		return true
+	}
+	return p.hasPending(requestID)
+}
+
+// reconcilePresentedGates re-makes every on-screen gate's tab-copy decision
+// against the current geometry. It runs after the terminal size changes and
+// after a tab is activated, the two moments that can invalidate a verdict the
+// prompt made earlier (R5, e1146).
+func (m *TUIModel) reconcilePresentedGates() {
+	for requestID, msg := range m.presentedGates {
+		target := m.gateTabByRequest[requestID]
+		if target == "" {
+			continue
+		}
+		chat := m.tabs.ChatByTab(target)
+		if chat == nil {
+			continue
+		}
+		m.reconcileGateBody(msg, chat)
+	}
 }
 
 // deliverGateDialog routes a gate dialog to its tab and marks the request as

@@ -137,9 +137,8 @@ func registerIntentTools(r *ToolRegistry, opts ToolRegistrationOpts) {
 
 	if opts.DraftCreator != nil {
 		r.Register(NewEdictTool{
-			Ctx:      opts.Ctx,
-			Drafts:   opts.DraftCreator,
-			NotifyFn: opts.NotifyFn,
+			Ctx:    opts.Ctx,
+			Drafts: opts.DraftCreator,
 		}, intentExec)
 	}
 	if opts.ZhengmingRequester != nil && opts.NotifyFn != nil {

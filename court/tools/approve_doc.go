@@ -8,11 +8,15 @@ import (
 	"github.com/pmezard/go-difflib/difflib"
 )
 
-// This file holds the $EDITOR review pass used by new_edict and replace_edict
-// for large documents. It is deliberately not a Tool: nothing ever dispatched
-// it as one, and registering it cost a bespoke repair path (a placeholder in
-// the registry plus a SetNotify re-registration of live sessions) for a hook
-// no minister could reach.
+// This file holds $EDITOR, the tree's one editor entry point. It is deliberately
+// not a Tool: nothing ever dispatched it as one, and registering it cost a
+// bespoke repair path (a placeholder in the registry plus a SetNotify
+// re-registration of live sessions) for a hook no minister could reach.
+//
+// ReviewInEditor is exported because package court's intent-consent gate must
+// offer the same review the edict tools do (e1146): a second interpreter would
+// be a second behaviour. The package-internal reviewInEditor is a thin adapter
+// over it, kept only so the tools' existing callers and tests are unchanged.
 
 // EditorOutcome is what the host established about the review. It replaces the
 // old Saved bool, which collapsed two different facts: "the bytes on disk were
@@ -78,14 +82,30 @@ type editorReview struct {
 	Content string
 }
 
-// reviewInEditor opens content in $EDITOR for the Ruler to review. The
-// returned status is reviewApproved (bytes unchanged), reviewModified (edited,
-// with a Diff) or reviewRejected (a deliberate discard). Editor failures — and
-// outcomes the host could not establish — are returned as errors, never as a
-// status the Ruler did not make.
-func reviewInEditor(ctx context.Context, notify func(any), content, filename string) (editorReview, error) {
+// EditorReview is the exported outcome of ReviewInEditor. Content is only
+// meaningful when Outcome is EditorModified; Diff is the unified diff against
+// the text that was sent.
+type EditorReview struct {
+	Outcome EditorOutcome
+	Content string
+	Diff    string
+}
+
+// ReviewInEditor is the tree's one editor entry point. It opens content in
+// $EDITOR on the host behind notify and reports what the host established.
+//
+// It is exported because the intent-consent gate in package court must offer
+// the same review the edict tools do; a second interpreter would be a second
+// behaviour. The EditorRequest/EditorResult round-trip below is the only one,
+// so the TUI, the RPC bridge and headless keep working unchanged.
+//
+// A nil notify is an error: there is no editor behind it, and guessing that the
+// document was seen is forbidden. A failure — including an outcome the host
+// could not establish — is returned as an error, never as an outcome the Ruler
+// did not make.
+func ReviewInEditor(ctx context.Context, notify func(any), content, filename string) (EditorReview, error) {
 	if notify == nil {
-		return editorReview{}, fmt.Errorf("editor review requires a notify callback")
+		return EditorReview{}, fmt.Errorf("editor review requires a notify callback")
 	}
 
 	resultChan := make(chan EditorResult, 1)
@@ -98,22 +118,23 @@ func reviewInEditor(ctx context.Context, notify func(any), content, filename str
 	var res EditorResult
 	select {
 	case <-ctx.Done():
-		return editorReview{}, ctx.Err()
+		return EditorReview{}, ctx.Err()
 	case res = <-resultChan:
 	}
 
 	if res.Err != nil {
-		return editorReview{}, fmt.Errorf("editor failed: %w", res.Err)
+		return EditorReview{}, fmt.Errorf("editor failed: %w", res.Err)
 	}
 
 	switch res.Outcome {
 	case EditorUnchanged:
-		return editorReview{Status: reviewApproved}, nil
+		return EditorReview{Outcome: EditorUnchanged}, nil
 	case EditorDiscarded:
-		return editorReview{Status: reviewRejected}, nil
+		return EditorReview{Outcome: EditorDiscarded}, nil
 	case EditorModified:
 		if trimmedEqual(res.Content, content) {
-			return editorReview{Status: reviewApproved}, nil
+			// An editor that rewrote the file byte-for-byte changed nothing.
+			return EditorReview{Outcome: EditorUnchanged}, nil
 		}
 		diff, _ := difflib.GetUnifiedDiffString(difflib.UnifiedDiff{
 			A:        difflib.SplitLines(content),
@@ -122,14 +143,35 @@ func reviewInEditor(ctx context.Context, notify func(any), content, filename str
 			ToFile:   "modified",
 			Context:  3,
 		})
-		return editorReview{Status: reviewModified, Diff: diff, Content: res.Content}, nil
+		return EditorReview{Outcome: EditorModified, Content: res.Content, Diff: diff}, nil
 	case EditorFailed:
-		return editorReview{}, fmt.Errorf("editor reported a failure with no error")
+		return EditorReview{}, fmt.Errorf("editor reported a failure with no error")
 	default:
 		// No outcome is neither an approval nor a rejection: refuse to invent a
 		// decision the Ruler never made.
-		return editorReview{}, fmt.Errorf("editor reported no outcome")
+		return EditorReview{}, fmt.Errorf("editor reported no outcome")
 	}
+}
+
+// reviewInEditor is the thin adapter package tools' own callers keep using: it
+// maps ReviewInEditor's exported outcome onto the internal review statuses. No
+// new editor path is created here — propose and replace_edict's non-draft path
+// keep their existing contract unchanged.
+func reviewInEditor(ctx context.Context, notify func(any), content, filename string) (editorReview, error) {
+	review, err := ReviewInEditor(ctx, notify, content, filename)
+	if err != nil {
+		return editorReview{}, err
+	}
+	switch review.Outcome {
+	case EditorUnchanged:
+		return editorReview{Status: reviewApproved}, nil
+	case EditorDiscarded:
+		return editorReview{Status: reviewRejected}, nil
+	case EditorModified:
+		return editorReview{Status: reviewModified, Diff: review.Diff, Content: review.Content}, nil
+	}
+	// ReviewInEditor never returns another outcome; refuse rather than guess.
+	return editorReview{}, fmt.Errorf("editor reported no outcome")
 }
 
 // trimmedEqual reports whether two documents are equal ignoring trailing

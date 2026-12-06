@@ -549,7 +549,7 @@ When a step exhausts all `max_retries` attempts, the Court invokes the `report_f
 ### Secretary Tools
 
 **Edict Management:**
-- `new_edict(suggestion, summary, issue_ref?)` — Create a NEW `draft` edict and publish `edict_drafted` (`EventEdictDrafted`) so the `drafting` ritual runs Chancellor intent review before prompting the Ruler. Pass `issue_ref` (e.g. `afittestide/asimi-cli#168`) so the edict is traceable to its issue.
+- `new_edict(suggestion, summary, issue_ref?)` — Create a NEW `draft` edict and publish `edict_drafted` (`EventEdictDrafted`) so the `drafting` ritual runs Chancellor intent review before prompting the Ruler. It opens no `$EDITOR`: the Ruler reviews an intent once, at the consent gate, after the Chancellor approves it. Pass `issue_ref` (e.g. `afittestide/asimi-cli#168`) so the edict is traceable to its issue.
 - `replace_edict(edict_id, suggestion, summary, issue_ref?)` — Replace an existing edict's intent. For a `draft` edict, updates the intent in place immediately (no Ruler Zhengming or `$EDITOR`) and invalidates stale intent seals. For an `intent-approved` / `active` / `blocked` edict, routes an async Zhengming request; on approval the intent is OVERWRITTEN and seals invalidated. Eligibility rule: a `cancelled` or `sealed` edict is NOT a valid replacement target — use `new_edict` instead.
 - `enact_ritual(ritual_name, edict_id)` — Start a ritual for an edict
 - `consult_minister(minister_id, task)` — Dispatch ad-hoc work to another minister

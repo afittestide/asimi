@@ -8800,3 +8800,31 @@ func TestBuildRitesClassificationPrompt_ShellRubric(t *testing.T) {
 	assert.Contains(t, prompt, "keystrokes")
 	assert.Contains(t, prompt, "non-mutating")
 }
+
+// TestCourtWiresIntentGateEditorSeams pins the Court's production wiring of the
+// seam the intent-consent gate needs the Court for (e1146 R2): the interpreter
+// itself is tools.ReviewInEditor, called directly by the gate, so the one thing
+// that must be wired is the persister for a Ruler's edit. Without it a Ruler
+// edit could not be saved in production.
+func TestCourtWiresIntentGateEditorSeams(t *testing.T) {
+	db := setupCourtTestDB(t)
+	s := NewCourt(db, config.DefaultCourtConfig(), nil, nil)
+	runner := s.ritualGuard.ritualRunner
+
+	if runner.updateDraftIntent == nil {
+		t.Fatal("NewCourt must inject updateDraftIntent (Court.UpdateDraftEdict); nil means a Ruler edit cannot be saved")
+	}
+
+	// The injected persister is the Court's draft path: it accepts a draft,
+	// stores the Ruler's text verbatim, and refuses a non-draft target.
+	key := s.EdictKey(901)
+	require.NoError(t, db.Create(&storage.Edict{ID: key.ID, Username: key.Username, Project: key.Project, Intent: "before"}).Error)
+	require.NoError(t, runner.updateDraftIntent(key, "the Ruler's own words"))
+	var stored storage.Edict
+	require.NoError(t, db.Where("id = ? AND username = ? AND project = ?", key.ID, key.Username, key.Project).First(&stored).Error)
+	assert.Equal(t, "the Ruler's own words", stored.Intent, "an edited intent must be stored verbatim")
+
+	require.NoError(t, storage.NewSealService(db).GrantSeal(key, "ruler", "intent", nil))
+	assert.Error(t, runner.updateDraftIntent(key, "too late"),
+		"the injected persister must refuse a non-draft target, exactly as UpdateDraftEdict does")
+}

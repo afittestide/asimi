@@ -358,6 +358,8 @@ This is used when requirements are unclear and the minister needs guidance to pr
 
 The built-in `drafting` ritual (`drafting -> reviewing`) is triggered automatically by `edict_drafted`.
 Populated drafts skip the `drafting` step and go straight to Chancellor `reviewing`, which records an `intent_review` precedent, grants the `(chancellor, intent)` seal, and runs `request ruler intent approval` — a Zhengming gate routed to the edict's `"e<N>"` tab displaying the full intent document with options to **Approve intent** (granting the `(ruler, intent)` seal), **Chat** (providing freeform revision feedback that loops back to `drafting`), or **Cancel edict**.
+
+**The Ruler reviews the intent exactly once, in `$EDITOR`, at that gate.** `request ruler intent approval` opens the stored intent before it raises the gate — with no size threshold — so what the Ruler edits is the text the Chancellor approved, and what the Ruler approves is the text they read. Creation-time review is gone: `new_edict` opens no editor, and `replace_edict`'s draft path applies a revision with no editor either, because every revision inside the loop is upstream of the gate. A saved edit **is** the intent: it is persisted verbatim, the `(chancellor, intent)` seal earned against the old text goes stale, and the loop returns to `drafting`/`reviewing` before any second gate is raised.
 If the Chancellor rejects the draft or the Ruler requests revisions via **Chat**, `on_failure: goto drafting` hands revision back to the Secretary via `replace_edict`.
 Title-first drafts (empty intent) run the `drafting` step first to author the intent.
 

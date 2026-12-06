@@ -305,3 +305,97 @@ type assertError string
 func (e assertError) Error() string {
 	return string(e)
 }
+
+// setupDraftEdictCtx returns a context whose edict is still a draft, so the
+// draft branch of replace_edict is exercised.
+func setupDraftEdictCtx(t *testing.T) (ToolContext, uint) {
+	t.Helper()
+	db := setupSuggestEdictTestDB(t)
+	edict := storage.Edict{
+		ID:       2,
+		Username: "testuser",
+		Project:  "testproject",
+		Intent:   "draft intent",
+	}
+	if err := db.Create(&edict).Error; err != nil {
+		t.Fatalf("create edict: %v", err)
+	}
+	return ToolContext{
+		DB:         db,
+		Username:   "testuser",
+		Project:    "testproject",
+		MinisterID: "secretary",
+	}, edict.ID
+}
+
+// TestReviewInEditorIsTheOneInterpreter asserts the exported entry point is the
+// single editor round trip: reviewInEditor maps its outcomes and creates no
+// second request. The gate in package court calls ReviewInEditor directly, so
+// this contract is the one all three callers share (e1146 R1).
+func TestReviewInEditorIsTheOneInterpreter(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		res     EditorResult
+		want    EditorOutcome
+		wantErr bool
+	}{
+		{name: "unchanged", res: EditorResult{Outcome: EditorUnchanged}, want: EditorUnchanged},
+		{name: "discarded", res: EditorResult{Outcome: EditorDiscarded}, want: EditorDiscarded},
+		{name: "modified", res: EditorResult{Outcome: EditorModified, Content: "new body"}, want: EditorModified},
+		{name: "failed without error is an error", res: EditorResult{Outcome: EditorFailed}, wantErr: true},
+		{name: "no outcome is an error", res: EditorResult{}, wantErr: true},
+		{name: "a host error is an error", res: EditorResult{Err: assertError("no tty")}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests int
+			notify := func(msg any) {
+				req, ok := msg.(EditorRequest)
+				if !ok {
+					return
+				}
+				requests++
+				req.ResultChan <- tc.res
+			}
+			got, err := ReviewInEditor(context.Background(), notify, "original body", "doc.md")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("an outcome the host could not establish must be an error, never a decision")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got.Outcome != tc.want {
+					t.Fatalf("outcome = %q, want %q", got.Outcome, tc.want)
+				}
+			}
+			if requests != 1 {
+				t.Fatalf("exactly one EditorRequest per review, got %d", requests)
+			}
+		})
+	}
+
+	// A nil notify has no editor behind it: refuse rather than claim a review.
+	if _, err := ReviewInEditor(context.Background(), nil, "body", "doc.md"); err == nil {
+		t.Fatal("a nil notify is not a review and must be an error")
+	}
+}
+
+// TestReplaceEdictApprovedPathUnchanged asserts the non-draft path keeps its
+// existing contract.
+func TestReplaceEdictApprovedPathUnchanged(t *testing.T) {
+	requester := &reviewRequester{}
+	ctx, id := setupApprovedEdictCtx(t)
+	tool := ReplaceEdictTool{Ctx: ctx, Requester: requester}
+	input, _ := json.Marshal(map[string]any{"edict_id": id, "suggestion": "short", "summary": "s"})
+	result, err := tool.Call(context.Background(), string(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(result, `"status":"suggested"`) {
+		t.Fatalf("the non-draft path must keep its existing contract, got %s", result)
+	}
+	if len(requester.asked) != 1 {
+		t.Fatalf("expected one zhengming request, got %d", len(requester.asked))
+	}
+}

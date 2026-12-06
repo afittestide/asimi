@@ -355,7 +355,10 @@ func NewCourt(db *gorm.DB, cfg *config.CourtConfig, runner runners.Runner, logge
 		WaitForZhengming: s.WaitForZhengming,
 		RequestZhengming: s.RequestZhengming,
 		DeliverZhengming: s.DeliverZhengmingAnswer,
-		FlatlineRunners:  s.flatlineIdleRunners,
+		UpdateDraftIntent: func(key storage.EdictKey, intent string) error {
+			return s.UpdateDraftEdict(key.ID, intent, "", "")
+		},
+		FlatlineRunners: s.flatlineIdleRunners,
 	})
 	// These seams are set from the OUTSIDE on the guard the Court just built,
 	// deliberately and permanently: two of them are the guard's OWN

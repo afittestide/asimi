@@ -960,7 +960,14 @@ func TestSweepSparesLongGivenStepInFlight(t *testing.T) {
 		),
 		streamingCtx: func(string) context.Context { return ctx },
 	}
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 
 	key := storage.EdictKey{ID: 500, Username: "testuser", Project: "testproject"}
 	rg.startRitual("long-given-test", key, nil)
@@ -2036,7 +2043,14 @@ func TestRitualsRunConcurrentlyAcrossEdicts(t *testing.T) {
 		),
 		streamingCtx: func(string) context.Context { return context.Background() },
 	}
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 
 	// Start two rituals for two different edicts.
 	rg.startRitual("concurrent-test", storage.EdictKey{ID: 101, Username: "testuser", Project: "testproject"}, nil)
@@ -2087,7 +2101,14 @@ func TestRitualsSerializeWithinSameEdict(t *testing.T) {
 		),
 		streamingCtx: func(string) context.Context { return context.Background() },
 	}
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 
 	key := storage.EdictKey{ID: 200, Username: "testuser", Project: "testproject"}
 	rg.startRitual("serial-test", key, nil)
@@ -2163,7 +2184,14 @@ func mergeWorktreeGuard(t *testing.T, db *gorm.DB) *RitualGuard {
 	rg.recoveryMu.Lock()
 	rg.recoveryComplete = true
 	rg.recoveryMu.Unlock()
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 	return rg
 }
 
@@ -2319,7 +2347,14 @@ func TestMergeWorktreeTerminalFailurePublishesEvent(t *testing.T) {
 	rg := NewRitualGuard(RitualGuardOpts{Base: base})
 	rg.ritualRegistry = registry
 	rg.streamingCtx = func(string) context.Context { return context.Background() }
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 	// A runner whose every command fails, so the then-step errors and the
 	// retries are exhausted.
 	rg.ritualRunner = NewRitualRunner(registry, func(string) Minister { return nil }, nil,
@@ -2369,7 +2404,14 @@ func TestMergeWorktreeNoBranchFailsFastAtGuard(t *testing.T) {
 	rg := NewRitualGuard(RitualGuardOpts{Base: base})
 	rg.ritualRegistry = registry
 	rg.streamingCtx = func(string) context.Context { return context.Background() }
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 	rg.recoveryMu.Lock()
 	rg.recoveryComplete = true
 	rg.recoveryMu.Unlock()
@@ -2430,7 +2472,14 @@ func TestMergeWorktreeTerminalFailureReportsMergedCleanup(t *testing.T) {
 	rg := NewRitualGuard(RitualGuardOpts{Base: base})
 	rg.ritualRegistry = registry
 	rg.streamingCtx = func(string) context.Context { return context.Background() }
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 
 	// The rebase and squash-merge succeed (a non-empty staged index) but the
 	// removal is refused — the landed-but-dirty case.
@@ -2481,7 +2530,14 @@ func TestMergeWorktreeSuccessPublishesNoFailureEvent(t *testing.T) {
 	rg := NewRitualGuard(RitualGuardOpts{Base: base})
 	rg.ritualRegistry = registry
 	rg.streamingCtx = func(string) context.Context { return context.Background() }
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 
 	mutation := &worktreeTestRunner{outputs: map[string]runners.Output{
 		"symbolic-ref":              {Output: "origin/main\n", ExitCode: "0"},
@@ -2978,7 +3034,14 @@ func TestDispatchEvent_MergeWorktreeRequiresEarthRealm(t *testing.T) {
 	rg.recoveryMu.Lock()
 	rg.recoveryComplete = true
 	rg.recoveryMu.Unlock()
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 
 	// Ruler intent seal must NOT trigger merge-worktree.
 	rg.DispatchEvent(Event{
@@ -3057,7 +3120,14 @@ func TestEventEdictDraftedTriggersDraftingRitual(t *testing.T) {
 	rg.recoveryMu.Lock()
 	rg.recoveryComplete = true
 	rg.recoveryMu.Unlock()
-	rg.SetNotify(func(any) {})
+	// The host seam must answer the gate's $EDITOR review, the way the TUI and
+	// headless do: an unanswered EditorRequest blocks the consent gate
+	// (R1, e1146).
+	rg.SetNotify(func(msg any) {
+		if req, ok := msg.(tools.EditorRequest); ok {
+			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
+		}
+	})
 
 	rg.DispatchEvent(Event{
 		Type:     storage.EventEdictDrafted,
