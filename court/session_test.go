@@ -684,11 +684,11 @@ func TestSession_SetLingAttributionPropagatesToScheduler(t *testing.T) {
 
 type noopTool struct{}
 
-func (n *noopTool) Name() string                                        { return "noop" }
-func (n *noopTool) Description() string                                 { return "noop" }
+func (n *noopTool) Name() string                                           { return "noop" }
+func (n *noopTool) Description() string                                    { return "noop" }
 func (n *noopTool) Call(ctx context.Context, input string) (string, error) { return "ok", nil }
-func (n *noopTool) Format(input, result string, err error) string       { return "noop" }
-func (n *noopTool) ParameterSchema() map[string]any                     { return nil }
+func (n *noopTool) Format(input, result string, err error) string          { return "noop" }
+func (n *noopTool) ParameterSchema() map[string]any                        { return nil }
 
 func TestSession_AppendMessage_WithToolCalls(t *testing.T) {
 	t.Parallel()
@@ -4174,15 +4174,15 @@ func TestSetLingAttribution_ClearsWithBlankLingID(t *testing.T) {
 	assert.Empty(t, sess.ministerID)
 }
 
-// --- e1069: provider-reported MaxOutputTokens sizes the output reserve ---
+// --- e1069/e1134: provider-reported MaxOutputTokens feeds the compaction reserve ---
 
 // maxOutputProbeProvider advertises a model with the given output cap and
-// records every MaxCompletionTokens the session sends, so tests can assert
-// what the request actually carried.
+// records every request's MaxCompletionTokens, so tests can assert that the
+// request carried none.
 type maxOutputProbeProvider struct {
 	listCalls int
-	maxOut    int // advertised MaxOutputTokens; 0 = advertise none
-	sent      []*int
+	maxOut    int    // advertised MaxOutputTokens; 0 = advertise none
+	sent      []*int // one entry per chat request; nil = request carried no cap
 }
 
 func (p *maxOutputProbeProvider) ListModelsRequest(_ *schemas.BifrostContext, _ *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
@@ -4201,10 +4201,14 @@ func (p *maxOutputProbeProvider) ListAllModels(ctx *schemas.BifrostContext, req 
 }
 
 func (p *maxOutputProbeProvider) ChatCompletionRequest(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	// Record the request's cap unconditionally: a nil entry means the request
+	// carried no MaxCompletionTokens, which is distinct from "no request".
+	var sent *int
 	if req.Params != nil && req.Params.MaxCompletionTokens != nil {
 		v := *req.Params.MaxCompletionTokens
-		p.sent = append(p.sent, &v)
+		sent = &v
 	}
+	p.sent = append(p.sent, sent)
 	content := "ok"
 	return &schemas.BifrostChatResponse{
 		Choices: []schemas.BifrostResponseChoice{{
@@ -4235,10 +4239,10 @@ func (p *maxOutputProbeProvider) ChatCompletionStreamRequest(ctx *schemas.Bifros
 	return ch, nil
 }
 
-// e1069: a model whose provider metadata reports MaxOutputTokens below the
-// 262144 default sizes the output reserve from that advertised value, while
-// the request carries no MaxCompletionTokens at all — the field is nil on the
-// wire so bifrost supplies the provider's model-aware default.
+// e1069/e1134: a model whose provider metadata reports MaxOutputTokens below
+// the 262144 default sizes the compaction reserve from that advertised value,
+// while the request carries no MaxCompletionTokens at all — the field is nil on
+// the wire so bifrost supplies the provider's model-aware default.
 func TestOutputReserve_UsesProviderReportedCap(t *testing.T) {
 	// Not t.Parallel(): asserts on the shared modelMaxOutputByKey cache.
 	modelMaxOutputByKey.Delete("openai:e1069-cap-model")
@@ -4255,7 +4259,8 @@ func TestOutputReserve_UsesProviderReportedCap(t *testing.T) {
 
 	_, err = sess.AskWithStreaming(context.Background(), "ping", nil)
 	require.NoError(t, err)
-	assert.Empty(t, prov.sent, "the request must not carry MaxCompletionTokens; nil delegates to the provider default")
+	require.Len(t, prov.sent, 1, "the request must have been recorded")
+	assert.Nil(t, prov.sent[0], "a tool-enabled request must carry NO MaxCompletionTokens")
 
 	// The provider-reported cap is shared and cached per provider:model: a
 	// second session must not re-probe for the cap.
@@ -4299,6 +4304,24 @@ func TestOutputReserve_FallbackChain(t *testing.T) {
 	callsAfterFirst := prov.listCalls
 	_ = sess.outputReserve()
 	assert.Equal(t, callsAfterFirst, prov.listCalls, "unanswered probe must not re-probe per keystroke")
+}
+
+// e1134: the no-tools path must also carry no MaxCompletionTokens.
+func TestOutputReserve_NoToolsRequestCarriesNoCap(t *testing.T) {
+	// Not t.Parallel(): asserts on the shared modelMaxOutputByKey cache.
+	modelMaxOutputByKey.Delete("openai:e1134-no-tools-model")
+
+	prov := &maxOutputProbeProvider{maxOut: 131_072}
+	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
+		Provider: "openai",
+		Model:    "e1134-no-tools-model",
+	}}, nil, nil, func(any) {}, "", "")
+	require.NoError(t, err)
+
+	_, err = sess.AskWithStreaming(context.Background(), "ping", nil)
+	require.NoError(t, err)
+	require.Len(t, prov.sent, 1, "the request must have been recorded")
+	assert.Nil(t, prov.sent[0], "a request without tools must carry NO MaxCompletionTokens")
 }
 
 // e1075 regression: an unsupported provider must never be probed at session
