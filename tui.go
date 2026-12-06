@@ -3095,6 +3095,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "completed":
 			if msg.Message != "" {
 				chat.AddMessage(fmt.Sprintf("  %s %s", checkPrefix, msg.Message))
+			} else if msg.Elapsed > 0 {
+				name := strings.ToUpper(msg.StepName[:1]) + msg.StepName[1:]
+				chat.AddMessage(fmt.Sprintf("  ⏱️ %s: %s", name, msg.Elapsed))
 			} else {
 				chat.AddMessage(fmt.Sprintf("  Completed: %s of %s", msg.StepName, msg.RitualName))
 			}

@@ -91,6 +91,8 @@ type RitualStepMsg struct {
 	Status      string `msgpack:"status,omitempty"`
 	Message     string `msgpack:"message,omitempty"`
 	QueueLen    int    `msgpack:"queue_len,omitempty"` // number of rituals waiting (including this one), when Status=="queued"
+	// Elapsed is the step's run time, set on a step's "completed".
+	Elapsed time.Duration `msgpack:"elapsed,omitempty"`
 	// WaitOn names what a queued ritual is waiting for: "" (another ritual of
 	// the same edict) or "the blessed branch". It keeps the blessed-branch
 	// wait from rendering as "waiting for another ritual to finish", which
@@ -843,6 +845,9 @@ type RitualExecution struct {
 	def        *RitualDef
 	stepStates []RitualStepState
 	notify     internal.NotifyFunc
+	// stepStartedAt is when the current step's "started" was sent; it sets
+	// the Elapsed of that step's "completed".
+	stepStartedAt time.Time
 
 	// runner and repoInfo are this execution's own shell runner and the
 	// repoInfo it has been re-targeted with (worktree isolation). They are
@@ -1384,6 +1389,7 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 				StepName:  step.Name,
 				StepIndex: exec.CurrentStep,
 				Status:    "completed",
+				Elapsed:   time.Since(exec.stepStartedAt).Round(time.Millisecond),
 			})
 		}
 		// Emit step_completed Tian event
@@ -1583,6 +1589,7 @@ func (r *RitualRunner) executeStep(ctx context.Context, exec *RitualExecution, s
 		"step", step.Name,
 		"minister", step.Minister)
 
+	exec.stepStartedAt = time.Now()
 	exec.Notify(RitualStepMsg{
 		StepName:   step.Name,
 		MinisterID: step.Minister,
