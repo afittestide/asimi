@@ -299,8 +299,13 @@ func (rg *RitualGuard) PublishEvent(key storage.EdictKey, eventType storage.Cour
 
 // ritualChannelID returns the streaming channel ID for a ritual's edict.
 // All edicts use the "e<N>" convention matching commit message suffixes,
-// including edict 1 (court infrastructure), which uses "e1".
+// including edict 1 (court infrastructure), which uses "e1". An unattributable
+// edict names nothing, so its channel is named rather than numbered — a bare
+// e4294967295 would masquerade as a real edict.
 func ritualChannelID(edictID uint) string {
+	if edictID == storage.EdictIDUnattributable {
+		return storage.EdictIDLabel(edictID)
+	}
 	return fmt.Sprintf("e%d", edictID)
 }
 
@@ -402,6 +407,12 @@ func (rg *RitualGuard) ritualRunningFor(edictID uint) bool {
 // zhengming during recovery) cannot stall the event loop. Rituals of the same
 // edict are serialized via that edict's lock; different edicts run concurrently.
 func (rg *RitualGuard) startRitual(ritualName string, key storage.EdictKey, inputs map[string]string) {
+	if key.ID == storage.EdictIDUnattributable {
+		// One early return so no future caller — live dispatch included — can
+		// mint a phantom ritual on an unattributable event.
+		rg.logger.Warn("refusing ritual for unattributable edict", "ritual", ritualName)
+		return
+	}
 	go func() {
 		lock := rg.edictRitualLock(key.ID)
 		// Acquire the lock. If held, another ritual of this edict is live, so
@@ -1055,8 +1066,26 @@ func (rg *RitualGuard) DrainUnprocessedEvents() []DrainedEvent {
 
 	rg.logger.Info("draining unprocessed events", "count", len(events), "from_id", lastEventID)
 	var drained []DrainedEvent
+	skipped := 0
 	for _, event := range events {
 		t := event.EventType
+		// An unattributable legacy row names no edict. Dispatching it would
+		// mint rituals on a phantom edict and open channel e<marker> — the
+		// accidental protection (the read failed, so nothing dispatched) is
+		// gone now that such rows hydrate. Skip before constructing the key,
+		// but still report the row and advance the checkpoint.
+		if event.EdictID == storage.EdictIDUnattributable {
+			skipped++
+			drained = append(drained, DrainedEvent{
+				EventType: t,
+				EdictKey:  storage.EdictKey{ID: event.EdictID, Username: event.Username, Project: event.Project},
+				Payload:   map[string]interface{}(event.Payload),
+			})
+			if err := rg.SaveCheckpoint(event.ID); err != nil {
+				rg.logger.Warn("drain: failed to save checkpoint", "error", err)
+			}
+			continue
+		}
 		key := storage.EdictKey{ID: event.EdictID, Username: event.Username, Project: event.Project}
 		rg.DispatchEvent(Event{
 			Type:     t,
@@ -1071,6 +1100,9 @@ func (rg *RitualGuard) DrainUnprocessedEvents() []DrainedEvent {
 		if err := rg.SaveCheckpoint(event.ID); err != nil {
 			rg.logger.Warn("drain: failed to save checkpoint", "error", err)
 		}
+	}
+	if skipped > 0 {
+		rg.logger.Warn("drain: skipped unattributable events", "count", skipped)
 	}
 	return drained
 }

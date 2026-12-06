@@ -931,9 +931,10 @@ func (e *RitualExecution) EdictKey() storage.EdictKey {
 
 // ChannelID returns the streaming channel ID for this ritual's edict.
 // All edicts use the "e<N>" convention matching commit message suffixes,
-// including edict 1 (court infrastructure), which uses "e1".
+// including edict 1 (court infrastructure), which uses "e1". An unattributable
+// edict has no number to name, so it renders through the single label helper.
 func (e *RitualExecution) ChannelID() string {
-	return fmt.Sprintf("e%d", e.EdictID)
+	return ritualChannelID(e.EdictID)
 }
 
 // Notify sends a ritual step message, pre-filling common fields from e.

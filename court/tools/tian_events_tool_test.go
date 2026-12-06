@@ -1057,3 +1057,42 @@ func TestTianLedgerTool_DBError(t *testing.T) {
 		t.Fatal("expected a DB failure to surface as an error, got nil")
 	}
 }
+
+// TestTianLedgerTool_RendersSentinelAsUnattributed: the marker must be named in
+// the human-facing table, never shown as a bare 4294967295. The structured
+// field keeps the raw uint (e1153).
+func TestTianLedgerTool_RendersSentinelAsUnattributed(t *testing.T) {
+	db := setupTianEventsTestDB(t)
+	seedTianEvent(t, db, storage.EdictIDUnattributable, "step_started", storage.JSON{})
+	seedTianEvent(t, db, 42, "step_started", storage.JSON{})
+
+	tool := TianLedgerTool{Ctx: ToolContext{DB: db, Username: "testuser", Project: "testproject"}}
+	result, err := tool.Call(context.Background(), `{}`)
+	if err != nil {
+		t.Fatalf("Call failed: %v", err)
+	}
+	var env tianLedgerEnvelope
+	if err := json.Unmarshal([]byte(result), &env); err != nil {
+		t.Fatalf("result is not a JSON object envelope: %v", err)
+	}
+	labels := map[string]bool{}
+	raw := map[uint]bool{}
+	for _, row := range env.Rows {
+		labels[row[0]] = true
+	}
+	for _, ev := range env.Events {
+		raw[ev.EdictID] = true
+	}
+	if !labels["unattributed"] {
+		t.Errorf("rows = %v, want the marker rendered as \"unattributed\"", labels)
+	}
+	if labels["4294967295"] {
+		t.Errorf("rows = %v, want no bare marker literal", labels)
+	}
+	if !labels["42"] {
+		t.Errorf("rows = %v, want a real edict rendered by number", labels)
+	}
+	if !raw[storage.EdictIDUnattributable] {
+		t.Errorf("structured EdictID field must keep the raw marker value")
+	}
+}

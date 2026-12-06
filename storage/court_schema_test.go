@@ -1,7 +1,12 @@
 package storage
 
 import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -901,3 +906,353 @@ func TestBackfillZhengmingKind(t *testing.T) {
 		t.Fatalf("second backfill: %v", err)
 	}
 }
+
+// legacyTextEdictIDs are the shapes the live database holds as text (see
+// heaven/runs/local-20261206-11:14:48.out): an empty value, a status word, a
+// ritual name, a minister name, and a mnemonic timestamp.
+var legacyTextEdictIDs = []string{"", "pending", "wakeup", "confucius", "edict-1701234567890123456"}
+
+// seedTextEdictID inserts a row with a TEXT edict_id directly (flat SQL — a
+// typed Create would fail, which is the defect under repair).
+func seedTextEdictID(t *testing.T, db *gorm.DB, table, idCol, id, value string) {
+	t.Helper()
+	var err error
+	switch table {
+	case "zhengming_requests":
+		err = db.Exec(`INSERT INTO zhengming_requests (request_id, edict_id, username, project, status, question, kind)
+			VALUES (?, ?, 'ruler', 'proj', 'answered', ?, '')`, id, value, []byte(`[]`)).Error
+	case "tian_events":
+		err = db.Exec(`INSERT INTO tian_events (edict_id, username, project, event_type, payload)
+			VALUES (?, 'ruler', 'proj', 'step_started', '{}')`, value).Error
+	default:
+		t.Fatalf("seedTextEdictID: unknown table %s", table)
+	}
+	if err != nil {
+		t.Fatalf("seed %s.%s = %q: %v", table, idCol, value, err)
+	}
+}
+
+// TestPostGormMigrate_HealsTextEdictID is the boot-repair regression (case 1):
+// PostGormMigrate must complete against text edict_id values, every such row
+// must hold the sentinel, and the audit must have listed each distinct original
+// value with its count.
+func TestPostGormMigrate_HealsTextEdictID(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+
+	for i, v := range legacyTextEdictIDs {
+		seedTextEdictID(t, db, "zhengming_requests", "request_id", "legacy-text-"+itoa(i), v)
+		seedTextEdictID(t, db, "tian_events", "edict_id", "", v)
+	}
+	// Integer owners must be untouched.
+	seedTextEdictID(t, db, "zhengming_requests", "request_id", "owner-42", "42")
+
+	// The audit is logged, not returned; observe it through the log handler.
+	h := &captureHandler{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(h))
+	defer slog.SetDefault(prev)
+
+	if err := PostGormMigrate(db, "ruler"); err != nil {
+		t.Fatalf("PostGormMigrate must not abort on legacy text edict_id: %v", err)
+	}
+
+	// Every repaired row holds the sentinel; the integer owner is untouched.
+	var bad int64
+	if err := db.Raw(`SELECT COUNT(*) FROM zhengming_requests WHERE request_id LIKE 'legacy-text-%' AND edict_id != ?`,
+		EdictIDUnattributable).Scan(&bad).Error; err != nil {
+		t.Fatalf("count zhengming: %v", err)
+	}
+	if bad != 0 {
+		t.Errorf("%d zhengming row(s) not normalized to the sentinel", bad)
+	}
+	var owner uint
+	if err := db.Raw(`SELECT edict_id FROM zhengming_requests WHERE request_id = 'owner-42'`).Scan(&owner).Error; err != nil {
+		t.Fatalf("read owner: %v", err)
+	}
+	if owner != 42 {
+		t.Errorf("integer owner changed to %d, want 42", owner)
+	}
+	// The sentinel is an integer at rest, so a re-run is a no-op.
+	var textLeft int64
+	if err := db.Raw(`SELECT COUNT(*) FROM tian_events WHERE typeof(edict_id) <> 'integer'`).Scan(&textLeft).Error; err != nil {
+		t.Fatalf("count tian_events: %v", err)
+	}
+	if textLeft != 0 {
+		t.Errorf("%d tian_events row(s) still rest as text", textLeft)
+	}
+
+	// The audit named each distinct original value, and covers every repaired
+	// row: the sentinel count equals the logged total per table.
+	audited := map[string]int64{}
+	for _, rec := range h.records {
+		if rec.message != "unattributable legacy edict_id" {
+			continue
+		}
+		table, value, count := "", "", int64(0)
+		for i := 0; i+1 < len(rec.attrs); i += 2 {
+			switch rec.attrs[i] {
+			case "table":
+				table, _ = rec.attrs[i+1].(string)
+			case "original":
+				value, _ = rec.attrs[i+1].(string)
+			case "count":
+				count, _ = rec.attrs[i+1].(int64)
+			}
+		}
+		audited[table+"\x00"+value] = count
+	}
+	for _, table := range []string{"zhengming_requests", "tian_events"} {
+		var logged int64
+		for k, v := range audited {
+			if strings.HasPrefix(k, table+"\x00") {
+				logged += v
+			}
+		}
+		var sentinels int64
+		if err := db.Raw(fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE edict_id = ?`, table),
+			EdictIDUnattributable).Scan(&sentinels).Error; err != nil {
+			t.Fatalf("count sentinels in %s: %v", table, err)
+		}
+		if logged != sentinels {
+			t.Errorf("%s: audit logged %d row(s), %d row(s) hold the sentinel", table, logged, sentinels)
+		}
+	}
+	for _, v := range legacyTextEdictIDs {
+		if _, ok := audited["tian_events\x00"+v]; !ok {
+			t.Errorf("audit did not list original value %q", v)
+		}
+	}
+
+	// Idempotence: the marker's typeof is integer, so a re-run affects 0 rows.
+	if err := normalizeUnattributableEdictIDs(db); err != nil {
+		t.Fatalf("re-run: %v", err)
+	}
+}
+
+// TestPostGormMigrate_RepairedRowsReadBack is case 2, the criterion whose
+// absence let an unreadable encoding (-1, NULL) pass: the repaired rows must
+// scan into their declared uint readers with no error.
+func TestPostGormMigrate_RepairedRowsReadBack(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+	for i, v := range legacyTextEdictIDs {
+		seedTextEdictID(t, db, "zhengming_requests", "request_id", "legacy-text-"+itoa(i), v)
+		seedTextEdictID(t, db, "tian_events", "edict_id", "", v)
+	}
+	if err := PostGormMigrate(db, "ruler"); err != nil {
+		t.Fatalf("PostGormMigrate: %v", err)
+	}
+
+	var events []TianEvent
+	if err := db.Find(&events).Error; err != nil {
+		t.Fatalf("[]TianEvent read over repaired rows must not error: %v", err)
+	}
+	if len(events) != len(legacyTextEdictIDs) {
+		t.Errorf("read %d events, want %d", len(events), len(legacyTextEdictIDs))
+	}
+	var zs []Zhengming
+	if err := db.Find(&zs).Error; err != nil {
+		t.Fatalf("[]Zhengming read over repaired rows must not error: %v", err)
+	}
+	if len(zs) != len(legacyTextEdictIDs) {
+		t.Errorf("read %d zhengming rows, want %d", len(zs), len(legacyTextEdictIDs))
+	}
+	for _, ev := range events {
+		if ev.EdictID != EdictIDUnattributable {
+			t.Errorf("event edict_id = %d, want the sentinel", ev.EdictID)
+		}
+		if got := EdictIDLabel(ev.EdictID); got != "unattributed" {
+			t.Errorf("EdictIDLabel(%d) = %q, want \"unattributed\"", ev.EdictID, got)
+		}
+	}
+}
+
+// TestNormalizeUnattributableEdictIDs_Idempotent covers case 3: a re-run is a
+// no-op and no integer owner or live zhengming row is touched.
+func TestNormalizeUnattributableEdictIDs_Idempotent(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+	seedTextEdictID(t, db, "zhengming_requests", "request_id", "legacy-text", "wakeup")
+	if err := db.Exec(`INSERT INTO zhengming_requests (request_id, edict_id, username, project, status, question, kind)
+		VALUES ('pending-live', 7, 'ruler', 'proj', 'pending', ?, '')`, []byte(`[]`)).Error; err != nil {
+		t.Fatalf("seed live row: %v", err)
+	}
+	if err := normalizeUnattributableEdictIDs(db); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	var pending uint
+	if err := db.Raw(`SELECT edict_id FROM zhengming_requests WHERE request_id = 'pending-live'`).Scan(&pending).Error; err != nil {
+		t.Fatalf("read live row: %v", err)
+	}
+	if pending != 7 {
+		t.Errorf("live row edict_id = %d, want 7", pending)
+	}
+
+	// Second run: the audit finds nothing and the UPDATE affects 0 rows.
+	h := &captureHandler{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(h))
+	defer slog.SetDefault(prev)
+	if err := normalizeUnattributableEdictIDs(db); err != nil {
+		t.Fatalf("second normalize: %v", err)
+	}
+	if len(h.records) != 0 {
+		t.Errorf("re-run logged %d record(s), want 0 (idempotent no-op)", len(h.records))
+	}
+}
+
+// TestBackfillZhengmingKind_CoercesSentinel covers case 4 (D1): a row whose
+// edict_id normalizes to the sentinel must never be reclassified as an edict
+// replacement — that would silently mint a second edict.
+func TestBackfillZhengmingKind_CoercesSentinel(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+	// Seeded as text, so the row is repaired by the migration first.
+	if err := db.Exec(`INSERT INTO zhengming_requests (request_id, edict_id, username, project, status, question, kind)
+		VALUES ('legacy-approve', 'wakeup', 'ruler', 'proj', 'pending', ?, '')`,
+		[]byte(`[{"text":"Approve edict?","options":["Approve edict","Reject"]}]`)).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := PostGormMigrate(db, "ruler"); err != nil {
+		t.Fatalf("PostGormMigrate: %v", err)
+	}
+	var got Zhengming
+	if err := db.First(&got, "request_id = ?", "legacy-approve").Error; err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if got.EdictID != EdictIDUnattributable {
+		t.Fatalf("edict_id = %d, want the sentinel", got.EdictID)
+	}
+	if got.Kind == ZhengmingKindEdictReplacement {
+		t.Errorf("kind = %q: coercion minted an edict replacement (D1)", got.Kind)
+	}
+	if got.Kind != ZhengmingKindEdictSuggestion {
+		t.Errorf("kind = %q, want %q", got.Kind, ZhengmingKindEdictSuggestion)
+	}
+
+	// The tolerant read is defensive too: only an INTEGER is an owner, so the
+	// sentinel, text and NULL all coerce to 0 and cannot mint a second edict.
+	// (No text is ever parsed back into an owner — that is the edict's ruling.)
+	coerce := func(v any) int64 {
+		var l legacyEdictID
+		if err := l.Scan(v); err != nil {
+			t.Fatalf("tolerant scan of %v errored: %v", v, err)
+		}
+		return l.owner
+	}
+	if got := coerce(int64(EdictIDUnattributable)); got != 0 {
+		t.Errorf("sentinel coerced to owner %d, want 0", got)
+	}
+	if got := coerce(nil); got != 0 {
+		t.Errorf("NULL coerced to owner %d, want 0", got)
+	}
+	if got := coerce("42"); got != 0 {
+		t.Errorf("text coerced to owner %d, want 0 (never parse text into an owner)", got)
+	}
+	if got := coerce(int64(42)); got != 42 {
+		t.Errorf("integer owner coerced to %d, want 42", got)
+	}
+
+	// Half 2 repairs the future: the migration's own typed read must not abort
+	// boot on a shape normalization has never seen.
+	if err := db.Exec(`INSERT INTO zhengming_requests (request_id, edict_id, username, project, status, question, kind)
+		VALUES ('future-junk', 'not-an-id', 'ruler', 'proj', 'pending', ?, '')`,
+		[]byte(`[{"text":"Approve edict?","options":["Approve edict","Reject"]}]`)).Error; err != nil {
+		t.Fatalf("seed future junk: %v", err)
+	}
+	if err := backfillZhengmingKind(db); err != nil {
+		t.Fatalf("backfillZhengmingKind must tolerate an unreadable shape: %v", err)
+	}
+	var future Zhengming
+	if err := db.Raw(`SELECT request_id, kind FROM zhengming_requests WHERE request_id = 'future-junk'`).Scan(&future).Error; err != nil {
+		t.Fatalf("read future junk: %v", err)
+	}
+	if future.Kind != ZhengmingKindEdictSuggestion {
+		t.Errorf("future-junk kind = %q, want %q", future.Kind, ZhengmingKindEdictSuggestion)
+	}
+}
+
+// TestJudgeVerdict_NullEdictIDTolerated covers case 5: a NULL edict_id is
+// readable, and such a row can neither block nor unblock a gate.
+func TestJudgeVerdict_NullEdictIDTolerated(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+	// NULL is not part of the contract; this asserts scan tolerance, not semantics.
+	if err := db.Exec(`INSERT INTO judge_verdicts (verdict_id, manifest_id, edict_id, username, project, test_suite, outcome, created_at)
+		VALUES ('null-manifest', 'm1', NULL, 'ruler', 'proj', 'manifest', 'failed', datetime('now'))`).Error; err != nil {
+		t.Fatalf("seed manifest-scoped NULL verdict: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO judge_verdicts (verdict_id, manifest_id, edict_id, username, project, test_suite, outcome, created_at)
+		VALUES ('null-edict', '', NULL, 'ruler', 'proj', 'edict', 'failed', datetime('now'))`).Error; err != nil {
+		t.Fatalf("seed edict-level NULL verdict: %v", err)
+	}
+
+	// Both scan-tolerant reads return rather than erroring on NULL.
+	var vs []JudgeVerdict
+	if err := db.Where("username = ? AND project = ?", "ruler", "proj").Find(&vs).Error; err != nil {
+		t.Fatalf("[]JudgeVerdict read over NULL edict_id must not error: %v", err)
+	}
+	if len(vs) != 2 {
+		t.Errorf("read %d verdicts, want 2", len(vs))
+	}
+
+	// The edict-level gate compares against a positive edict id; `NULL = 0` is
+	// UNKNOWN, so a NULL row is neither selected nor able to unblock.
+	var blocking []JudgeVerdict
+	if err := db.Raw(`
+		SELECT * FROM judge_verdicts jv
+		WHERE jv.manifest_id = '' AND jv.test_suite = 'edict'
+		  AND jv.edict_id = ? AND jv.username = ? AND jv.project = ?
+		  AND jv.outcome = ?`, 0, "ruler", "proj", VerdictFailed).Scan(&blocking).Error; err != nil {
+		t.Fatalf("edict-level gate query: %v", err)
+	}
+	if len(blocking) != 0 {
+		t.Errorf("a NULL edict_id row became gate-relevant (%d rows)", len(blocking))
+	}
+
+	// The manifest-scoped gate joins forge_manifests and never reads jv.edict_id;
+	// with no manifest seeded it is inert, and it must still return, not error.
+	var joined []JudgeVerdict
+	if err := db.Raw(`
+		SELECT jv.* FROM judge_verdicts jv
+		JOIN forge_manifests fm ON fm.manifest_id = jv.manifest_id
+		WHERE fm.edict_id = ? AND fm.username = ? AND fm.project = ?`,
+		1, "ruler", "proj").Scan(&joined).Error; err != nil {
+		t.Fatalf("manifest-scoped gate query: %v", err)
+	}
+
+	// Leave judge_verdicts alone: no NULL was normalized and no new NULL minted.
+	var nulls int64
+	if err := db.Raw(`SELECT COUNT(*) FROM judge_verdicts WHERE edict_id IS NULL`).Scan(&nulls).Error; err != nil {
+		t.Fatalf("count NULLs: %v", err)
+	}
+	if nulls != 2 {
+		t.Errorf("%d NULL edict_id rows, want 2 untouched", nulls)
+	}
+}
+
+// captureHandler records log records so a test can observe the repair audit.
+type captureHandler struct {
+	mu      sync.Mutex
+	records []capturedRecord
+}
+
+type capturedRecord struct {
+	message string
+	attrs   []any
+}
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	rec := capturedRecord{message: r.Message}
+	r.Attrs(func(a slog.Attr) bool {
+		rec.attrs = append(rec.attrs, a.Key, a.Value.Any())
+		return true
+	})
+	h.mu.Lock()
+	h.records = append(h.records, rec)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+
+func itoa(i int) string { return strconv.Itoa(i) }

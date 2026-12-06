@@ -3205,3 +3205,133 @@ func TestMatchingRituals_WebhookFlatTriggers(t *testing.T) {
 	})
 	require.Empty(t, names, "push must match no ritual")
 }
+
+// TestDrainUnprocessedEvents_NoPhantomRitual is case 6 (e1153). Once legacy
+// rows hydrate, they are no longer accidentally inert: an unattributable event
+// carrying a ritual-triggering type would mint a ritual on a phantom edict. The
+// drain must skip it before constructing the EdictKey, report it for audit,
+// dispatch nothing, and still advance the checkpoint.
+func TestDrainUnprocessedEvents_NoPhantomRitual(t *testing.T) {
+	db := setupEventTestDB(t)
+	s := newTestCourt(t, db)
+	rg := s.ritualGuard
+
+	ritual := &RitualDef{
+		Name: "phantom-probe",
+		Triggers: []RitualTrigger{
+			{Event: string(storage.EventStepCompleted)},
+			{Event: string(storage.EventRitualEnacted)},
+		},
+		Steps: []RitualStep{{Name: "work", Minister: "forge", Task: "do work"}},
+	}
+	if err := rg.ritualRegistry.Register(ritual); err != nil {
+		t.Fatalf("register ritual: %v", err)
+	}
+	rg.recoveryComplete = true
+
+	// A junk row with a ritual-triggering type, a real owner's row, and an
+	// EventRitualEnacted junk row (that branch returns before the
+	// recoveryComplete gate, so only the drain-level guard covers it).
+	junkStep := storage.TianEvent{EdictID: storage.EdictIDUnattributable,
+		Username: "testuser", Project: "testproject", EventType: storage.EventStepCompleted,
+		Payload: storage.JSON{"i": 0}}
+	realStep := storage.TianEvent{EdictID: 99,
+		Username: "testuser", Project: "testproject", EventType: storage.EventEdictCreated,
+		Payload: storage.JSON{"i": 1}}
+	junkEnacted := storage.TianEvent{EdictID: storage.EdictIDUnattributable,
+		Username: "testuser", Project: "testproject", EventType: storage.EventRitualEnacted,
+		Payload: storage.JSON{"ritual_name": "phantom-probe"}}
+	for _, ev := range []*storage.TianEvent{&junkStep, &realStep, &junkEnacted} {
+		if err := db.Create(ev).Error; err != nil {
+			t.Fatalf("seed event: %v", err)
+		}
+	}
+
+	// The repaired rows scan back through the typed reader with no error.
+	events, err := rg.GetEventsFrom(0, 0, "testuser", "testproject")
+	if err != nil {
+		t.Fatalf("GetEventsFrom over repaired rows must not error: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("GetEventsFrom returned %d event(s), want the full set of 3", len(events))
+	}
+
+	var dispatched []Event
+	var mu sync.Mutex
+	rg.Subscribe(storage.EventEdictCreated, func(e Event) {
+		mu.Lock()
+		dispatched = append(dispatched, e)
+		mu.Unlock()
+	})
+	rg.Subscribe(storage.EventRitualEnacted, func(e Event) {
+		mu.Lock()
+		dispatched = append(dispatched, e)
+		mu.Unlock()
+	})
+
+	drained := rg.DrainUnprocessedEvents()
+	time.Sleep(50 * time.Millisecond)
+
+	// The skipped rows are still reported for audit, alongside the dispatched one.
+	if len(drained) != 3 {
+		t.Fatalf("drained %d event(s), want 3 (skips stay for audit)", len(drained))
+	}
+	skipped := 0
+	for _, d := range drained {
+		if d.EdictKey.ID == storage.EdictIDUnattributable {
+			skipped++
+		}
+	}
+	if skipped != 2 {
+		t.Errorf("reported %d unattributable event(s), want 2", skipped)
+	}
+
+	// No sentinel event reached dispatch — including the EventRitualEnacted one.
+	mu.Lock()
+	for _, e := range dispatched {
+		if e.EdictKey.ID == storage.EdictIDUnattributable {
+			t.Errorf("%s dispatched for an unattributable edict", e.Type)
+		}
+	}
+	n := len(dispatched)
+	mu.Unlock()
+	if n != 1 {
+		t.Errorf("dispatched %d event(s), want 1 (only the real owner's)", n)
+	}
+
+	// No ritual execution row was created, and nothing opened an
+	// e<marker>-shaped channel.
+	var execs int64
+	db.Model(&RitualExecution{}).Count(&execs)
+	if execs != 0 {
+		t.Errorf("%d ritual execution row(s) created for unattributable events", execs)
+	}
+
+	// The checkpoint still advances past every drained row, so the replay
+	// does not repeat.
+	lastID, err := rg.GetLastAcknowledgedEvent()
+	if err != nil {
+		t.Fatalf("read checkpoint: %v", err)
+	}
+	if lastID != junkEnacted.ID {
+		t.Errorf("checkpoint at %d, want %d", lastID, junkEnacted.ID)
+	}
+
+	// The guard also holds for a live caller: startRitual refuses the sentinel
+	// outright, so no path can mint a phantom ritual.
+	rg.startRitual("phantom-probe", storage.EdictKey{ID: storage.EdictIDUnattributable,
+		Username: "testuser", Project: "testproject"}, nil)
+	time.Sleep(20 * time.Millisecond)
+	db.Model(&RitualExecution{}).Count(&execs)
+	if execs != 0 {
+		t.Errorf("startRitual created %d execution row(s) for the sentinel", execs)
+	}
+
+	// The ritual channel for the marker is named, never numbered.
+	if got := ritualChannelID(storage.EdictIDUnattributable); got != "unattributed" {
+		t.Errorf("ritualChannelID(marker) = %q, want \"unattributed\"", got)
+	}
+	if got := ritualChannelID(42); got != "e42" {
+		t.Errorf("ritualChannelID(42) = %q, want \"e42\"", got)
+	}
+}

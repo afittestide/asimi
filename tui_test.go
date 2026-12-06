@@ -9919,6 +9919,34 @@ func TestStreamStartMsg_ForClosedChannelIsIgnored(t *testing.T) {
 	assert.Nil(t, m.tabs.TabByTarget("e896"))
 }
 
+// TestEventsDrainedMsg_RendersSentinelAsUnattributed is the display half of
+// e1153: a drained event on an unattributable edict must be named, never shown
+// as a bare 4294967295. The structured EdictKey.ID keeps the raw value.
+func TestEventsDrainedMsg_RendersSentinelAsUnattributed(t *testing.T) {
+	model := newTestModel(t)
+	model.addTab(ritualTabLabel("e42"), "ritual", "e42", nil)
+	m := *model
+
+	newModel, _ := m.Update(court.EventsDrainedMsg{ChannelID: "e42", Events: []court.DrainedEvent{
+		{EventType: storage.EventStepStarted, EdictKey: storage.EdictKey{ID: storage.EdictIDUnattributable,
+			Username: "ruler", Project: "proj"}},
+		{EventType: storage.EventStepStarted, EdictKey: storage.EdictKey{ID: 42,
+			Username: "ruler", Project: "proj"}},
+	}})
+	m = newModel.(TUIModel)
+
+	chat := m.tabs.ChatByTab("e42")
+	require.Len(t, chat.Messages, 3) // header + one line per event
+	var lines []string
+	for _, msg := range chat.Messages {
+		lines = append(lines, msg.Content)
+	}
+	joined := strings.Join(lines, "\n")
+	assert.Contains(t, joined, "[edict:unattributed]")
+	assert.Contains(t, joined, "[edict:42]")
+	assert.NotContains(t, joined, "4294967295", "the marker must never be rendered as a bare literal")
+}
+
 // TestStreamChunkMsg_NoChannelStillRendersOnActiveTab preserves the legacy path:
 // a chunk with an empty channel is not from a session with a tab and keeps
 // routing to the active tab, exactly as before this edict.

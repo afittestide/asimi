@@ -3320,7 +3320,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, ev := range msg.Events {
 			detail := fmt.Sprintf("%s  %s", systemPrefix, ev.EventType)
 			if ev.EdictKey.ID != 0 {
-				detail += fmt.Sprintf(" [edict:%d]", ev.EdictKey.ID)
+				detail += fmt.Sprintf(" [edict:%s]", storage.EdictIDLabel(ev.EdictKey.ID))
 			}
 			chat.AddMessage(detail)
 		}

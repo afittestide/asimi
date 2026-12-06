@@ -20,6 +20,9 @@ type RitualEntry struct {
 }
 
 // EventEntry represents a single event from the tian_events ledger.
+// EdictID carries the RAW value over msgpack — keep it uint, never retype it to
+// string. Rendering (including storage.EdictIDUnattributable as "unattributed")
+// happens at the display site through storage.EdictIDLabel.
 type EventEntry struct {
 	Time      time.Time `msgpack:"time"`
 	EventType string    `msgpack:"event_type"`
@@ -82,14 +85,6 @@ func (s *Court) TakeSnapshot() Snapshot {
 						entry.StepName = def.Steps[ex.CurrentStep].Name
 					}
 				}
-				// Try to get step name from step states in DB
-				/* TODO: why do we need this?
-				var stepState RitualStepState
-				if err := s.db.Where("execution_id = ? AND step_index = ?", ex.ID, ex.CurrentStep).
-					First(&stepState).Error; err == nil && stepState.Name != "" {
-					entry.StepName = stepState.Name
-				}
-				*/
 				snap.Rituals = append(snap.Rituals, entry)
 			}
 			// Sort: active rituals first, then by age descending (most recent first)
