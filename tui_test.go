@@ -2334,6 +2334,7 @@ func TestRitualStepMsg_CompletedWithoutMessage(t *testing.T) {
 		TotalSteps: 3,
 		Status:     "completed",
 		Message:    "",
+		Elapsed:    1500 * time.Millisecond,
 	}
 	newModel, _ = startedModel.handleCustomMessages(completedMsg)
 	updatedModel, ok := newModel.(TUIModel)
@@ -2346,7 +2347,7 @@ func TestRitualStepMsg_CompletedWithoutMessage(t *testing.T) {
 
 	// The last message should contain the step name and its run time
 	lastMsg := chancellorChatAfter.Messages[len(chancellorChatAfter.Messages)-1]
-	assert.Regexp(t, `⏱️ Check-sandbox: (\d+h)?(\d+m)?\d+(\.\d+)?(ms|µs|s)`, lastMsg.Content)
+	assert.Equal(t, "  ⏱️ Check-sandbox: 1.5s", lastMsg.Content)
 }
 
 // TestSessionResume_ResetsHistoryState tests that resuming a session resets history state
