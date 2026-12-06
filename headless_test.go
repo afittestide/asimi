@@ -656,6 +656,7 @@ func TestHeadlessSink_HandsoffZhengmingJoinsAnswers(t *testing.T) {
 		Username:   config.OSUsername(),
 		Project:    cfg.Project,
 		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
 		Questions: storage.ZhengmingQuestions{
 			{Text: "Q1?", Options: []string{"A", "B"}},
 			{Text: "Q2?", Options: []string{"X", "Y"}},
@@ -670,6 +671,7 @@ func TestHeadlessSink_HandsoffZhengmingJoinsAnswers(t *testing.T) {
 	sink.handle(court.ZhengmingPendingMsg{
 		RequestID:  "headless-auto-1",
 		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
 		Questions: storage.ZhengmingQuestions{
 			{Text: "Q1?", Options: []string{"A", "B"}},
 			{Text: "Q2?", Options: []string{"X", "Y"}},
@@ -701,6 +703,7 @@ func TestHeadlessSink_HandsoffZhengmingSingleAnswer(t *testing.T) {
 		Username:   config.OSUsername(),
 		Project:    cfg.Project,
 		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
 		Questions: storage.ZhengmingQuestions{
 			{Text: "Which approach?", Options: []string{"Option A", "Option B"}},
 		},
@@ -714,6 +717,7 @@ func TestHeadlessSink_HandsoffZhengmingSingleAnswer(t *testing.T) {
 	sink.handle(court.ZhengmingPendingMsg{
 		RequestID:  "headless-auto-single",
 		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
 		Questions: storage.ZhengmingQuestions{
 			{Text: "Which approach?", Options: []string{"Option A", "Option B"}},
 		},
@@ -740,6 +744,7 @@ func TestHeadlessSink_StreamDoneWithPendingSuggestion_DoesNotFinish(t *testing.T
 		RequestID:  "req-suggest",
 		MinisterID: "secretary",
 		EdictKey:   storage.EdictKey{ID: 0},
+		Kind:       storage.ZhengmingKindEdictSuggestion,
 		Questions: storage.ZhengmingQuestions{
 			{Text: "Fix the suggest_edict flow", Summary: "Fix suggest_edict flow", Options: []string{tools.AnswerApproveEdict, tools.AnswerReject}},
 		},
@@ -792,6 +797,7 @@ func TestHeadlessSink_SuggestedEdictPrints(t *testing.T) {
 		RequestID:  "req-suggest-print",
 		MinisterID: "secretary",
 		EdictKey:   storage.EdictKey{ID: 0},
+		Kind:       storage.ZhengmingKindEdictSuggestion,
 		Questions: storage.ZhengmingQuestions{
 			{Text: "Add a login page and wire it to the auth service", Summary: "Add login page", Options: []string{tools.AnswerApproveEdict, tools.AnswerReject}},
 		},
@@ -816,11 +822,13 @@ func TestHeadlessSink_SuggestedEdictPrints(t *testing.T) {
 	assert.NotContains(t, out.String(), "📜 Suggested New Edict")
 }
 
-// TestHeadlessSink_EditorRequest_HandsoffAutoApproves verifies that the
-// headless sink handles tools.EditorRequest by auto-approving the content
-// unchanged. In handsoff mode, it must NOT print the document. Without this
-// handler, the edict-suggestion editor review blocks forever on ResultChan.
-func TestHeadlessSink_EditorRequest_HandsoffAutoApproves(t *testing.T) {
+// TestHeadlessSink_EditorRequest_HandsoffReportsUnchangedAfterPrinting
+// verifies that the headless sink handles tools.EditorRequest by reporting the
+// content unchanged, but ONLY after printing it in full (R8, e1138): "unchanged"
+// must never be answered for content the user was not shown, even under
+// handsoff. Without this handler, the edict-suggestion editor review blocks
+// forever on ResultChan.
+func TestHeadlessSink_EditorRequest_HandsoffReportsUnchangedAfterPrinting(t *testing.T) {
 	sink := newHeadlessSink(nil)
 	sink.handsoff = true
 	var out strings.Builder
@@ -835,14 +843,15 @@ func TestHeadlessSink_EditorRequest_HandsoffAutoApproves(t *testing.T) {
 
 	select {
 	case res := <-resultChan:
-		assert.Equal(t, tools.EditorUnchanged, res.Outcome, "handsoff must report the content reviewed unchanged")
+		assert.Equal(t, tools.EditorUnchanged, res.Outcome, "headless must report the content reviewed unchanged")
 		assert.Equal(t, "large document content >500 chars...", res.Content, "content should be unchanged")
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for EditorResult — the review helper would hang")
 	}
 
-	// In handsoff mode the document is not printed to stdout.
-	assert.NotContains(t, out.String(), "Document for review")
+	// Even in handsoff mode the document is printed: unchanged is not consent.
+	assert.Contains(t, out.String(), "Document for review")
+	assert.Contains(t, out.String(), "large document content >500 chars...")
 }
 
 // TestHeadlessSink_EditorRequest_NonHandsoffPrints verifies that when NOT in
@@ -2218,4 +2227,195 @@ func TestHeadlessSink_MergeFailedIgnoresUnsealedEdict(t *testing.T) {
 		default:
 		}
 	}
+}
+
+// TestHeadlessSink_RefusesConsentGateUnderHandsoff is the acceptance test for
+// R4 (e1138): no automation may answer a Ruler consent gate, in any mode. The
+// headless-in-handsoff sink must refuse the intent gate loudly, leave it
+// pending, and never record an answer — the exact hole this requirement exists
+// to close.
+func TestHeadlessSink_RefusesConsentGateUnderHandsoff(t *testing.T) {
+	db := setupHeadlessCourtDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
+
+	req := storage.Zhengming{
+		RequestID:  "consent-gate",
+		EdictID:    77,
+		Username:   config.OSUsername(),
+		Project:    cfg.Project,
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+		Status:   storage.ZhengmingPending,
+		Priority: storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&req).Error)
+
+	sink := newHeadlessSink(s)
+	sink.handsoff = true
+	var out strings.Builder
+	sink.stdout = &out
+	var errOut strings.Builder
+	sink.stderr = &errOut
+
+	sink.handle(court.ZhengmingPendingMsg{
+		RequestID:  "consent-gate",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions:  req.Questions,
+	})
+
+	// The refusal is loud and names the gate.
+	assert.Contains(t, errOut.String(), "REFUSED", "the refusal must be loud, not silent")
+	assert.Contains(t, errOut.String(), "consent-gate")
+
+	// The gate stays pending: no answer was recorded.
+	var stored storage.Zhengming
+	require.NoError(t, db.First(&stored, "request_id = ?", "consent-gate").Error)
+	assert.Equal(t, storage.ZhengmingPending, stored.Status, "a consent gate must stay pending")
+	assert.Empty(t, stored.Answer, "no answer may be recorded for a consent gate")
+}
+
+// TestConsentGateUnreachableByEveryAutomaticPath is the broad acceptance test
+// for R4: for each automatic answer path, an intent-consent gate must not be
+// answerable. The headless sink is the only in-process automatic answerer; its
+// autoAnswerZhengming must reject the gate regardless of the option shape.
+//
+// A real Court is used on purpose: with a nil court the pre-existing
+// nil-guard returns before the kind is consulted, so a nil-court assertion is
+// vacuous and passes even when the consent guard is deleted.
+func TestConsentGateUnreachableByEveryAutomaticPath(t *testing.T) {
+	db := setupHeadlessCourtDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
+
+	req := storage.Zhengming{
+		RequestID:  "consent-via-option",
+		EdictID:    88,
+		Username:   config.OSUsername(),
+		Project:    cfg.Project,
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+		Status:   storage.ZhengmingPending,
+		Priority: storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&req).Error)
+
+	// Bypass the handler-level guard and call the auto-answerer directly: the
+	// guard must also live in the answerer, because that is the function every
+	// future automatic caller reaches for.
+	sink := newHeadlessSink(s)
+	var out strings.Builder
+	sink.stdout = &out
+	sink.stderr = &out // refuseConsentGate reports on stderr
+	sink.autoAnswerZhengming(court.ZhengmingPendingMsg{
+		RequestID:  "consent-via-option",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions:  req.Questions,
+	})
+
+	// Give any (wrongly) spawned goroutine a chance to write the answer.
+	require.Never(t, func() bool {
+		var stored storage.Zhengming
+		if err := db.First(&stored, "request_id = ?", "consent-via-option").Error; err != nil {
+			return false
+		}
+		return stored.Status != storage.ZhengmingPending
+	}, 300*time.Millisecond, 20*time.Millisecond,
+		"automation must not answer a consent gate, even with option[0]==Approve intent")
+
+	assert.Contains(t, out.String(), "REFUSED",
+		"the auto-answerer must refuse loudly rather than answer silently")
+}
+
+// TestHeadlessSink_AutoAnswerPrintsDecision verifies R5 (e1138): when an
+// automatic answer remains for a non-consent class, the question and the chosen
+// answer are printed before answering. Silence plus a decision is not allowed.
+func TestHeadlessSink_AutoAnswerPrintsDecision(t *testing.T) {
+	db := setupHeadlessCourtDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
+
+	req := storage.Zhengming{
+		RequestID:  "clarify-print",
+		Username:   config.OSUsername(),
+		Project:    cfg.Project,
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Proceed with plan B?",
+			Summary: "Proceed?",
+			Options: []string{"Yes", "No"},
+		}},
+		Status:   storage.ZhengmingPending,
+		Priority: storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&req).Error)
+
+	sink := newHeadlessSink(s)
+	sink.handsoff = true
+	var out strings.Builder
+	sink.stdout = &out
+
+	sink.handle(court.ZhengmingPendingMsg{
+		RequestID:  "clarify-print",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions:  req.Questions,
+	})
+
+	require.Eventually(t, func() bool {
+		var stored storage.Zhengming
+		if err := db.First(&stored, "request_id = ?", "clarify-print").Error; err != nil {
+			return false
+		}
+		return stored.Status == storage.ZhengmingAnswered
+	}, 3*time.Second, 20*time.Millisecond, "clarification should be auto-answered")
+
+	assert.Contains(t, out.String(), "Proceed?", "the question must be printed before answering")
+	assert.Contains(t, out.String(), "Yes", "the chosen answer must be printed before answering")
+}
+
+// TestAutoAnswerOptionlessQuestionDoesNotPanic is the acceptance test for
+// BLOCKING 4 (e1138): the R5 print loop indexes Options[0], and an optionless
+// question must not panic the automation choke point. The question has to reach
+// the print loop, so this uses an auto-answerable kind and a real Court.
+func TestAutoAnswerOptionlessQuestionDoesNotPanic(t *testing.T) {
+	db := setupHeadlessCourtDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
+
+	req := storage.Zhengming{
+		RequestID:  "optionless",
+		Username:   config.OSUsername(),
+		Project:    cfg.Project,
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions:  storage.ZhengmingQuestions{{Text: "No options here"}},
+		Status:     storage.ZhengmingPending,
+		Priority:   storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&req).Error)
+
+	sink := newHeadlessSink(s)
+	sink.handsoff = true
+	var out strings.Builder
+	sink.stdout = &out
+
+	require.NotPanics(t, func() {
+		sink.autoAnswerZhengming(court.ZhengmingPendingMsg{
+			RequestID:  "optionless",
+			MinisterID: "secretary",
+			Kind:       storage.ZhengmingKindClarification,
+			Questions:  req.Questions,
+		})
+	}, "an optionless question must not panic the auto-answerer")
 }

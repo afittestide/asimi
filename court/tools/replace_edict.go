@@ -101,7 +101,7 @@ func (t ReplaceEdictTool) Call(ctx context.Context, input string) (string, error
 
 	// Large suggestions get an $EDITOR review pass before they hit Zhengming
 	// (see new_edict.go for the ruler_modified contract).
-	modified, done, err := reviewSuggestionInEditor(ctx, t.NotifyFn, questionText, "edict_suggestion.md")
+	modified, done, err := reviewSuggestionInEditor(ctx, t.NotifyFn, questionText, "edict_suggestion.md", false, nil, t.Name())
 	if err != nil || done {
 		if err != nil {
 			return "", err
@@ -115,7 +115,7 @@ func (t ReplaceEdictTool) Call(ctx context.Context, input string) (string, error
 		Options: []string{AnswerApproveEdict, AnswerReject},
 	}}
 
-	requestID, err := t.Requester.RequestZhengming(ctx, key, questions, parsePriority(params.Priority), t.Ctx.MinisterID)
+	requestID, err := t.Requester.RequestZhengming(ctx, key, questions, storage.ZhengmingKindEdictReplacement, parsePriority(params.Priority), t.Ctx.MinisterID)
 	if err != nil {
 		return "", fmt.Errorf("failed to suggest edict replacement: %w", err)
 	}

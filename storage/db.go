@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -532,6 +533,7 @@ func (db *DB) migrateV8toV9() error {
 	slog.Debug("migrated schema v8→v9: added realm column to seals and backfilled intent/earth realms")
 	return nil
 }
+
 // registerRegexpFunction adds REGEXP support to SQLite
 func (db *DB) registerRegexpFunction() error {
 	// Note: The sqlite driver from modernc.org/sqlite doesn't support
@@ -674,7 +676,77 @@ func PostGormMigrate(db *gorm.DB, slugUser string) error {
 		return err
 	}
 	slog.Debug("post-GORM migration: rewrote Court project slugs to the verified-user shape")
+
+	// Backfill zhengming_requests.kind for legacy rows (R6, e1138). Kind became
+	// the authoritative gate identity in e1138; rows written before it exist
+	// with the empty kind. Their options are the only evidence available, so
+	// this one-time pass maps the known option[0] values to their kind. It is
+	// deliberately conservative: a row that matches nothing stays unspecified
+	// and is therefore not auto-answerable.
+	if err := backfillZhengmingKind(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+// backfillZhengmingKind assigns a kind to legacy zhengming rows from their
+// stored options. Idempotent: it only touches rows whose kind is still empty.
+// New rows are written with a kind by their raiser, so this never reclassifies
+// a current gate. The mapping mirrors the pre-e1138 option[0] classification
+// exactly, applied once, at rest — never as a runtime predicate.
+//
+// zhengming_requests is a GORM-managed table, so it may not exist when
+// PostGormMigrate runs against a partially-initialised database. Absence is not
+// an error: there is nothing to backfill.
+func backfillZhengmingKind(db *gorm.DB) error {
+	if !db.Migrator().HasTable("zhengming_requests") {
+		return nil
+	}
+	var rows []struct {
+		RequestID string
+		Question  sql.NullString
+		EdictID   sql.NullInt64
+	}
+	if err := db.Raw(`SELECT request_id, question, edict_id FROM zhengming_requests WHERE kind IS NULL OR kind = ''`).Scan(&rows).Error; err != nil {
+		return fmt.Errorf("backfill zhengming kind: read legacy rows: %w", err)
+	}
+	updated := 0
+	for _, row := range rows {
+		if !row.Question.Valid {
+			continue // no question: leave unspecified, not auto-answerable
+		}
+		var qs ZhengmingQuestions
+		if err := json.Unmarshal([]byte(row.Question.String), &qs); err != nil || len(qs) == 0 || len(qs[0].Options) == 0 {
+			continue // unparseable or optionless: leave unspecified, not auto-answerable
+		}
+		kind := legacyZhengmingKindFor(qs[0].Options[0], row.EdictID.Int64)
+		if kind == ZhengmingKindUnspecified {
+			continue
+		}
+		if err := db.Exec(`UPDATE zhengming_requests SET kind = ? WHERE request_id = ? AND (kind IS NULL OR kind = '')`,
+			string(kind), row.RequestID).Error; err != nil {
+			return fmt.Errorf("backfill zhengming kind for %s: %w", row.RequestID, err)
+		}
+		updated++
+	}
+	slog.Debug("post-GORM migration: backfilled zhengming_requests.kind", "rows_affected", updated)
+	return nil
+}
+
+// legacyZhengmingKindFor maps a legacy row's first option (and its target) onto
+// the explicit kind vocabulary. It MUST be no narrower than the fallback it
+// replaces: the pre-e1138 classification of an "Approve edict" gate was an
+// edict suggestion carrying a target only when EdictID > 0, and that shape was
+// a REPLACEMENT. Backfilling such a row as a plain suggestion would shadow the
+// runtime fallback in isEdictReplacementRequest and turn a replacement into a
+// second created edict (D1, e1138). An unknown first option is left unspecified
+// on purpose: it is not auto-answerable.
+func legacyZhengmingKindFor(firstOption string, edictID int64) ZhengmingKind {
+	k := legacyKindFromQuestions(ZhengmingQuestions{{Options: []string{firstOption}}})
+	if k == ZhengmingKindEdictSuggestion && edictID > 0 {
+		return ZhengmingKindEdictReplacement
+	}
+	return k
 }
 
 // Close closes the database connection

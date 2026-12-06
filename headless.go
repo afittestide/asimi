@@ -149,11 +149,11 @@ func runHeadlessModeImpl() int {
 // webhookDelivery is the online service's --event shape: a flat delivery
 // record whose payload carries the full webhook body.
 type webhookDelivery struct {
-	Provider    string          `json:"provider"`
-	EventType   string          `json:"event_type"`
-	DeliveryID  string          `json:"delivery_id"`
-	ReceivedAt  string          `json:"received_at"`
-	Payload     json.RawMessage `json:"payload"`
+	Provider   string          `json:"provider"`
+	EventType  string          `json:"event_type"`
+	DeliveryID string          `json:"delivery_id"`
+	ReceivedAt string          `json:"received_at"`
+	Payload    json.RawMessage `json:"payload"`
 }
 
 // parseWebhookEvent parses the --event flag value (the online service's
@@ -338,12 +338,12 @@ type headlessSink struct {
 	eventRitualsArmed   bool           // true once pendingEventRituals is populated
 	pendingEventRituals map[string]int // matched ritual name -> remaining count awaiting terminal state
 	eventRitualError    bool           // true if any triggered ritual failed in eventMode
-	sealPassStarted  bool          // the initial ritual completed and the pass was entered
-	sealPassPending  bool          // the pass is still discovering/sealing and must not be exited
-	sealPassFailed   bool          // the pass could not enumerate pending edicts
-	handsoffSealed   map[uint]bool // edicts the pass sealed, awaiting a terminal landing event
-	handsoffLanded   map[uint]bool // sealed edicts whose landing reported edict_sealed
-	handsoffFailed   map[uint]bool // sealed edicts whose landing terminally failed or timed out
+	sealPassStarted     bool           // the initial ritual completed and the pass was entered
+	sealPassPending     bool           // the pass is still discovering/sealing and must not be exited
+	sealPassFailed      bool           // the pass could not enumerate pending edicts
+	handsoffSealed      map[uint]bool  // edicts the pass sealed, awaiting a terminal landing event
+	handsoffLanded      map[uint]bool  // sealed edicts whose landing reported edict_sealed
+	handsoffFailed      map[uint]bool  // sealed edicts whose landing terminally failed or timed out
 }
 
 func newHeadlessSink(c *court.Court) *headlessSink {
@@ -407,7 +407,17 @@ func (s *headlessSink) handle(msg any) {
 		}
 
 	case court.ZhengmingPendingMsg:
+		// No automation may answer a Ruler consent gate (R4, e1138). The
+		// auto-answer path (handsoff) must be structurally unable to reach such
+		// a gate: refuse loudly and leave it open for the Ruler. This is the
+		// headless-in-handsoff hazard, distinct from the 1137 event. The
+		// non-handsoff (interactive stdin) path remains available — it is a
+		// human answering deliberately, not automation.
 		if s.handsoff {
+			if m.Kind.IsRulerConsent() {
+				s.refuseConsentGate(m)
+				return
+			}
 			// In handsoff mode an edict suggestion is auto-approved. Before
 			// answering, surface the proposed edict so the ruler can see it,
 			// and register it as pending so StreamDoneMsg doesn't exit before
@@ -423,14 +433,14 @@ func (s *headlessSink) handle(msg any) {
 
 	case tools.EditorRequest:
 		// An editor review request (e.g. from new_edict/replace_edict for payloads >500
-		// chars) blocks on ResultChan. Headless has no interactive editor, so
-		// always report the content as reviewed unchanged. Print it to stdout so
-		// the ruler still sees what was proposed.
-		if !s.handsoff {
-			fmt.Fprintf(s.stdout, "\n--- Document for review ---\n%s\n--- End ---\n", m.Content)
-		}
+		// chars) blocks on ResultChan. Headless has no interactive editor, so it
+		// cannot honestly claim the content was reviewed. R8 (e1138): print the
+		// document in full in every mode — "unchanged" must never be answered
+		// for content the user was not shown — then report it un-reviewed.
+		fmt.Fprintf(s.stdout, "\n--- Document for review (no editor available; shown in full) ---\n%s\n--- End ---\n", m.Content)
+		slog.Info("headless: editor review requested; document printed, reported unchanged (no editor)",
+			"filename", m.Filename, "bytes", len(m.Content))
 		m.ResultChan <- tools.EditorResult{Content: m.Content, Outcome: tools.EditorUnchanged}
-
 	case court.EventNotificationMsg:
 		s.handleEvent(m)
 
@@ -865,16 +875,19 @@ func (s *headlessSink) handsoffAwaitingLanding(edictID uint) bool {
 }
 
 // isEdictSuggestion reports whether a zhengming request is an edict
-// suggestion (as created by the new_edict tool): a single question whose
-// first option approves edict creation and that targets a brand-new edict.
-// A replace_edict suggestion (same options but a non-zero target) is NOT
-// auto-approved in handsoff — replacing an existing edict's intent needs the
-// Ruler's explicit decision.
+// suggestion (as created by the new_edict tool). Identity is the gate's kind
+// (R6, e1138), never the position of an option: reordering a gate's options
+// must not change which class it belongs to.
+//
+// This predicate governs *printing* and `pendingSuggestions` only — i.e. the
+// pre-answer "Suggested New Edict" surface and the StreamDone gate. It does not
+// govern whether the gate is answered: the auto-answerer refuses only
+// non-auto-answerable kinds, and edict_replacement IS auto-answerable, so a
+// replacement is auto-approved in handsoff too. That is pre-existing behaviour
+// (the old predicate merely excluded replacements from being *printed*); do not
+// read this function as a claim that replacements escape handsoff.
 func isEdictSuggestion(msg court.ZhengmingPendingMsg) bool {
-	return len(msg.Questions) > 0 &&
-		len(msg.Questions[0].Options) > 0 &&
-		msg.Questions[0].Options[0] == tools.AnswerApproveEdict &&
-		msg.EdictKey.ID == 0
+	return msg.Kind == storage.ZhengmingKindEdictSuggestion
 }
 
 // printSuggestedEdict prints a formatted block showing the proposed edict to
@@ -889,9 +902,34 @@ func (s *headlessSink) printSuggestedEdict(msg court.ZhengmingPendingMsg) {
 	fmt.Fprintf(s.stdout, "[handsoff] Approving...\n")
 }
 
+// refuseConsentGate reports, loudly, that a Ruler consent gate reached an
+// automated answer path and was refused. The gate is left open: only the Ruler
+// may answer it. This is the headless-in-handsoff hazard (R4, e1138) — it must
+// never be confused with the 1137 incident, which was a human Enter in the TUI.
+func (s *headlessSink) refuseConsentGate(msg court.ZhengmingPendingMsg) {
+	text := fmt.Sprintf("[headless] REFUSED to auto-answer Ruler consent gate %s (kind=%s): only the Ruler may answer it. The gate remains open.",
+		msg.RequestID, msg.Kind)
+	fmt.Fprintf(s.errOut(), "\n%s\n", text)
+	slog.Warn("headless: refused to auto-answer a Ruler consent gate",
+		"request_id", msg.RequestID, "kind", string(msg.Kind), "hazard", "headless-in-handsoff")
+}
+
 // autoAnswerZhengming answers with the recommended option (option[0]) for
 // each question, mirroring the TUI's handsoff mode.
+//
+// No automation may answer a Ruler consent gate (R4, e1138), and no answer may
+// be given silently: the question and the chosen answer are printed and logged
+// before the answer is submitted (R5, e1138). A gate whose kind cannot be
+// established is refused rather than guessed — silence plus a decision is not
+// allowed, and neither is a guess.
 func (s *headlessSink) autoAnswerZhengming(msg court.ZhengmingPendingMsg) {
+	// Refuse a non-auto-answerable gate BEFORE any nil-court short-circuit: the
+	// refusal must not depend on a usable Court, or a test (or a degraded
+	// process) could pass by never reaching the guard (D2, e1138).
+	if !msg.Kind.IsAutoAnswerable() {
+		s.refuseConsentGate(msg)
+		return
+	}
 	if s.court == nil {
 		return
 	}
@@ -902,7 +940,24 @@ func (s *headlessSink) autoAnswerZhengming(msg court.ZhengmingPendingMsg) {
 		}
 	}
 	answer := strings.Join(answers, "; ")
-	slog.Info("headless: auto-answering zhengming", "request_id", msg.RequestID, "answer", answer)
+
+	// Print the decision to the user's terminal before making it: a silent
+	// automatic answer is indistinguishable from the Ruler's own. Guard the
+	// index, as the selection loop above does — an optionless question must not
+	// panic the automation choke point (R5, e1138).
+	for _, q := range msg.Questions {
+		if len(q.Options) == 0 {
+			continue
+		}
+		label := q.Summary
+		if label == "" {
+			label = q.Text
+		}
+		fmt.Fprintf(s.stdout, "\n[headless] Auto-answering %q with %q\n", label, q.Options[0])
+	}
+	slog.Info("headless: auto-answering zhengming",
+		"request_id", msg.RequestID, "kind", string(msg.Kind), "answer", answer)
+
 	go func() {
 		if err := s.court.HandleZhengmingResponse(context.Background(), msg.RequestID, answer); err != nil {
 			slog.Error("headless: failed to answer zhengming", "error", err)

@@ -117,7 +117,12 @@ type TUIModel struct {
 	// It is non-nil only while the Ruler is answering it; its answers become
 	// the session mandate.
 	trustDialog *TrustDialog
-	// Handsoff mode: auto-answer zhengming and YESNO prompts
+	// Handsoff mode: auto-answer YESNO prompts and skip the $EDITOR review
+	// (printing the document in full instead). It does NOT auto-answer
+	// zhengming gates: m.handsoff is read only in enterYesNoOrAuto and in the
+	// EditorRequest case below, never in the ZhengmingPendingMsg case, which
+	// always presents a dialog. This comment used to claim otherwise, and that
+	// lie sat exactly where the e1138 incident was decided.
 	handsoff     bool
 	isolatedHost bool
 
@@ -1016,6 +1021,18 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if newModel, cmd, handled := m.handleScrollModeKey(msg); handled {
 			return newModel, cmd
 		}
+	}
+
+	// Route ESC to a rendered answering gate before any vi-mode handling. The
+	// PromptComponent binds esc to AnsweringCancelMsg, but the TUI otherwise
+	// consumes "esc" for vi-mode transitions before any key reaches the prompt —
+	// so the consent hint's "or esc to cancel" would be false, and a Ruler
+	// pressing esc would merely toggle vi mode while the gate stayed armed
+	// (e1138). While a gate is on screen, esc belongs to the gate.
+	if keyStr == "esc" && m.prompt().ActiveAnsweringRequest() != "" {
+		var cmd tea.Cmd
+		*m.prompt(), cmd = m.prompt().Update(msg)
+		return m, cmd
 	}
 
 	// Handle escape key for vi mode transitions BEFORE other escape handling
@@ -3310,7 +3327,13 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case court.ZhengmingPendingMsg:
+		// Present the gate, then record that it was presented (R3, e1138).
+		// Presenting it is what makes it answerable; the presentation is logged
+		// here (client side, visible by default) and, for daemon-delivered
+		// gates, on the row by the Court's delivery path.
 		presentZhengmingDialog(&m, msg)
+		slog.Info("zhengming gate presented to Ruler",
+			"request_id", msg.RequestID, "kind", string(msg.Kind), "minister_id", msg.MinisterID)
 		if n := m.prompt().PendingAnsweringCount(); n > 0 && m.commandLine != nil {
 			m.commandLine.AddToast(
 				fmt.Sprintf("%d more Ruler request(s) awaiting an answer (ctrl+n/ctrl+p to switch, :gates to list)", n),
@@ -3377,10 +3400,17 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tools.EditorRequest:
-		// In handsoff mode, auto-approve without opening $EDITOR. The review
-		// helper (new_edict/replace_edict for large payloads) blocks on ResultChan, so we
-		// must reply or the call hangs forever.
+		// In handsoff mode there is no editor to open. R8 (e1138): "unchanged"
+		// must never be answered for content the Ruler was not shown, so the
+		// document is printed in full before replying unchanged. An unchanged
+		// reply then means "shown, not edited", not "silently consented".
 		if m.handsoff {
+			if chat := m.tabs.Content().Chat; chat != nil {
+				chat.AddMessage(fmt.Sprintf("%sDocument sent for editor review (handsoff: no editor). Shown in full:\n%s",
+					systemPrefix, msg.Content))
+			}
+			slog.Info("handsoff: editor review has no editor; document printed, reported unchanged",
+				"filename", msg.Filename, "bytes", len(msg.Content))
 			msg.ResultChan <- tools.EditorResult{Content: msg.Content, Outcome: tools.EditorUnchanged}
 			return m, nil
 		}
@@ -4985,6 +5015,7 @@ func openGateAnswering(m *TUIModel, gate GateItem) tea.Cmd {
 		MinisterID: req.MinisterID,
 		ChannelID:  channelID,
 		Questions:  req.Questions,
+		Kind:       req.EffectiveKind(),
 		Priority:   req.Priority,
 	}
 	if m.gateAnsweredRequests == nil {

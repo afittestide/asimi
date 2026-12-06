@@ -1015,7 +1015,7 @@ type fakeZhengmingRequester struct {
 	ministers []string
 }
 
-func (f *fakeZhengmingRequester) RequestZhengming(_ context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, _ storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+func (f *fakeZhengmingRequester) RequestZhengming(_ context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, _ storage.ZhengmingKind, _ storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.keys = append(f.keys, key)

@@ -31,7 +31,7 @@ const (
 
 // ZhengmingRequester provides clarification request capabilities
 type ZhengmingRequester interface {
-	RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (requestID string, err error)
+	RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (requestID string, err error)
 }
 
 // AskRulerTool asks the ruler (the user) a question.
@@ -82,7 +82,7 @@ func (t AskRulerTool) Call(ctx context.Context, input string) (string, error) {
 	}
 
 	key := storage.EdictKey{ID: params.EdictID, Username: t.Username, Project: t.Project}
-	requestID, err := t.Requester.RequestZhengming(ctx, key, storage.ZhengmingQuestions(params.Questions), priority, t.MinisterID)
+	requestID, err := t.Requester.RequestZhengming(ctx, key, storage.ZhengmingQuestions(params.Questions), storage.ZhengmingKindClarification, priority, t.MinisterID)
 	if err != nil {
 		return "", fmt.Errorf("request zhengming: %w", err)
 	}

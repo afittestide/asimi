@@ -762,3 +762,142 @@ func TestSaveMCPToolClassification_Upsert(t *testing.T) {
 		t.Errorf("expected SaveMCPToolClassification to populate zero SealedAt")
 	}
 }
+
+// TestZhengmingKind_PersistsAndSurvivesReordering is the acceptance test for R6
+// (e1138): gate class is identified by an explicit persisted kind, not by
+// Options[0]. Reordering a gate's options must not reclassify it.
+func TestZhengmingKind_PersistsAndSurvivesReordering(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+
+	// A consent gate whose options are stored in the "wrong" order: the approve
+	// option is not first. Position-based classification would call this a
+	// clarification or nothing at all.
+	req := Zhengming{
+		RequestID: "kind-reorder",
+		Username:  "ruler",
+		Project:   "proj",
+		Kind:      ZhengmingKindIntentApproval,
+		Questions: ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Options: []string{"Cancel edict", "Approve intent"},
+		}},
+		Status: ZhengmingPending,
+	}
+	if err := db.Create(&req).Error; err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	var got Zhengming
+	if err := db.First(&got, "request_id = ?", "kind-reorder").Error; err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if got.Kind != ZhengmingKindIntentApproval {
+		t.Fatalf("kind must round-trip through the DB, got %q", got.Kind)
+	}
+	if !got.EffectiveKind().IsRulerConsent() {
+		t.Errorf("a reordered consent gate must still be a consent gate")
+	}
+	if got.EffectiveKind().IsAutoAnswerable() {
+		t.Errorf("a consent gate must never be auto-answerable, regardless of option order")
+	}
+}
+
+// TestZhengmingKind_UnspecifiedIsNotAutoAnswerable pins the conservative rule:
+// a row with no kind and no recognisable legacy shape must not be guessed at.
+func TestZhengmingKind_UnspecifiedIsNotAutoAnswerable(t *testing.T) {
+	if ZhengmingKindUnspecified.IsAutoAnswerable() {
+		t.Errorf("an unspecified kind must not be auto-answerable")
+	}
+	if ZhengmingKindIntentApproval.IsAutoAnswerable() {
+		t.Errorf("a consent gate must not be auto-answerable")
+	}
+	if !ZhengmingKindClarification.IsAutoAnswerable() {
+		t.Errorf("a clarification is auto-answerable")
+	}
+}
+
+// TestZhengmingPresentedAt_Persists verifies the audit surface for R3 (e1138):
+// presentation is recorded on the row, not only in a log.
+func TestZhengmingPresentedAt_Persists(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+	req := Zhengming{
+		RequestID: "presented-1",
+		Username:  "ruler",
+		Project:   "proj",
+		Kind:      ZhengmingKindClarification,
+		Questions: ZhengmingQuestions{{Text: "Q?", Options: []string{"A", "B"}}},
+		Status:    ZhengmingPending,
+	}
+	if err := db.Create(&req).Error; err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	var before Zhengming
+	if err := db.First(&before, "request_id = ?", "presented-1").Error; err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if before.PresentedAt != nil {
+		t.Errorf("a fresh row must not claim it was presented")
+	}
+
+	now := time.Now()
+	if err := db.Model(&Zhengming{}).Where("request_id = ?", "presented-1").Update("presented_at", now).Error; err != nil {
+		t.Fatalf("update presented_at: %v", err)
+	}
+	var after Zhengming
+	if err := db.First(&after, "request_id = ?", "presented-1").Error; err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if after.PresentedAt == nil {
+		t.Fatalf("presented_at must persist")
+	}
+}
+
+// TestBackfillZhengmingKind covers the legacy migration: pre-kind rows get a
+// kind from their stored options, idempotently, and unrecognised ones stay
+// unspecified.
+func TestBackfillZhengmingKind(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+	rows := []Zhengming{
+		{RequestID: "legacy-intent", Username: "ruler", Project: "proj", Status: ZhengmingPending,
+			Questions: ZhengmingQuestions{{Options: []string{"Approve intent", "Cancel edict"}}}},
+		{RequestID: "legacy-edict", Username: "ruler", Project: "proj", Status: ZhengmingPending,
+			Questions: ZhengmingQuestions{{Options: []string{"Approve edict", "Reject"}}}},
+		// The gate that exposed D1 (e1138): an "Approve edict" row that targets
+		// an existing edict is a REPLACEMENT, not a new-edict suggestion. The
+		// backfill must resolve it no more narrowly than the runtime fallback.
+		{RequestID: "legacy-replacement", EdictID: 42, Username: "ruler", Project: "proj", Status: ZhengmingPending,
+			Questions: ZhengmingQuestions{{Options: []string{"Approve edict", "Reject"}}}},
+		{RequestID: "legacy-unknown", Username: "ruler", Project: "proj", Status: ZhengmingPending,
+			Questions: ZhengmingQuestions{{Options: []string{"Something else", "Reject"}}}},
+	}
+	for i := range rows {
+		if err := db.Create(&rows[i]).Error; err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	}
+
+	if err := backfillZhengmingKind(db); err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+
+	want := map[string]ZhengmingKind{
+		"legacy-intent":      ZhengmingKindIntentApproval,
+		"legacy-edict":       ZhengmingKindEdictSuggestion,
+		"legacy-replacement": ZhengmingKindEdictReplacement,
+		"legacy-unknown":     ZhengmingKindUnspecified,
+	}
+	for id, wk := range want {
+		var got Zhengming
+		if err := db.First(&got, "request_id = ?", id).Error; err != nil {
+			t.Fatalf("read %s: %v", id, err)
+		}
+		if got.Kind != wk {
+			t.Errorf("%s: kind = %q, want %q", id, got.Kind, wk)
+		}
+	}
+
+	// Idempotent: a re-run changes nothing and does not error.
+	if err := backfillZhengmingKind(db); err != nil {
+		t.Fatalf("second backfill: %v", err)
+	}
+}

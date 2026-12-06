@@ -6625,7 +6625,7 @@ func TestDraftingRitual_PopulatedAndTitleFirstFlows(t *testing.T) {
 
 		court := &Court{ministers: map[string]Minister{"secretary": sec, "chancellor": ch}, logger: slog.Default()}
 		runner := NewRitualRunner(registry, court.GetMinister, nil, db, nil, nil, repo.RepoInfo{})
-		runner.requestZhengming = func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+		runner.requestZhengming = func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 			return fmt.Sprintf("zm-%d", key.ID), nil
 		}
 		runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
@@ -7133,7 +7133,7 @@ func TestDraftingRitual_RulerRevisionFeedbackLoop(t *testing.T) {
 	c := &Court{ministers: map[string]Minister{"secretary": sec, "chancellor": ch}, logger: slog.Default()}
 	runner := NewRitualRunner(registry, c.GetMinister, nil, db, nil, nil, repo.RepoInfo{})
 	zmCount := 0
-	runner.requestZhengming = func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+	runner.requestZhengming = func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 		zmCount++
 		return fmt.Sprintf("zm-350-%d", zmCount), nil
 	}

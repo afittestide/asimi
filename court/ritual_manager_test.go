@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/internal/worktree"
-	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3041,7 +3041,7 @@ func TestEventEdictDraftedTriggersDraftingRitual(t *testing.T) {
 	rg := NewRitualGuard(RitualGuardOpts{
 		Base:        base,
 		GetMinister: func(id string) Minister { return ministers[id] },
-		RequestZhengming: func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+		RequestZhengming: func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 			return fmt.Sprintf("zm-%d", key.ID), nil
 		},
 		WaitForZhengming: func(ctx context.Context, requestID string) (string, error) {
@@ -3171,7 +3171,7 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 	dispatch(map[string]interface{}{
 		"type": "pull_request", "action": "opened", "pr": "7",
 		"provider": "github", "github_delivery": "d4",
-		"body":     `{"pull_request":{"draft":true,"user":{"login":"dependabot[bot]"}}}`,
+		"body":       `{"pull_request":{"draft":true,"user":{"login":"dependabot[bot]"}}}`,
 		"event_json": "{}",
 	}, "review pr=7")
 }

@@ -210,6 +210,53 @@ func (q *ZhengmingQuestions) Scan(value interface{}) error {
 	return json.Unmarshal(bytes, q)
 }
 
+// ZhengmingKind names the class of a gate. It is the authoritative identity of
+// a zhengming request: classification must never be inferred from the position
+// of an option (R6, e1138). Each writer states its kind when it raises the
+// request, so reordering options cannot silently reclassify a gate — most
+// importantly, a Ruler consent gate can never drift into an auto-approvable
+// class.
+type ZhengmingKind string
+
+const (
+	// ZhengmingKindUnspecified marks a row whose kind was never recorded. Only
+	// legacy rows written before e1138 carry it; every current writer sets a
+	// kind. Automation must treat it as untrusted (see IsAutoAnswerable).
+	ZhengmingKindUnspecified ZhengmingKind = ""
+	// ZhengmingKindIntentApproval is the Ruler's intent consent gate raised by
+	// the drafting ritual. Its entire purpose is the Ruler's consent, so no
+	// automation may ever answer it.
+	ZhengmingKindIntentApproval ZhengmingKind = "intent_approval"
+	// ZhengmingKindEdictSuggestion is a new_edict suggestion awaiting approval.
+	ZhengmingKindEdictSuggestion ZhengmingKind = "edict_suggestion"
+	// ZhengmingKindEdictReplacement is a replace_edict suggestion.
+	ZhengmingKindEdictReplacement ZhengmingKind = "edict_replacement"
+	// ZhengmingKindProposal is a general `propose` proposal.
+	ZhengmingKindProposal ZhengmingKind = "proposal"
+	// ZhengmingKindClarification is an ordinary question (ask_ruler, MCP tool
+	// classification). It carries no consent semantics.
+	ZhengmingKindClarification ZhengmingKind = "clarification"
+)
+
+// IsRulerConsent reports whether the kind is a gate whose purpose is the
+// Ruler's personal consent. Such a gate must be answered by the Ruler alone,
+// deliberately, and never by automation in any mode.
+func (k ZhengmingKind) IsRulerConsent() bool {
+	return k == ZhengmingKindIntentApproval
+}
+
+// IsAutoAnswerable reports whether automation may answer a gate of this kind.
+// The empty kind is deliberately not auto-answerable: an unlabelled gate might
+// be a consent gate written by an older build, and guessing is forbidden.
+func (k ZhengmingKind) IsAutoAnswerable() bool {
+	switch k {
+	case ZhengmingKindEdictSuggestion, ZhengmingKindEdictReplacement,
+		ZhengmingKindProposal, ZhengmingKindClarification:
+		return true
+	}
+	return false
+}
+
 // ZhengmingPriority represents the priority of a clarification request
 type ZhengmingPriority string
 
@@ -273,7 +320,15 @@ type Zhengming struct {
 	MinisterID string             `gorm:"column:minister_id"`
 	SessionID  string             `gorm:"column:session_id"`
 	Questions  ZhengmingQuestions `gorm:"column:question;type:text"`
-	Answer     string             `gorm:"column:answer"`
+	// Kind is the authoritative class of this gate (R6, e1138). It replaces
+	// classifying by options[0]. Legacy rows carry the empty kind and are
+	// resolved conservatively (see ZhengmingKind.IsAutoAnswerable).
+	Kind   ZhengmingKind `gorm:"column:kind"`
+	Answer string        `gorm:"column:answer"`
+	// PresentedAt records when the gate was last delivered to a client for
+	// display (R3, e1138). It answers "was the Ruler shown this gate?" from the
+	// record instead of a log post-mortem. Zero means never presented.
+	PresentedAt *time.Time `gorm:"column:presented_at"`
 	// DispositionReason records why the Court retired a prompt nobody
 	// answered (a superseded abort prompt, or a sanctioned manual dismissal).
 	// It is deliberately distinct from Answer, which must keep meaning "the
@@ -291,6 +346,40 @@ type Zhengming struct {
 // TableName returns the table name for Zhengming
 func (Zhengming) TableName() string {
 	return "zhengming_requests"
+}
+
+// EffectiveKind returns the persisted kind, or — for a legacy row written before
+// e1138 that carries no kind — the kind its stored options imply. The fallback
+// exists only to read pre-e1138 rows honestly; every current writer sets Kind,
+// so this is never a runtime classification of a fresh gate. It deliberately
+// returns the empty kind for a row it cannot classify rather than guessing.
+func (z *Zhengming) EffectiveKind() ZhengmingKind {
+	if z == nil {
+		return ZhengmingKindUnspecified
+	}
+	if z.Kind != ZhengmingKindUnspecified {
+		return z.Kind
+	}
+	return legacyKindFromQuestions(z.Questions)
+}
+
+// legacyKindFromQuestions maps a legacy row's options onto a kind. Only the
+// shapes that predate the kind column are recognised.
+func legacyKindFromQuestions(qs ZhengmingQuestions) ZhengmingKind {
+	if len(qs) == 0 || len(qs[0].Options) == 0 {
+		return ZhengmingKindUnspecified
+	}
+	switch qs[0].Options[0] {
+	case "Approve intent":
+		return ZhengmingKindIntentApproval
+	case "Approve edict":
+		return ZhengmingKindEdictSuggestion
+	case "Approve proposal":
+		return ZhengmingKindProposal
+	case "Approve and proceed":
+		return ZhengmingKindClarification
+	}
+	return ZhengmingKindUnspecified
 }
 
 // CourtEvent represents an event type emitted by the Court lifecycle.

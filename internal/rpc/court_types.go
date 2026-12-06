@@ -36,7 +36,13 @@ type PingResult struct {
 // differs — adopting it would turn every new method call into a
 // permanent CodeUnknownMethod failure (edict 1056). A pure build
 // difference (same protocol, different version) is fine.
-const CurrentProtocol = 2
+//
+// Version 3 added the *kind* to the zhengming wire types:
+// ZhengmingPendingMsg.Kind and storage.Zhengming.Kind/PresentedAt
+// (edict 1138). A client must not adopt a v2 daemon: an unlabelled
+// intent gate would render as an ordinary gate and bare Enter would
+// answer it — e1137 through version skew.
+const CurrentProtocol = 3
 
 // ProtocolCompatible reports whether a PingResult describes a daemon
 // this build can talk to: same protocol, and one was declared at all.

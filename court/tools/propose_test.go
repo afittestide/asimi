@@ -64,7 +64,7 @@ type fakeProposalRequester struct {
 	calls        int
 }
 
-func (f *fakeProposalRequester) RequestZhengming(_ context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, _ storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+func (f *fakeProposalRequester) RequestZhengming(_ context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, _ storage.ZhengmingKind, _ storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 	f.calls++
 	f.lastKey = key
 	f.lastMinister = callerMinisterID

@@ -63,8 +63,10 @@ func (s *Court) deliverPendingZhengming(notify func(msg any), survivors []storag
 				MinisterID: req.MinisterID,
 				ChannelID:  channelID,
 				Questions:  req.Questions,
+				Kind:       req.EffectiveKind(),
 				Priority:   req.Priority,
 			})
+			s.recordZhengmingPresented(req.RequestID, req.MinisterID, req.EffectiveKind())
 			continue
 		}
 		awaiting++

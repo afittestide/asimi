@@ -39,7 +39,7 @@ var ministerTmpl = template.Must(template.New("minister").Parse(systemBase))
 
 // ZhengmingConn provides clarification request capabilities (behavioral interface)
 type ZhengmingConn interface {
-	RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (requestID string, err error)
+	RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (requestID string, err error)
 	IsZhengmingPending(key storage.EdictKey) (bool, error)
 }
 
@@ -168,7 +168,10 @@ type ZhengmingPendingMsg struct {
 	MinisterID string                     `msgpack:"minister_id"`
 	ChannelID  string                     `msgpack:"channel_id,omitempty"`
 	Questions  storage.ZhengmingQuestions `msgpack:"questions"`
-	Priority   storage.ZhengmingPriority  `msgpack:"priority,omitempty"`
+	// Kind is the gate's class (R6, e1138), carried so the client can render
+	// and classify by identity instead of by option position.
+	Kind     storage.ZhengmingKind     `msgpack:"kind,omitempty"`
+	Priority storage.ZhengmingPriority `msgpack:"priority,omitempty"`
 }
 
 // ZhengmingAnsweredMsg notifies the UI that a clarification was answered

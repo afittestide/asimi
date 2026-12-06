@@ -364,6 +364,8 @@ func TestAnsweringModeChatOption(t *testing.T) {
 		Answers: make([]string, 1),
 	}
 	prompt.EnterAnsweringMode(state)
+	// A gate is answerable only once it has been rendered (R1, e1138).
+	prompt.View()
 
 	// Navigate to "Chat" (index 2)
 	downMsg := tea.KeyMsg{Type: tea.KeyDown}
@@ -1191,4 +1193,196 @@ func stripANSI(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// TestGateNotAnswerableUntilRendered is the acceptance test for R1 (e1138): a
+// gate cannot be armed without being rendered, and a keypress does not answer a
+// gate that was not rendered. "Armed but invisible" is therefore unanswerable.
+func TestGateNotAnswerableUntilRendered(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "invisible-gate",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+
+	// The gate is armed but has not been rendered yet.
+	require.Equal(t, "invisible-gate", prompt.ActiveAnsweringRequest())
+
+	// A keystroke meant for something else must not answer it.
+	answered, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Nil(t, cmd, "a keypress must not answer a gate that was not rendered")
+	assert.Contains(t, answered.OpenAnsweringRequests(), "invisible-gate",
+		"the gate must still be open and unanswered")
+
+	// Once rendered, it becomes answerable — but only by the deliberate key for
+	// a consent gate (R2).
+	_ = answered.View()
+	_, ctrlY := answered.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
+	require.NotNil(t, ctrlY, "a rendered consent gate must be answerable by ctrl+y")
+	msg, ok := ctrlY().(AnsweredMsg)
+	require.True(t, ok)
+	assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
+}
+
+// TestConsentGateRefusesBareEnter is the acceptance test for R2 (e1138): an
+// intent-consent gate is not answerable by a bare Enter. Only the explicit
+// consent key answers it.
+func TestConsentGateRefusesBareEnter(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "consent-enter",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	_ = prompt.View() // render it so it is answerable at all
+
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Nil(t, cmd, "a bare Enter must not answer a consent gate")
+
+	// The refusal is legible: the prompt says what consent requires.
+	view := stripANSI(prompt.View())
+	assert.Contains(t, view, "ctrl+y", "the consent gate must name the deliberate key")
+
+	// The explicit key does answer it.
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
+	require.NotNil(t, cmd)
+	msg, ok := cmd().(AnsweredMsg)
+	require.True(t, ok)
+	assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
+}
+
+// TestNonConsentGateStillAnswersWithEnter guards against over-reach: an ordinary
+// gate keeps the plain Enter binding.
+func TestNonConsentGateStillAnswersWithEnter(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "ordinary-gate",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Proceed?",
+			Summary: "Proceed?",
+			Options: []string{"Yes", "No"},
+		}},
+	})
+	_ = prompt.View()
+
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd, "an ordinary gate must still answer with Enter")
+	msg, ok := cmd().(AnsweredMsg)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Yes"}, msg.Answers)
+}
+
+// TestUnrenderedOrdinaryGateIsNotAnswerable closes a hole in the R1 coverage
+// (e1138). TestGateNotAnswerableUntilRendered uses a CONSENT gate, so after the
+// latch is removed the bare Enter is still refused by R2's consent guard and the
+// test passes for the wrong reason: it never proves the gate was unanswerable
+// *because it had not been rendered*. An ordinary (non-consent) gate has no such
+// second guard, so only this test can fail when the render latch is removed.
+// R1's invariant is "no keystroke answers a gate the Ruler cannot see" — for
+// every gate, not only the consent class.
+func TestUnrenderedOrdinaryGateIsNotAnswerable(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "ordinary-unrendered",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Proceed?",
+			Summary: "Proceed?",
+			Options: []string{"Yes", "No"},
+		}},
+	})
+	require.Equal(t, "ordinary-unrendered", prompt.ActiveAnsweringRequest(),
+		"the gate is armed")
+
+	// Nothing has been drawn yet. The answer key of an ordinary gate is a bare
+	// Enter, so this is exactly the keystroke that must be inert until then.
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.Nil(t, cmd, "an ordinary gate must not be answerable before it is rendered")
+
+	// Once drawn, the same key answers it: the latch blocks only the invisible
+	// window, it does not break ordinary gates.
+	rendered := prompt.View()
+	require.Contains(t, stripANSI(rendered), "Proceed?", "the gate must be on screen")
+
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd, "a rendered ordinary gate must answer with Enter")
+	msg, ok := cmd().(AnsweredMsg)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Yes"}, msg.Answers)
+}
+
+// TestUnspecifiedKindIsTreatedAsConsent is the acceptance test for BLOCKING 1
+// (e1138): "absent" must never read as "ordinary" at the render point. A gate
+// whose kind is the empty/unspecified value — a legacy row, or a client on a
+// daemon that predates the kind field — renders as a consent gate, so a bare
+// Enter cannot answer it.
+func TestUnspecifiedKindIsTreatedAsConsent(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	// No Kind set: the zero value is ZhengmingKindUnspecified.
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "unlabelled-gate",
+		MinisterID: "chancellor",
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	require.NotNil(t, prompt.answering)
+	assert.True(t, prompt.answering.Consent,
+		"an unlabelled gate must be treated as consent-requiring, not ordinary")
+
+	_ = prompt.View() // render it
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Nil(t, cmd, "a bare Enter must not answer an unlabelled gate")
+}
+
+// TestCtrlYOnOrdinaryGateIsInert pins the TRUE contract of ctrl+y on a
+// non-consent gate (e1138) — and corrects the claim its code comment makes.
+//
+// The comment at the `case "ctrl+y":` arm says ctrl+y "is not swallowed —
+// fall through so it behaves as an unbound key rather than disappearing". That
+// is not what the code does: `break` leaves the switch, and the only statement
+// after it is `return p, nil`, so updateAnswering still returns with no command
+// exactly as the previous `return p, nil` did. `break` and `return p, nil` are
+// behaviourally identical here, which is why no test distinguishes them.
+//
+// The real invariant worth holding is the one a future author could break by
+// "fixing" the fall-through: an ordinary gate must not be answered by ctrl+y.
+// Pinned so the mode, the gate and the "no answer" outcome are all asserted.
+func TestCtrlYOnOrdinaryGateIsInert(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "ordinary-ctrl-y",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Proceed?",
+			Summary: "Proceed?",
+			Options: []string{"Yes", "No"},
+		}},
+	})
+	_ = prompt.View() // render so the gate is answerable at all
+
+	modeBefore := prompt.ViCurrentMode
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
+	require.Nil(t, cmd, "ctrl+y must not answer an ordinary gate")
+	assert.Equal(t, "ordinary-ctrl-y", prompt.ActiveAnsweringRequest(),
+		"the ordinary gate must remain armed after ctrl+y")
+	assert.Equal(t, modeBefore, prompt.ViCurrentMode,
+		"ctrl+y must not change the prompt mode")
 }

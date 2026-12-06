@@ -83,7 +83,7 @@ func (m *mockZhengmingMinister) SystemPrompt() string    { return "" }
 func (m *mockZhengmingMinister) Tools() []Tool           { return nil }
 func (m *mockZhengmingMinister) Run(ctx context.Context) { <-ctx.Done() }
 
-func (m *mockZhengmingMinister) RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+func (m *mockZhengmingMinister) RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 	if m.requestZhengmingFn != nil {
 		return m.requestZhengmingFn(ctx, key, questions, priority, callerMinisterID)
 	}

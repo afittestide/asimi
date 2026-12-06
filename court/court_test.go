@@ -1999,7 +1999,7 @@ func TestRequestZhengming_SetsSessionID(t *testing.T) {
 		Summary: "proceed check",
 		Options: []string{tools.AnswerApproveEdict, tools.AnswerReject},
 	}}
-	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "secretary")
+	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindEdictSuggestion, storage.PriorityNormal, "secretary")
 	require.NoError(t, err)
 
 	// Verify the zhengming record has the session ID
@@ -2033,7 +2033,7 @@ func TestRequestZhengming_NilSessionLeavesSessionIDEmpty(t *testing.T) {
 		Summary: "proceed check",
 		Options: []string{tools.AnswerApproveEdict, tools.AnswerReject},
 	}}
-	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "secretary")
+	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindEdictSuggestion, storage.PriorityNormal, "secretary")
 	require.NoError(t, err)
 
 	var req storage.Zhengming
@@ -2091,7 +2091,7 @@ func TestRequestZhengming_UsesCallingMinisterSessionID(t *testing.T) {
 		Summary: "proceed check",
 		Options: []string{tools.AnswerApproveEdict, tools.AnswerReject},
 	}}
-	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "chancellor")
+	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindEdictSuggestion, storage.PriorityNormal, "chancellor")
 	require.NoError(t, err)
 
 	// The zhengming record should carry the SAGE's session ID, not the chancellor's
@@ -2138,7 +2138,7 @@ func TestRequestZhengming_EmptySessionIDWhenMinisterLookupNil(t *testing.T) {
 		Options: []string{tools.AnswerApproveEdict, tools.AnswerReject},
 	}}
 	// Caller is "chancellor" but getMinister is nil, so lookup fails
-	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "chancellor")
+	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindEdictSuggestion, storage.PriorityNormal, "chancellor")
 	require.NoError(t, err)
 
 	var req storage.Zhengming
@@ -2187,7 +2187,7 @@ func TestRequestZhengming_EmptySessionIDWhenMinisterNotFound(t *testing.T) {
 		Summary: "proceed check",
 		Options: []string{tools.AnswerApproveEdict, tools.AnswerReject},
 	}}
-	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "nonexistent")
+	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindEdictSuggestion, storage.PriorityNormal, "nonexistent")
 	require.NoError(t, err)
 
 	var req storage.Zhengming
@@ -2238,7 +2238,7 @@ func TestRequestZhengming_EmptySessionIDWhenMinisterHasNoSession(t *testing.T) {
 		Options: []string{tools.AnswerApproveEdict, tools.AnswerReject},
 	}}
 	// "chancellor" exists but has no session → SessionID should be empty
-	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "chancellor")
+	requestID, err := zr.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindEdictSuggestion, storage.PriorityNormal, "chancellor")
 	require.NoError(t, err)
 
 	var req storage.Zhengming
@@ -2441,7 +2441,7 @@ func TestCourt_RequestZhengming_CreatesDBRecord(t *testing.T) {
 		Options: []string{"Option A", "Option B"},
 	}}
 
-	requestID, err := s.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "chancellor")
+	requestID, err := s.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindClarification, storage.PriorityNormal, "chancellor")
 	require.NoError(t, err)
 	assert.NotEmpty(t, requestID)
 
@@ -2470,7 +2470,7 @@ func TestCourt_RequestZhengming_UrgentPrioritySetsShorterTimeout(t *testing.T) {
 		Options: []string{"A", "B"},
 	}}
 
-	requestID, err := s.RequestZhengming(context.Background(), key, questions, storage.PriorityUrgent, "chancellor")
+	requestID, err := s.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindClarification, storage.PriorityUrgent, "chancellor")
 	require.NoError(t, err)
 
 	var req storage.Zhengming
@@ -2498,7 +2498,7 @@ func TestCourt_RequestZhengming_EmitsEvent(t *testing.T) {
 		Options: []string{"Option A", "Option B"},
 	}}
 
-	requestID, err := s.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "chancellor")
+	requestID, err := s.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindClarification, storage.PriorityNormal, "chancellor")
 	require.NoError(t, err)
 
 	var events []storage.TianEvent
@@ -2541,7 +2541,7 @@ func TestCourt_RequestZhengming_FiresCallbackOnCaller(t *testing.T) {
 		Options: []string{"Option A", "Option B"},
 	}}
 
-	_, err := s.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "chancellor")
+	_, err := s.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindClarification, storage.PriorityNormal, "chancellor")
 	require.NoError(t, err)
 
 	assert.True(t, sageRaised, "onZhengmingRaised should fire on the calling minister (sage)")
@@ -2595,7 +2595,7 @@ func TestRequestZhengming_ContextSessionIDOverridesMinisterLookup(t *testing.T) 
 	}}
 
 	// callerMinisterID is "" — no minister to look up, but context has the ID
-	requestID, err := s.RequestZhengming(ctxWithSession, key, questions, storage.PriorityNormal, "")
+	requestID, err := s.RequestZhengming(ctxWithSession, key, questions, storage.ZhengmingKindClarification, storage.PriorityNormal, "")
 	require.NoError(t, err)
 
 	var req storage.Zhengming
@@ -2642,7 +2642,7 @@ func TestRequestZhengming_ContextSessionIDWithMinisterSession(t *testing.T) {
 	key := storage.EdictKey{ID: 1, Username: config.OSUsername(), Project: cfg.Project}
 	questions := storage.ZhengmingQuestions{{Text: "OK?", Options: []string{"A", "B"}}}
 
-	requestID, err := s.RequestZhengming(ctxWithSession, key, questions, storage.PriorityNormal, "secretary")
+	requestID, err := s.RequestZhengming(ctxWithSession, key, questions, storage.ZhengmingKindClarification, storage.PriorityNormal, "secretary")
 	require.NoError(t, err)
 
 	var req storage.Zhengming
@@ -2683,7 +2683,7 @@ func TestRequestZhengming_FallbackToMinisterSessionWhenNoContextSession(t *testi
 	key := storage.EdictKey{ID: 1, Username: config.OSUsername(), Project: cfg.Project}
 	questions := storage.ZhengmingQuestions{{Text: "OK?", Options: []string{"A", "B"}}}
 
-	requestID, err := s.RequestZhengming(context.Background(), key, questions, storage.PriorityNormal, "secretary")
+	requestID, err := s.RequestZhengming(context.Background(), key, questions, storage.ZhengmingKindClarification, storage.PriorityNormal, "secretary")
 	require.NoError(t, err)
 
 	var req storage.Zhengming
@@ -8574,4 +8574,132 @@ func TestPersistedIntentApprovalZhengming_PostRestartFallback(t *testing.T) {
 	var execCount int64
 	require.NoError(t, db.Model(&RitualExecution{}).Where("edict_id = ?", eFeedback.ID).Count(&execCount).Error)
 	assert.Zero(t, execCount, "freeform feedback without live waiter must not fall through to ResumeEdict")
+}
+
+// TestCourt_RequestZhengming_PersistsKind verifies R6 (e1138): the gate's class
+// is stored on the row by the raiser, so classification never depends on the
+// position of an option.
+func TestCourt_RequestZhengming_PersistsKind(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := NewCourt(db, cfg, nil, slog.Default())
+
+	key := storage.EdictKey{ID: 5, Username: config.OSUsername(), Project: cfg.Project}
+	// Options deliberately stored in a non-canonical order.
+	questions := storage.ZhengmingQuestions{{
+		Text:    "Approve intent?",
+		Options: []string{tools.AnswerCancelEdict, tools.AnswerApproveIntent},
+	}}
+
+	requestID, err := s.RequestZhengming(context.Background(), key, questions,
+		storage.ZhengmingKindIntentApproval, storage.PriorityNormal, "chancellor")
+	require.NoError(t, err)
+
+	var req storage.Zhengming
+	require.NoError(t, db.First(&req, "request_id = ?", requestID).Error)
+	assert.Equal(t, storage.ZhengmingKindIntentApproval, req.Kind,
+		"the kind must be persisted, regardless of option order")
+	assert.True(t, IsIntentApprovalRequest(&req),
+		"a reordered intent gate must still classify as an intent approval")
+}
+
+// TestCourt_RequestZhengming_RecordsPresentation verifies R3 (e1138): the Court
+// records, per gate, that it was presented to a client and when, so "was the
+// Ruler shown the gate?" is answerable from the record rather than a log
+// post-mortem.
+func TestCourt_RequestZhengming_RecordsPresentation(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := NewCourt(db, cfg, nil, slog.Default())
+
+	var presented []string
+	s.SetNotify(func(msg any) {
+		if m, ok := msg.(ZhengmingPendingMsg); ok {
+			presented = append(presented, m.RequestID)
+		}
+	})
+
+	key := storage.EdictKey{ID: 9, Username: config.OSUsername(), Project: cfg.Project}
+	questions := storage.ZhengmingQuestions{{Text: "Proceed?", Options: []string{"Yes", "No"}}}
+	requestID, err := s.RequestZhengming(context.Background(), key, questions,
+		storage.ZhengmingKindClarification, storage.PriorityNormal, "secretary")
+	require.NoError(t, err)
+	require.Contains(t, presented, requestID, "sanity: the gate must be delivered")
+
+	var req storage.Zhengming
+	require.NoError(t, db.First(&req, "request_id = ?", requestID).Error)
+	require.NotNil(t, req.PresentedAt, "presentation must be recorded on the row, not only in a log")
+}
+
+// TestLegacyReplacementGateSurvivesKindBackfill is the regression test for a
+// data-loss defect in this edict's own migration. The pre-e1138 backfill maps
+// option[0]=="Approve edict" to ZhengmingKindEdictSuggestion unconditionally,
+// but the pre-e1138 classification it claims to mirror was
+// "edict suggestion AND EdictID>0". Applying the option-only half to a gate that
+// targets an existing edict destroys the replacement identity, and the Ruler's
+// subsequent approval then creates a SECOND edict instead of replacing the
+// intended one. A backfill must not resolve a row more narrowly than the
+// fallback it is standing in for.
+func TestLegacyReplacementGateSurvivesKindBackfill(t *testing.T) {
+	db := setupCourtTestDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := NewCourt(db, cfg, nil, slog.Default())
+	require.NotNil(t, s)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.ctx, s.cancel = ctx, cancel
+	defer cancel()
+	go s.ritualGuard.Run(ctx)
+
+	target, err := s.CreateEdict("", "original intent", "")
+	require.NoError(t, err)
+	key := target.Key()
+	require.NoError(t, storage.NewSealService(db).GrantSeal(key, "ruler", "intent", nil))
+
+	// A replace_edict gate raised before the kind column existed.
+	legacy := storage.Zhengming{
+		RequestID:  "zm-legacy-replacement",
+		EdictID:    target.ID,
+		Username:   key.Username,
+		Project:    key.Project,
+		MinisterID: "secretary",
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "replacement intent",
+			Summary: "replace",
+			Options: []string{tools.AnswerApproveEdict, tools.AnswerReject},
+		}},
+		Status:   storage.ZhengmingPending,
+		Priority: storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&legacy).Error)
+	require.True(t, isEdictReplacementRequest(&legacy),
+		"sanity: before the backfill the legacy fallback classifies it as a replacement")
+
+	// The migration this edict ships against an already-populated database.
+	require.NoError(t, storage.PostGormMigrate(db, key.Username))
+
+	var after storage.Zhengming
+	require.NoError(t, db.First(&after, "request_id = ?", "zm-legacy-replacement").Error)
+	require.True(t, isEdictReplacementRequest(&after),
+		"a backfilled legacy replacement gate must keep its replacement identity (kind=%q)", after.Kind)
+
+	// The Ruler approves: the intended edict's intent must be replaced, in place.
+	s.ritualGuard.PublishEvent(key, storage.EventZhengmingAnswered, storage.JSON{
+		"request_id": "zm-legacy-replacement",
+		"answer":     tools.AnswerApproveEdict,
+	})
+
+	require.Eventually(t, func() bool {
+		var got storage.Edict
+		if err := db.First(&got, "id = ?", target.ID).Error; err != nil {
+			return false
+		}
+		return got.Intent == "replacement intent"
+	}, 2*time.Second, 20*time.Millisecond,
+		"the Ruler's approval must replace the intended edict's intent")
+
+	var minted []storage.Edict
+	require.NoError(t, db.Where("intent = ?", "replacement intent").Find(&minted).Error)
+	require.Len(t, minted, 1, "no second edict may be minted for a replacement approval")
+	require.Equal(t, target.ID, minted[0].ID, "the replacement must land on the intended edict")
 }

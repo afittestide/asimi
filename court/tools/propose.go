@@ -258,7 +258,7 @@ func (t ProposeTool) Call(ctx context.Context, input string) (string, error) {
 		Username: t.Ctx.Username,
 		Project:  t.Ctx.Project,
 	}
-	requestID, err := t.Requester.RequestZhengming(ctx, key, questions, parsePriority(params.Priority), t.Ctx.MinisterID)
+	requestID, err := t.Requester.RequestZhengming(ctx, key, questions, storage.ZhengmingKindProposal, parsePriority(params.Priority), t.Ctx.MinisterID)
 	if err != nil {
 		return "", fmt.Errorf("failed to submit proposal zhengming: %w", err)
 	}

@@ -106,9 +106,10 @@ uses this to initialise (or re-initialise) its Bifrost LLM client.
 `SetContext` is **idempotent** — it can be called at any time to push
 runtime configuration updates (model switch, OAuth token refresh, etc.)
 without reconnecting. Protocol versioning is declared in `PingResult.Protocol`
-against `rpc.CurrentProtocol` (currently `2`, bumped when `MCPStatus` was
-added in edict 661); clients refuse to adopt a daemon speaking a different
-protocol.
+against `rpc.CurrentProtocol` (currently `3`, bumped when the *kind* was
+added to the zhengming wire types in edict 1138; previously `2`, bumped
+when `MCPStatus` was added in edict 661); clients refuse to adopt a daemon
+speaking a different protocol.
 
 ## 4. Method catalog — TUI → daemon
 

@@ -294,8 +294,8 @@ type Rituals []*RitualDef
 // fields behave exactly like match entries: anchored-regex filters against
 // the event payload's "type" and "action" values.
 type RitualTrigger struct {
-	Event  string            `yaml:"event,omitempty"` // Event type that triggers this ritual
-	Type   string            `yaml:"type,omitempty"`  // Flat filter on payload "type" (anchored regex)
+	Event  string            `yaml:"event,omitempty"`  // Event type that triggers this ritual
+	Type   string            `yaml:"type,omitempty"`   // Flat filter on payload "type" (anchored regex)
 	Action string            `yaml:"action,omitempty"` // Flat filter on payload "action" (anchored regex)
 	Filter map[string]string `yaml:"match,omitempty"`  // payload matching; empty = no filtering
 }
@@ -639,15 +639,15 @@ type RitualRunner struct {
 	// requests are dispatched concurrently. Guarding them together keeps a
 	// step's view consistent across the whole injected set (edict 1036).
 	cfgMu             sync.RWMutex
-	sandboxConfig     *config.SandboxConfig                                       // injected by ConfigureModel
-	mandate           *config.Mandate                                             // injected by SetMandate (edict 1036)
-	projectSlug       string                                                      // injected by ConfigureModel
-	idleTimeout       time.Duration                                               // max silence before a step is aborted (0 = default)
-	heartbeatInterval time.Duration                                               // liveness touch interval during a step (0 = default)
-	waitZhengming     func(ctx context.Context, requestID string) (string, error)                                                                                            // injected by Court
-	requestZhengming  func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) // injected by Court
-	isolatedHost      bool                                                        // skip sandbox steps when true
-	atifAgentName     string                                                      // ATIF agent name for ritual step sessions
+	sandboxConfig     *config.SandboxConfig                                                                                                                                                                          // injected by ConfigureModel
+	mandate           *config.Mandate                                                                                                                                                                                // injected by SetMandate (edict 1036)
+	projectSlug       string                                                                                                                                                                                         // injected by ConfigureModel
+	idleTimeout       time.Duration                                                                                                                                                                                  // max silence before a step is aborted (0 = default)
+	heartbeatInterval time.Duration                                                                                                                                                                                  // liveness touch interval during a step (0 = default)
+	waitZhengming     func(ctx context.Context, requestID string) (string, error)                                                                                                                                    // injected by Court
+	requestZhengming  func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) // injected by Court
+	isolatedHost      bool                                                                                                                                                                                           // skip sandbox steps when true
+	atifAgentName     string                                                                                                                                                                                         // ATIF agent name for ritual step sessions
 	// getRunner resolves the per-edict runner for an execution. Injected by
 	// the Court; nil falls back to the Court-wide runner (r.runner).
 	getRunner func(edictID uint) (runners.Runner, error)

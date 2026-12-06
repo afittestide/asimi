@@ -49,7 +49,11 @@ type zhengmingRaisedFirer interface {
 // RequestZhengming creates a clarification request in the DB, notifies the
 // UI, fires the onZhengmingRaised callback on the calling minister (if any),
 // and emits a zhengming_requested event.
-func (s *Court) RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+//
+// kind is the authoritative class of the gate (R6, e1138). It is persisted so
+// every consumer — automation, the Court's answer handler, the audit trail —
+// classifies by identity rather than by the position of an option.
+func (s *Court) RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 	requestID := GenerateID("zhengming", fmt.Sprintf("%d", key.ID), callerMinisterID, fmt.Sprintf("%v", questions), time.Now().String())
 
 	// Prefer session ID from context (the session that's actually executing
@@ -77,6 +81,7 @@ func (s *Court) RequestZhengming(ctx context.Context, key storage.EdictKey, ques
 		MinisterID: callerMinisterID,
 		SessionID:  sessionID,
 		Questions:  questions,
+		Kind:       kind,
 		Priority:   priority,
 		Status:     storage.ZhengmingPending,
 		TimeoutAt:  time.Now().Add(24 * time.Hour),
@@ -104,18 +109,36 @@ func (s *Court) RequestZhengming(ctx context.Context, key storage.EdictKey, ques
 			MinisterID: callerMinisterID,
 			ChannelID:  tools.ChannelIDFromContext(ctx),
 			Questions:  questions,
+			Kind:       kind,
 			Priority:   priority,
 		})
+		s.recordZhengmingPresented(requestID, callerMinisterID, kind)
 	}
 
 	s.PublishEvent(key, "zhengming_requested", storage.JSON{
 		"request_id":  requestID,
 		"minister_id": callerMinisterID,
 		"questions":   questions,
+		"kind":        string(kind),
 		"priority":    string(priority),
 	})
 
 	return requestID, nil
+}
+
+// recordZhengmingPresented records that a gate was sent to a client, at a level
+// visible by default and on the persisted row (R3, e1138). A keystroke log alone
+// cannot answer "was the Ruler shown the gate?"; it must be answerable from the
+// record. PresentedAt keeps the first presentation time, so later re-deliveries
+// (a reconnect, a re-open from :gates) do not erase the original.
+func (s *Court) recordZhengmingPresented(requestID, ministerID string, kind storage.ZhengmingKind) {
+	slog.Info("zhengming gate presented to client",
+		"request_id", requestID, "minister_id", ministerID, "kind", string(kind))
+	if err := s.db.Model(&storage.Zhengming{}).
+		Where("request_id = ? AND presented_at IS NULL", requestID).
+		Update("presented_at", time.Now()).Error; err != nil {
+		slog.Warn("failed to record zhengming presentation", "request_id", requestID, "error", err)
+	}
 }
 
 // WaitForZhengming blocks until the zhengming answer arrives or ctx is cancelled.

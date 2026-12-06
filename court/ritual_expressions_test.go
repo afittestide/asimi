@@ -4617,7 +4617,7 @@ func TestRequestRulerIntentApproval_Outcomes(t *testing.T) {
 		events = append(events, emittedEvent{key: k, evType: eventType, payload: payload})
 		return uint(len(events))
 	}
-	runner.requestZhengming = func(ctx context.Context, k storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+	runner.requestZhengming = func(ctx context.Context, k storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 		capturedChannel, _ = ctx.Value(tools.ChannelIDKey{}).(string)
 		capturedQuestions = questions
 		capturedPriority = priority

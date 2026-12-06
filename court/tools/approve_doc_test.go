@@ -112,7 +112,7 @@ type reviewRequester struct {
 	asked []storage.ZhengmingQuestions
 }
 
-func (r *reviewRequester) RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+func (r *reviewRequester) RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
 	r.asked = append(r.asked, questions)
 	return "req-1", nil
 }

@@ -1129,3 +1129,20 @@ func TestReconnectingClient_SessionSeams_NonTransportErrorIsNotRetried(t *testin
 		t.Errorf("factory calls = %d, want 0: a non-transport error must not trigger a reconnect", got)
 	}
 }
+
+// TestCurrentProtocolCoversKindField pins BLOCKING 1 (edict 1138): the zhengming
+// wire types gained a *kind* (ZhengmingPendingMsg.Kind, storage.Zhengming.Kind/
+// PresentedAt), so the protocol must be at least 3. A client that adopted an
+// older daemon would decode an empty kind, render an intent gate as ordinary,
+// and let a bare Enter answer it — e1137 through version skew.
+func TestCurrentProtocolCoversKindField(t *testing.T) {
+	if CurrentProtocol < 3 {
+		t.Fatalf("CurrentProtocol = %d; the zhengming kind field requires >= 3", CurrentProtocol)
+	}
+	if ProtocolCompatible(PingResult{Protocol: 2}) {
+		t.Fatal("a v2 daemon must NOT be compatible: it cannot carry the gate kind")
+	}
+	if !ProtocolCompatible(PingResult{Protocol: CurrentProtocol}) {
+		t.Fatal("a daemon at the current protocol must be compatible")
+	}
+}

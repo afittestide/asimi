@@ -119,7 +119,7 @@ type RitualGuard struct {
 
 	// Zhengming functions injected by Court
 	waitForZhengming func(ctx context.Context, requestID string) (string, error)
-	requestZhengming func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error)
+	requestZhengming func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error)
 	deliverZhengming func(answer ZhengmingAnswer) bool
 
 	// recoveryMu blocks event-driven rituals during recovery prompts
@@ -138,7 +138,7 @@ type RitualGuardOpts struct {
 	CancelRitual     func(channelID string, cause error) // cancels a ritual's streaming context
 	Version          string                              // Application version for health checks
 	WaitForZhengming func(ctx context.Context, requestID string) (string, error)
-	RequestZhengming func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error)
+	RequestZhengming func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error)
 	DeliverZhengming func(answer ZhengmingAnswer) bool
 	// FlatlineRunners stops and removes idle per-edict containers. Injected by
 	// the Court; piggybacks the existing stale-ritual ticker.

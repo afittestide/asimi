@@ -2305,41 +2305,47 @@ func (s *Court) RunShellCommand(ctx context.Context, input runners.Input) (runne
 
 // IsIntentApprovalRequest reports whether a zhengming request is an intent
 // approval gate raised by the drafting ritual.
+//
+// Identity is the persisted kind (R6, e1138). Option position is consulted only
+// for a legacy row that predates the kind column, via EffectiveKind; reordering
+// a current gate's options can no longer reclassify it.
 func IsIntentApprovalRequest(req *storage.Zhengming) bool {
-	return req != nil && len(req.Questions) > 0 && len(req.Questions[0].Options) > 0 && req.Questions[0].Options[0] == tools.AnswerApproveIntent
+	return req != nil && req.EffectiveKind() == storage.ZhengmingKindIntentApproval
 }
 
 // isEdictSuggestionRequest reports whether a zhengming request is an edict
-// suggestion (as created by new_edict/replace_edict): a single question whose
-// first option approves edict creation. Answers to such requests only create
-// or replace an edict when they explicitly equal "Approve edict".
+// suggestion raised by new_edict. Answers to such requests only create an edict
+// when they explicitly equal "Approve edict".
 func isEdictSuggestionRequest(req *storage.Zhengming) bool {
-	if req == nil || len(req.Questions) == 0 || len(req.Questions[0].Options) == 0 {
-		return false
-	}
-	return req.Questions[0].Options[0] == tools.AnswerApproveEdict
+	return req != nil && req.EffectiveKind() == storage.ZhengmingKindEdictSuggestion
 }
 
 // isProposalRequest reports whether a zhengming request was submitted through
-// the general propose tool: a single question whose first option approves the
-// proposal. Proposal answers are resolved strictly by HandleZhengmingResponse
-// via ProposalRegistry.ApplyResponse and must never create a spurious edict.
+// the general propose tool. Proposal answers are resolved strictly by
+// HandleZhengmingResponse via ProposalRegistry.ApplyResponse and must never
+// create a spurious edict.
 func isProposalRequest(req *storage.Zhengming) bool {
-	if req == nil || len(req.Questions) == 0 || len(req.Questions[0].Options) == 0 {
-		return false
-	}
-	return req.Questions[0].Options[0] == tools.AnswerApproveProposal
+	return req != nil && req.EffectiveKind() == storage.ZhengmingKindProposal
 }
 
 // isEdictReplacementRequest reports whether a zhengming request was raised by
-// the replace_edict tool: an edict suggestion targeting an existing edict
-// (EdictID > 0). Since suggest_edict is gone, replace_edict is the only tool
-// that mints this shape, so the shape IS the request kind — the approval
-// handler branches on it rather than on EdictID > 0 alone, because that test
-// conflates "has a target" with "means to replace" for every other prompt
+// the replace_edict tool — a request whose kind is edict_replacement (or, for a
+// legacy row, an edict suggestion carrying a target). The approval handler
+// branches on the request kind rather than on EdictID > 0 alone, because that
+// test conflates "has a target" with "means to replace" for every other prompt
 // shape (ask_ruler gates, ritual approvals).
 func isEdictReplacementRequest(req *storage.Zhengming) bool {
-	return isEdictSuggestionRequest(req) && req.EdictID > 0
+	if req == nil {
+		return false
+	}
+	if req.Kind != storage.ZhengmingKindUnspecified {
+		return req.Kind == storage.ZhengmingKindEdictReplacement
+	}
+	// Legacy row (pre-kind schema): the old classification applied to it was
+	// "edict suggestion carrying a target". EffectiveKind has already applied
+	// that fallback, so a legacy edict-suggestion WITH a target is a
+	// replacement; without a target it is a plain suggestion.
+	return req.EffectiveKind() == storage.ZhengmingKindEdictSuggestion && req.EdictID > 0
 }
 
 // stripIssueRef removes the "Issue-Ref:" annotation the suggestion tools

@@ -6394,6 +6394,8 @@ func TestAnsweringEditMsg_EdictActionMenu_ExitsAnsweringMode(t *testing.T) {
 	// Set up answering mode first
 	showEdictActionMenu(model, 42)
 	require.NotNil(t, model.prompt().answering, "should be in answering mode")
+	// A gate is answerable only once it has been rendered (R1, e1138).
+	model.prompt().View()
 
 	// Navigate to "Edit" and press Enter in PromptComponent.Update
 	editIdx := -1
@@ -11343,10 +11345,10 @@ func TestGatesCommandPrunesStaleRequests(t *testing.T) {
 		{RequestID: "live-gate", EdictID: 42, MinisterID: "forge",
 			Priority: string(storage.PriorityNormal), CreatedAt: time.Now().Add(-time.Minute)},
 		{RequestID: "orphan-gate", EdictID: 43, MinisterID: "secretary",
-			Priority:   string(storage.PriorityNormal),
-			Stale:      true, // no live waiter, no live ritual
-			CreatedAt:  time.Now().AddDate(0, -3, -17), // the 3.5-month-old orphan
-			Questions:  []string{"stale?"},
+			Priority:  string(storage.PriorityNormal),
+			Stale:     true,                           // no live waiter, no live ritual
+			CreatedAt: time.Now().AddDate(0, -3, -17), // the 3.5-month-old orphan
+			Questions: []string{"stale?"},
 		},
 	}}}
 	model.tabs.DismissWelcome()
@@ -11881,4 +11883,106 @@ func TestIntentApprovalZhengming_DismissesWelcomeAndKeepsFocusOnKeypress(t *test
 	reopened.retireAnsweredGate("zm-reconnect-42")
 	assert.False(t, reopened.renderedZhengmingBodies["zm-reconnect-42"],
 		"retireAnsweredGate must delete requestID from renderedZhengmingBodies")
+}
+
+// TestEditorRequestHandsoffPrintsContent is the acceptance test for R8 (e1138):
+// an EditorRequest is never answered unchanged under handsoff without the
+// content being emitted. "Unchanged" must mean "shown, not edited", not a
+// silent consent.
+func TestEditorRequestHandsoffPrintsContent(t *testing.T) {
+	model := newTestModel(t)
+	model.handsoff = true
+	model.tabs.DismissWelcome()
+
+	chat := model.tabs.Content().Chat
+	require.NotNil(t, chat)
+	before := len(chat.Messages)
+
+	resultChan := make(chan tools.EditorResult, 1)
+	const doc = "the document the ruler must see"
+	model.handleCustomMessages(tools.EditorRequest{
+		Content:    doc,
+		Filename:   "doc.md",
+		ResultChan: resultChan,
+	})
+
+	select {
+	case res := <-resultChan:
+		require.Equal(t, tools.EditorUnchanged, res.Outcome)
+	case <-time.After(time.Second):
+		t.Fatal("handsoff EditorRequest must reply, not hang")
+	}
+
+	require.Greater(t, len(chat.Messages), before, "handsoff must emit the document into the chat")
+	emitted := false
+	for _, m := range chat.Messages {
+		if strings.Contains(m.Content, doc) {
+			emitted = true
+			break
+		}
+	}
+	assert.True(t, emitted, "the EditorRequest content must be emitted before an unchanged reply")
+}
+
+// TestGateClassSurvivesOptionReordering is the acceptance test for R6 at the TUI
+// layer: the intent gate is presented as a consent gate by its Kind, regardless
+// of the order of its options.
+func TestGateClassSurvivesOptionReordering(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	// Options in the "wrong" order: approve is not first.
+	nm, _ := model.handleCustomMessages(court.ZhengmingPendingMsg{
+		RequestID:  "reordered-consent",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent?",
+			Options: []string{tools.AnswerCancelEdict, tools.AnswerApproveIntent},
+		}},
+	})
+	updated, ok := nm.(TUIModel)
+	require.True(t, ok)
+
+	require.NotNil(t, updated.prompt().answering)
+	assert.True(t, updated.prompt().answering.Consent,
+		"a reordered intent gate must still be a consent gate")
+}
+
+// TestEscCancelsRenderedGateInTUI is the acceptance test for BLOCKING 3
+// (e1138): the consent hint promises "or esc to cancel", so esc must actually
+// reach the rendered gate and cancel it — not be swallowed by vi-mode
+// transitions before the prompt. Before this fix, esc reached the TUI's vi-mode
+// handling first and merely toggled mode while the gate stayed armed.
+func TestEscCancelsRenderedGateInTUI(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	handleConsent := func(m *TUIModel) {
+		m.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
+			RequestID:  "esc-cancel-gate",
+			MinisterID: "chancellor",
+			Kind:       storage.ZhengmingKindIntentApproval,
+			Questions: storage.ZhengmingQuestions{{
+				Text:    "Approve intent?",
+				Summary: "Approve intent?",
+				Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+			}},
+		})
+		_ = m.prompt().View() // render it so it is answerable
+	}
+	handleConsent(model)
+	require.Equal(t, "esc-cancel-gate", model.prompt().ActiveAnsweringRequest())
+
+	// esc must produce an AnsweringCancelMsg for the gate.
+	newModel, cmd := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEsc})
+	updated := newModel.(TUIModel)
+	require.NotNil(t, cmd, "esc on a rendered gate must be delivered to the prompt, not swallowed")
+	cancelMsg, ok := cmd().(AnsweringCancelMsg)
+	require.True(t, ok, "esc must emit AnsweringCancelMsg for the rendered gate")
+	assert.Equal(t, "esc-cancel-gate", cancelMsg.RequestID)
+
+	// And the mode must not have been flipped to vi-normal by the esc.
+	assert.NotEqual(t, "normal", updated.Mode, "esc must not merely toggle vi mode while a gate is armed")
 }

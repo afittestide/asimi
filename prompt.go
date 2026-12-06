@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/afittestide/asimi/court"
+	"github.com/afittestide/asimi/storage"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
@@ -46,6 +47,12 @@ type PromptComponent struct {
 	viInsertKeyMap   textarea.KeyMap
 	answering        *AnsweringState   // currently rendered answering state
 	pendingAnswering []*AnsweringState // Ruler requests waiting to be rendered
+	// renderedAnsweringRequest is the request ID last drawn by View. Answering
+	// input is accepted only for a gate that has actually been drawn: a gate
+	// that is armed but not on screen must never consume a keystroke (R1,
+	// e1138). "Armed but invisible" is therefore not answerable, not merely
+	// discouraged.
+	renderedAnsweringRequest string
 	// pendingMenu holds at most one local UI affordance (the edict action
 	// menu) that is not on screen. It lives in its own slot, never in the
 	// Ruler-request queue: a menu is not a decision awaiting an answer, so it
@@ -85,6 +92,13 @@ type AnsweringState struct {
 	Questions []AnsweringQuestion
 	Answers   []string // collected answers
 	Current   int      // index of current question being answered
+	// Consent marks a Ruler consent gate (an intent approval). Such a gate is
+	// answered only by an explicit confirmation key (ctrl+y), never by a bare
+	// Enter: consent cannot be given by accident (R2, e1138).
+	Consent bool
+	// ConsentHint is set when the Ruler pressed a key a consent gate refuses
+	// (a bare Enter) so the prompt can say what deliberate consent looks like.
+	ConsentHint bool
 	// NotARequest marks a local answering state that is not a Court
 	// zhengming request (the edict action menu): it is a UI affordance, not a
 	// decision awaiting the Ruler's answer. Such states are shown but never
@@ -280,6 +294,11 @@ func (p *PromptComponent) CalculateDesiredHeight() int {
 			h += countVisualLines(wordwrap.String(opt, optionWidth))
 		}
 
+		// The consent hint line, when the gate is a consent gate.
+		if p.answering.Consent {
+			h++
+		}
+
 		if p.MaxHeight > 0 && h > p.MaxHeight {
 			return p.MaxHeight
 		}
@@ -462,6 +481,12 @@ func (p *PromptComponent) HandleZhengmingPending(msg court.ZhengmingPendingMsg) 
 		Title:     fmt.Sprintf("Zhengming: %s asks", msg.MinisterID),
 		Questions: aq,
 		Answers:   make([]string, len(aq)),
+		// Fail closed on an absent kind (R6, e1138): "absent" must never read as
+		// "ordinary". A gate whose class could not be established — a legacy row,
+		// or a client on a daemon that predates the kind field — is treated as
+		// consent-requiring, so it can never be answered by an accidental keypress.
+		// This mirrors IsAutoAnswerable's failure to close on the empty kind.
+		Consent: msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified,
 	})
 }
 
@@ -618,9 +643,13 @@ func (p *PromptComponent) ShowMenu(state *AnsweringState) {
 	p.pendingMenu = state
 }
 
-// activateAnswering makes state the one on screen.
+// activateAnswering makes state the one on screen. The newly shown state is
+// not yet rendered: answering input stays refused until View has drawn it
+// (R1, e1138), so a gate can never be answered in the frame before the Ruler
+// could see it.
 func (p *PromptComponent) activateAnswering(state *AnsweringState) {
 	p.answering = state
+	p.renderedAnsweringRequest = ""
 	p.ViCurrentMode = ViModeAnswering
 	p.viPendingOp = ""
 	p.TextArea.Blur()
@@ -1003,8 +1032,12 @@ func (p PromptComponent) Update(msg interface{}) (PromptComponent, tea.Cmd) {
 	var cmd tea.Cmd
 
 	if keyMsg, ok := msg.(tea.KeyMsg); ok {
-		// Answering mode: intercept all keys
-		if p.answering != nil {
+		// Answering input is accepted only for a gate that has actually been
+		// drawn. A gate that is armed but not on screen must never consume a
+		// keystroke as its answer (R1, e1138): the interception is conditional
+		// on the gate having been rendered, so "armed but invisible" is not
+		// answerable rather than merely discouraged.
+		if p.answering != nil && p.answering.RequestID == p.renderedAnsweringRequest {
 			return p.updateAnswering(keyMsg)
 		}
 		// No gate is on screen but some are parked (the Ruler chose Chat on the
@@ -1100,11 +1133,15 @@ func (p PromptComponent) Update(msg interface{}) (PromptComponent, tea.Cmd) {
 	return p, cmd
 }
 
-// View renders the prompt component
-func (p PromptComponent) View() string {
+// View renders the prompt component. It records which gate was actually drawn:
+// answering input is accepted only for a gate that has been rendered (R1,
+// e1138), so an armed-but-invisible gate cannot consume a keystroke.
+func (p *PromptComponent) View() string {
 	if p.answering != nil {
+		p.renderedAnsweringRequest = p.answering.RequestID
 		return p.viewAnswering()
 	}
+	p.renderedAnsweringRequest = ""
 	content := p.TextArea.View()
 	// Parked gates are still open requests. Say so on the typable prompt so the
 	// Ruler knows a decision is outstanding and how to get back to it.
@@ -1163,6 +1200,18 @@ func (p PromptComponent) viewAnswering() string {
 		}
 	}
 
+	// A consent gate names the deliberate key that gives consent, so the Ruler
+	// is never guessing which keystroke counts. Once a bare Enter has been
+	// refused, say so in the same line.
+	if a.Consent {
+		b.WriteByte('\n')
+		hint := "⚖ Consent gate: press ctrl+y to confirm — Enter does not answer"
+		if a.ConsentHint {
+			hint = "⚖ Enter refused: press ctrl+y to confirm your consent, or esc to cancel"
+		}
+		b.WriteString(lipgloss.NewStyle().Bold(true).Render(hint))
+	}
+
 	return p.Style.Render(b.String())
 }
 
@@ -1182,14 +1231,26 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 	case "k", "up":
 		q.Selected = (q.Selected - 1 + totalOptions) % totalOptions
 	case "enter":
-		slog.Info("User hit enter in answering", "selected", q.Selected, "len", len(q.Options))
-		if q.Options[q.Selected] == "Chat" {
-			requestID := a.RequestID
-			return p, func() tea.Msg {
-				return AnsweringChatMsg{RequestID: requestID}
-			}
+		// A consent gate is answered only by an explicit confirmation key. A
+		// bare Enter is the most incidental key on the keyboard and once became
+		// a Ruler seal meant for something else (e1138). Refuse it and say what
+		// is required, so the refusal is legible rather than a dead key.
+		if a.Consent {
+			a.ConsentHint = true
+			slog.Info("refused bare enter on consent gate", "request_id", a.RequestID, "selected", q.Selected)
+			return p, nil
 		}
-		return p.advanceAnswer(q.Options[q.Selected])
+		slog.Info("User hit enter in answering", "selected", q.Selected, "len", len(q.Options))
+		return p.commitAnswer(a, q)
+	case "ctrl+y":
+		// Deliberate consent: only a key the Ruler cannot press by accident.
+		// On a non-consent gate, ctrl+y is not swallowed — fall through so it
+		// behaves as an unbound key rather than disappearing (e1138).
+		if !a.Consent {
+			break
+		}
+		slog.Info("consent gate confirmed explicitly", "request_id", a.RequestID, "selected", q.Selected)
+		return p.commitAnswer(a, q)
 	case "esc":
 		return p, func() tea.Msg { return AnsweringCancelMsg{RequestID: a.RequestID} }
 	case "ctrl+n":
@@ -1201,6 +1262,18 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 		return p, nil
 	}
 	return p, nil
+}
+
+// commitAnswer applies the selected option: Chat arms chat capture, anything
+// else is recorded as the answer.
+func (p PromptComponent) commitAnswer(a *AnsweringState, q *AnsweringQuestion) (PromptComponent, tea.Cmd) {
+	if q.Options[q.Selected] == "Chat" {
+		requestID := a.RequestID
+		return p, func() tea.Msg {
+			return AnsweringChatMsg{RequestID: requestID}
+		}
+	}
+	return p.advanceAnswer(q.Options[q.Selected])
 }
 
 // advanceAnswer records the answer and moves to the next question or completes

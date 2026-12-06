@@ -1072,7 +1072,7 @@ func NewAskRulerZhengmingGate(opts AskRulerGateOpts) ZhengmingGate {
 				},
 			}}
 
-			reqID, err := opts.Requester.RequestZhengming(ctx, key, questions, storage.PriorityNormal, ministerID)
+			reqID, err := opts.Requester.RequestZhengming(ctx, key, questions, storage.ZhengmingKindClarification, storage.PriorityNormal, ministerID)
 			if err != nil {
 				return nil, fmt.Errorf("request zhengming for %s/%s: %w", serverID, p.ToolName, err)
 			}
@@ -1102,7 +1102,7 @@ func NewAskRulerZhengmingGate(opts AskRulerGateOpts) ZhengmingGate {
 						AnswerRejectClassification,
 					},
 				}}
-				adjReqID, err := opts.Requester.RequestZhengming(ctx, key, adjQuestions, storage.PriorityNormal, ministerID)
+				adjReqID, err := opts.Requester.RequestZhengming(ctx, key, adjQuestions, storage.ZhengmingKindClarification, storage.PriorityNormal, ministerID)
 				if err != nil {
 					return nil, fmt.Errorf("request adjusted permissions for %s/%s: %w", serverID, p.ToolName, err)
 				}
