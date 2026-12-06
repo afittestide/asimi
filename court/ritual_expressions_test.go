@@ -1676,6 +1676,45 @@ func TestGetInfrastructureTemplates_ResolvesAgainstProjectRoot(t *testing.T) {
 	assert.True(t, dirInfo.IsDir(), ".agents/sandbox should be a directory")
 }
 
+func TestGetInfrastructureTemplates_MergesSandboxRecipesIntoExistingJustfile(t *testing.T) {
+	projectRoot := t.TempDir()
+	existing := "test:\n    go test ./...\n"
+	require.NoError(t, os.WriteFile(filepath.Join(projectRoot, "Justfile"), []byte(existing), 0o644))
+
+	registry := NewRitualRegistry()
+	runner := NewRitualRunner(registry, nil, nil, nil, nil, nil, repo.RepoInfo{
+		ProjectRoot: projectRoot,
+		Slug:        "test/project",
+	})
+
+	_, err := runner.getInfrastructureTemplates(context.Background(), nil)
+	require.NoError(t, err)
+
+	content, err := os.ReadFile(filepath.Join(projectRoot, "Justfile"))
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "test:\n    go test ./...", "existing recipes should be kept")
+	assert.Regexp(t, `(?m)^build-sandbox:`, string(content), "existing Justfile should gain build-sandbox recipe")
+	assert.Regexp(t, `(?m)^clean-sandbox:`, string(content), "existing Justfile should gain clean-sandbox recipe")
+}
+
+func TestGetInfrastructureTemplates_KeepsParameterizedSandboxRecipe(t *testing.T) {
+	projectRoot := t.TempDir()
+	existing := "@build-sandbox env:\n    echo building {{env}}\n\nclean-sandbox:\n    echo clean\n"
+	require.NoError(t, os.WriteFile(filepath.Join(projectRoot, "Justfile"), []byte(existing), 0o644))
+
+	runner := NewRitualRunner(NewRitualRegistry(), nil, nil, nil, nil, nil, repo.RepoInfo{
+		ProjectRoot: projectRoot,
+		Slug:        "test/project",
+	})
+
+	_, err := runner.getInfrastructureTemplates(context.Background(), nil)
+	require.NoError(t, err)
+
+	content, err := os.ReadFile(filepath.Join(projectRoot, "Justfile"))
+	require.NoError(t, err)
+	assert.Equal(t, existing, string(content), "parameterized and quiet sandbox recipes should not be duplicated")
+}
+
 func TestGetInfrastructureTemplates_PreservesExistingFiles(t *testing.T) {
 	projectRoot := t.TempDir()
 
