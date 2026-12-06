@@ -5,7 +5,7 @@ All [Semantic Versions](https://semver.org/spec/v2.0.0.html) of this project and
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.19.0] - 2026-12-06
 
 ### Added
 
@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`project-init` templates carry patterns again, not this repository's infrastructure** — a new project no longer inherits Asimi's base image, apt repositories, or package set: the template Dockerfile returns to a placeholder base image the establish-infrastructure step replaces, a generic package set (`git`, `curl`, `ripgrep`, `just`), no gcloud or gh apt repositories, and no `GOTOOLCHAIN` override. The unused template `.dockerignore` (which excluded `vendor`) is deleted, the template `build-sandbox` recipe drops one host's `--disk-size`/`prune` tuning, and the `PROJECT_NAME := "CHANGE_ME"` marker is restored so the configured slug reaches the generated Justfile and the image tag matches `.agents/asimi.conf` (e1154, supersedes e1131's template half)
 - **A Bedrock model's first request no longer fails on an invented token ceiling** — the session sent a 262144 output cap that exceeded the model's real 128000 limit and the provider rejected the request outright (HTTP 400, "The maximum tokens you requested exceeds the model limit of 128000"). The request now carries no cap at all (see Changed, e1135), so the class is removed at the source rather than repaired after the fact; the earlier learn-the-cap-from-the-error-and-retry repair (e1069) is retired with it
+- **Live MCP trial bugs: proposal dialogs were invisible, `stdio` `list_tools` could hang, a rejected batch was silently accepted, and the shell rubric was wrong** — proposals raised in a live MCP session now surface as visible dialogs instead of being lost behind the prompt, the `stdio` bridge treats connection teardown as terminal so `list_tools` cannot wait forever on a dead server, a rejected classification batch is checked and reported rather than counted as success, and the shell rubric's wording was corrected to match what it grades; the `list_tools` deadline and tool-count bound are configurable (e1106)
+- **Legacy non-integer `edict_id` values no longer blind the ledger or raise phantom rituals** — rows carrying a garbage `edict_id` are healed once into the `EdictIDUnattributable` sentinel, audited across all three tables that store one, the migration read is hardened, and those newly-readable rows can no longer dispatch a ritual for an edict that never existed (e1153)
 
 ## [0.18.0] - 2026-11-29
 
