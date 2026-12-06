@@ -1537,6 +1537,10 @@ func (m TUIModel) handleCtrlC() (tea.Model, tea.Cmd) {
 	// the session actually stops; the toast below confirms the keystroke.
 	m.ctrlCLastPress = now
 	activeTab := m.tabs.ActiveTab()
+	// Jump to the latest output and follow it, as G does.
+	if chat := m.tabs.ChatByTab(activeTab.Target); chat != nil {
+		chat.ScrollToBottom()
+	}
 	if activeTab.Streaming {
 		// On a ritual tab, pause instead of killing the ritual goroutine.
 		// This cancels only the step's LLM stream, keeping the ritual alive

@@ -201,6 +201,26 @@ func TestSingleCtrlCDoesNotQuit(t *testing.T) {
 	require.False(t, tuiModel.ctrlCLastPress.IsZero(), "Should record last press time")
 }
 
+// TestSingleCtrlCScrollsChatToBottom tests that a single Ctrl-C scrolls the
+// active chat to the bottom and re-enables auto-scroll.
+func TestSingleCtrlCScrollsChatToBottom(t *testing.T) {
+	model := NewTUIModel(mockConfig(), nil, nil, nil, nil, nil, nil, nil)
+	chat := model.tabs.ChatByTab(model.tabs.ActiveTab().Target)
+	require.NotNil(t, chat)
+	chat.SetSize(50, 5)
+	for i := 0; i < 30; i++ {
+		chat.AddMessage(fmt.Sprintf("line %d", i))
+	}
+	chat.ScrollUpOneLine()
+	chat.AutoScroll = false
+
+	model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+
+	require.True(t, chat.AutoScroll, "CTRL-C should re-enable auto-scroll")
+	require.False(t, chat.UserScrolled, "CTRL-C should scroll to the bottom")
+	require.True(t, chat.Viewport.AtBottom(), "CTRL-C should scroll to the bottom")
+}
+
 func TestDoubleCtrlCToQuit(t *testing.T) {
 	model := NewTUIModel(mockConfig(), nil, nil, nil, nil, nil, nil, nil)
 
