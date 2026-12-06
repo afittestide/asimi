@@ -871,14 +871,6 @@ func handleUpdateCommand(model *TUIModel, args []string) tea.Cmd {
 
 func handleUpdateConfirm(model *TUIModel) tea.Cmd {
 	return func() tea.Msg {
-		// Show updating message
-		if program != nil {
-			msg := NewChatMsgBuilder(systemPrefix)
-			msg.WriteLn("Downloading and installing update...")
-			msg.WriteLn("This may take a moment.")
-			program.Send(showContextMsg{content: msg.String()})
-		}
-
 		// Perform update
 		err := SelfUpdate(utils.AsimiVersion)
 		if err != nil {
