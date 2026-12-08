@@ -355,3 +355,39 @@ func (b *Bridge) MarkRejected(serverID string, proposals []ToolProposal) {
 		b.updateToolStatusLocked(serverID, normalized, dt.schemaHash, ToolStateUnclassified, "", false)
 	}
 }
+
+// AllDiscoveredHandled reports whether every discovered tool on serverID is
+// already in a terminal/in-flight handled state (proposed, sealed, denied,
+// preclassified) or was rejected by the Ruler for the same schema hash.
+func (b *Bridge) AllDiscoveredHandled(serverID string, discovered []ToolDescriptor) bool {
+	if len(discovered) == 0 {
+		return false
+	}
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	statusByTool := make(map[string]ToolStatus)
+	if st, ok := b.servers[serverID]; ok {
+		for _, ts := range st.Tools {
+			statusByTool[ts.Name] = ts
+		}
+	}
+
+	for _, d := range discovered {
+		if ts, ok := statusByTool[d.Name]; ok {
+			switch ts.State {
+			case ToolStateProposed, ToolStateSealed, ToolStateDenied, ToolStatePreclassified:
+				continue
+			}
+		}
+		key := toolKey{serverID: serverID, toolName: d.Name}
+		if rejHash, ok := b.rejected[key]; ok {
+			if d.SchemaHash == "" || rejHash == d.SchemaHash {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}

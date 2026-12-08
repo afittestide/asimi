@@ -1721,14 +1721,17 @@ func TestGetInfrastructureTemplates_SlugSubstitution(t *testing.T) {
 	_, err := runner.getInfrastructureTemplates(context.Background(), nil)
 	require.NoError(t, err)
 
-	// Check Justfile has the slug substituted
+	// The marker must be replaced with the resolved slug: the generated
+	// Justfile's PROJECT_NAME and asimi.conf's image_name must name the same
+	// project, so build-sandbox tags the image the runner looks up.
 	justfileContent, err := os.ReadFile(filepath.Join(projectRoot, "Justfile"))
 	require.NoError(t, err)
-	assert.Contains(t, string(justfileContent), "PROJECT_NAME := `git")
-	// Edict 775: the generated Justfile's PROJECT_NAME must lowercase the
-	// org/repo slug (via tr) so build-sandbox tags and the runner's lookup
-	// agree on a lowercase image tag.
-	assert.Contains(t, string(justfileContent), `tr '[A-Z]' '[a-z]'`)
+	assert.Contains(t, string(justfileContent), `PROJECT_NAME := "myorg/myrepo"`,
+		"the configured slug must reach the generated Justfile")
+	assert.NotContains(t, string(justfileContent), "CHANGE_ME",
+		"the PROJECT_NAME marker must be substituted, not left in place")
+	assert.NotContains(t, string(justfileContent), "git config",
+		"PROJECT_NAME must come from the resolved slug, not a shell expression derived from the git remote")
 
 	// Check asimi.conf has slug-based image name
 	confContent, err := os.ReadFile(filepath.Join(projectRoot, ".agents", "asimi.conf"))

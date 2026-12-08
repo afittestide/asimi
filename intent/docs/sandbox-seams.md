@@ -23,7 +23,7 @@ A committed file may **request** a seam; it may never grant one.
 | 6 | **Host network** | `internal/runners/podman.go` — `s.NetNS = {NSMode: Host}` | **entire host network namespace**; localhost services reachable | implicit, unconditional — **NOT GATED** |
 | 7 | Host runner / `run_on_host` | `court/tool_dispatch.go`, `court/tools/shell.go` | commands run **on the host**, unsandboxed | **GATED**: a `run_on_host`/`safe_run_on_host` pattern is only a *request*; execution requires the mandate's explicit `SeamHostExec` grant, checked in `Court.CheckHostCommand`. No grant (the no-dialog case) → typed refusal |
 | 8 | `--isolated-host` | `court/court.go`, `headless.go` | bypasses the sandbox entirely | CLI flag — **NOT GATED, deliberately**: an operator's explicit command-line choice, outside the mandate's reach. No seam row corresponds to it and the dialog never implies it is covered |
-| 9 | MCP servers (`[[mcp.servers]]`) | `court/mcp/bridge.go`, `internal/config/mandate.go` | `stdio` subprocesses spawned **on the host**, unsandboxed, with host env access | **GATED**: `[[mcp.servers]]` is only a *request*; spawning requires a `SeamMCPServer` grant (`Selections.MCPServers[id]` or `Selections.AllowAll`). Off by default, included in "Allow all", stripped by `BuildMandate` when ungranted, fail-closed (zero servers) under `RestrictiveMandate` |
+| 9 | MCP servers (`[[mcp.servers]]`) | `court/mcp/bridge.go`, `internal/config/mandate.go` | `stdio` subprocesses spawned **on the host**, unsandboxed, with host env access | **GATED**: `[[mcp.servers]]` is only a *request*; spawning requires a `SeamMCPServer` grant, either by ticking its own row (`Selections.MCPServers[id]`) or via "Allow all" (which grants every requested seam *except* host execution). Off by default, stripped by `BuildMandate` when ungranted, fail-closed (zero servers) under `RestrictiveMandate` |
 
 ## What edict 1036 scoped
 
@@ -105,10 +105,10 @@ only *requests* a writable bind; the Ruler must still open it in the dialog).
   - **vocabulary** — `config.SeamMCPServer` (`"mcp_server"`) enumerates each
     configured `[[mcp.servers]]` entry in `config.SessionSeams(cfg)` showing
     its `id`, `command`, and `env`.
-  - **off by default, included in "Allow all"** — MCP servers start **off by
-    default** and are stripped unless granted via `Selections.MCPServers[id]`
-    or `Selections.AllowAll` ("Allow all" checks MCP server rows while still
-    excluding `SeamHostExec`).
+  - **no blanket host execution** — MCP servers start **off by default** and are
+    admitted either by ticking their own row (`Selections.MCPServers[id] =
+    true`) or via "Allow all", which grants every requested seam *except* host
+    execution (`SeamHostExec` — the only seam `ToggleAllowAll` skips).
   - **stripping & fail closed** — `BuildMandate` strips every ungranted server
     from `Mandate.Config.MCP.Servers` and records auditable `Grant` entries.
     `RestrictiveMandate` (no-dialog / headless) grants zero servers and spawns
@@ -144,7 +144,8 @@ A mandate is **read-only by default**. The only widening path is an explicit
 Ruler grant. Reach *into* the sandbox (mounts, env — seams 2-3) is separate
 from unsandboxed host execution (host runner — seam 7, `Selections.HostExec`;
 and MCP `stdio` servers — seam 9, `Selections.MCPServers`). "Allow all" covers
-in-sandbox assets and MCP servers, and never grants host execution.
+in-sandbox assets and, for MCP servers, admits them too — but it never grants
+host execution (`SeamHostExec` is only ever granted by its own row).
 
 ## The no-dialog default
 

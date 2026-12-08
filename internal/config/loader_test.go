@@ -2277,6 +2277,7 @@ id = "filesystem"
 transport = "stdio"
 command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
 env = ["NODE_ENV=production", "LOG_LEVEL=warn"]
+ping = true
 default_permissions = "r--------"
 
 [[mcp.servers.tools]]
@@ -2321,6 +2322,10 @@ permissions = "rwxrwxrwx"
 	assert.Equal(t, "stdio", fsSrv.Transport)
 	assert.Equal(t, []string{"npx", "-y", "@modelcontextprotocol/server-filesystem", "."}, fsSrv.Command)
 	assert.Equal(t, []string{"NODE_ENV=production", "LOG_LEVEL=warn"}, fsSrv.Env)
+	// edict 1106: `ping` must survive decoding. It is the opt-in for MCP
+	// `ping` liveness; a misspelled koanf tag would silently leave every
+	// server on the list_tools fallback with no other test failing.
+	assert.True(t, fsSrv.Ping, "ping = true must be decoded from user config")
 	assert.Equal(t, "r--------", fsSrv.DefaultPermissions)
 	require.Len(t, fsSrv.Tools, 2)
 	assert.Equal(t, MCPToolOverride{Name: "write_file", Permissions: "rw-------"}, fsSrv.Tools[0])
@@ -2330,6 +2335,7 @@ permissions = "rwxrwxrwx"
 	assert.Equal(t, "terminal", termSrv.ID)
 	assert.Equal(t, []string{"asimi-term-mcp"}, termSrv.Command)
 	assert.Equal(t, []string{"TERM=xterm-256color"}, termSrv.Env)
+	assert.False(t, termSrv.Ping, "omitted ping must default to false (list_tools liveness)")
 	assert.Empty(t, termSrv.DefaultPermissions, "repo default_permissions must be stripped")
 	assert.Empty(t, termSrv.Tools, "repo per-tool overrides must be stripped")
 }
@@ -2374,9 +2380,11 @@ func TestMandate_SeamMCPServer_OffByDefaultExcludedFromAllowAllAndStripped(t *te
 	assert.False(t, gTerm.Granted)
 
 	// AllowAllMandate grants env vars and MCP servers: Allow all is the blanket
-// affirmative choice for requested assets, and an unsandboxed stdio MCP server
-// is a requested asset (host execution, seam 7, is the authority that stays on
-// its own row).
+	// affirmative choice for requested assets, and an unsandboxed stdio MCP
+	// server is a requested asset (host execution, seam 7, is the authority
+	// that stays on its own row). Commit f36a7164 moved Allow all to include
+	// MCP servers; this test pins the resulting grant records, not just the
+	// server count.
 	allowAll := AllowAllMandate(42, requested)
 	assert.Equal(t, []string{"SAFE_ENV"}, allowAll.Config.Sandbox.PassthroughEnv)
 	require.Len(t, allowAll.Config.MCP.Servers, 2, "AllowAll grants every requested SeamMCPServer")

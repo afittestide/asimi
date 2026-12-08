@@ -549,7 +549,7 @@ When a step exhausts all `max_retries` attempts, the Court invokes the `report_f
 ### Secretary Tools
 
 **Edict Management:**
-- `new_edict(suggestion, summary, issue_ref?)` — Create a NEW `draft` edict and publish `edict_drafted` (`EventEdictDrafted`) so the `drafting` ritual runs Chancellor intent review before prompting the Ruler. Pass `issue_ref` (e.g. `afittestide/asimi-cli#168`) so the edict is traceable to its issue.
+- `new_edict(suggestion, summary, issue_ref?)` — Create a NEW `draft` edict and publish `edict_drafted` (`EventEdictDrafted`) so the `drafting` ritual runs Chancellor intent review before prompting the Ruler. It opens no `$EDITOR`: the Ruler reviews an intent once, at the consent gate, after the Chancellor approves it. Pass `issue_ref` (e.g. `afittestide/asimi-cli#168`) so the edict is traceable to its issue.
 - `replace_edict(edict_id, suggestion, summary, issue_ref?)` — Replace an existing edict's intent. For a `draft` edict, updates the intent in place immediately (no Ruler Zhengming or `$EDITOR`) and invalidates stale intent seals. For an `intent-approved` / `active` / `blocked` edict, routes an async Zhengming request; on approval the intent is OVERWRITTEN and seals invalidated. Eligibility rule: a `cancelled` or `sealed` edict is NOT a valid replacement target — use `new_edict` instead.
 - `enact_ritual(ritual_name, edict_id)` — Start a ritual for an edict
 - `consult_minister(minister_id, task)` — Dispatch ad-hoc work to another minister
@@ -1008,17 +1008,21 @@ max_output_tokens = 10000
 id = "terminal"
 command = ["asimi-term-mcp"]
 env = ["TERM=xterm-256color"]
+# Stdio MCP servers default to list_tools liveness checks (ping = false);
+# set ping = true if a server prefers MCP ping requests.
+# ping = false
 # Pre-classification is honored ONLY in ~/.config/asimi/asimi.conf;
 # repo-level default_permissions / [[mcp.servers.tools]] in .agents/asimi.conf are ignored.
-# default_permissions = "--x------"
+# default_permissions = "rwx------"
 ```
 
 **Lifecycle & Security Boundaries:**
 1. **Trust-Dialog Gating (`SeamMCPServer`):** Because `stdio` MCP servers run
    unsandboxed on the host, every `[[mcp.servers]]` entry appears in the
-   launch-time trust dialog, starts **off by default**, is **included in
-   "Allow all"**, and spawns zero servers under `RestrictiveMandate`
-   (headless / no-dialog).
+   launch-time trust dialog and starts **off by default**. A server is admitted
+   by ticking its own row **or by "Allow all"**, which grants every requested
+   seam *except* host execution (`SeamHostExec`, the only seam `ToggleAllowAll`
+   skips). Under `RestrictiveMandate` (headless / no-dialog) zero servers spawn.
 2. **Non-Blocking Boot & Reconciliation:** Once granted via `ApplyMandate`,
    the Court boots Bifrost's `MCPManager` asynchronously and runs periodic
    reconciliation over `GetToolPerClient` to detect added, modified, or

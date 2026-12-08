@@ -14,7 +14,15 @@
       given:
         - the edict details
       act: |
-        {{- if not .edict.intent }}
+        {{- if .ruler_edited }}
+        The Ruler edited the draft intent for edict {{ .edict_id }} in $EDITOR. Their edited text
+        is now the current intent and is shown below. It must be preserved VERBATIM: it is the
+        draft to work from, not a finding to address. Do not restate it, do not paraphrase it,
+        and do not call replace_edict to rewrite it. Read it, then stop.
+
+        ## The Ruler's text (preserve verbatim)
+        {{ .edict.intent }}
+        {{- else if not .edict.intent }}
         Write the complete draft intent for edict {{ .edict_id }}{{ if .edict.summary }} ({{ .edict.summary }}){{ end }} using replace_edict (edict_id {{ .edict_id }}).
         {{- if .error }}
 

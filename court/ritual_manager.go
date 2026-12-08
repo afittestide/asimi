@@ -140,6 +140,11 @@ type RitualGuardOpts struct {
 	WaitForZhengming func(ctx context.Context, requestID string) (string, error)
 	RequestZhengming func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error)
 	DeliverZhengming func(answer ZhengmingAnswer) bool
+	// UpdateDraftIntent persists an intent the Ruler edited in $EDITOR during
+	// the intent-consent gate. Backed by Court.UpdateDraftEdict, which refuses
+	// a non-draft target and invalidates the seals earned against the old text
+	// (R2, e1146).
+	UpdateDraftIntent func(key storage.EdictKey, intent string) error
 	// FlatlineRunners stops and removes idle per-edict containers. Injected by
 	// the Court; piggybacks the existing stale-ritual ticker.
 	FlatlineRunners func(context.Context)
@@ -186,6 +191,7 @@ func NewRitualGuard(opts RitualGuardOpts) *RitualGuard {
 	rg.ritualRunner.onRunnerUpgrade = opts.OnRunnerUpgrade
 	rg.ritualRunner.waitZhengming = opts.WaitForZhengming
 	rg.ritualRunner.requestZhengming = opts.RequestZhengming
+	rg.ritualRunner.updateDraftIntent = opts.UpdateDraftIntent
 	// A completed ritual may supersede a pending abort prompt; retire it then,
 	// not only at boot (e1010).
 	rg.ritualRunner.SetRitualCompletedHook(func() {

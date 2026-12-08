@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -587,219 +588,187 @@ func TestEdictToolDescriptionsStateRulerModifiedContract(t *testing.T) {
 	}
 }
 
-// TestNewEdictHonoursReviewInEditorForShortDoc is the acceptance test for R7
-// (e1138): when review_in_editor is set, a document under 500 characters is
-// still sent for review. The threshold must be bypassed, not merely lowered.
-func TestNewEdictHonoursReviewInEditorForShortDoc(t *testing.T) {
-	drafts := &mockDraftCreator{nextID: 88}
-	var reviewed string
-	tool := NewEdictTool{
-		Ctx:    ToolContext{MinisterID: "secretary"},
+// TestNewEdictOpensNoEditor is the acceptance test for R4 (e1146): creating an
+// edict opens NO editor, for any payload length and with or without a host
+// notify seam. The Ruler reviews an intent once, at the consent gate, on the
+// text the Chancellor approved — a review here lands on a draft the Chancellor
+// is about to rewrite and taught the Ruler to stop reading the editor.
+func TestNewEdictOpensNoEditor(t *testing.T) {
+	// A payload well past the old 500-character threshold, so a surviving
+	// threshold cannot pass this test by accident.
+	long := strings.Repeat("A requirement line the Chancellor will rewrite.\n", 40)
+
+	for _, tc := range []struct {
+		name   string
+		tool   NewEdictTool
+		seam   bool
+		schema bool
+	}{
+		{name: "no notify seam, short payload"},
+		{name: "no notify seam, long payload", seam: false},
+		{name: "registered tool with a notify seam", seam: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drafts := &mockDraftCreator{nextID: 88}
+			opened := 0
+			notify := func() func(any) {
+				return func(msg any) {
+					if _, ok := msg.(EditorRequest); ok {
+						opened++
+					}
+				}
+			}
+
+			tool := tc.tool
+			tool.Ctx = ToolContext{MinisterID: "secretary"}
+			tool.Drafts = drafts
+
+			// The registered tool is what production dispatches; if it ever
+			// regrows an editor seam, this asserts the seam is never used.
+			if tc.seam {
+				r := NewToolRegistry()
+				RegisterBuiltinTools(r, ToolRegistrationOpts{
+					Ctx:          testCtx(),
+					DraftCreator: drafts,
+					NotifyFn:     notify,
+				})
+				entry, ok := r.Get("new_edict")
+				if !ok {
+					t.Fatal("new_edict must be registered")
+				}
+				registered, ok := entry.Tool.(NewEdictTool)
+				if !ok {
+					t.Fatalf("new_edict is %T, want NewEdictTool", entry.Tool)
+				}
+				tool = registered
+			}
+
+			suggestion := "short idea"
+			if strings.Contains(tc.name, "long") || tc.seam {
+				suggestion = long
+			}
+			input, _ := json.Marshal(map[string]any{
+				"suggestion":       suggestion,
+				"summary":          "short",
+				"review_in_editor": true, // a stale caller must be ignored, not honoured
+			})
+			out, err := tool.Call(context.Background(), string(input))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if opened != 0 {
+				t.Fatalf("new_edict must open no editor, got %d EditorRequests", opened)
+			}
+			if drafts.called != 1 {
+				t.Fatalf("the draft must be created immediately, got %d creates", drafts.called)
+			}
+			if !strings.Contains(out, `"status":"drafted"`) {
+				t.Fatalf("expected a drafted status, got %s", out)
+			}
+			if strings.Contains(out, "ruler_modified") {
+				t.Fatalf("new_edict must no longer report a review outcome, got %s", out)
+			}
+		})
+	}
+}
+
+// TestNewEdictSchemaOffersNoReview asserts no dead parameter or field is left
+// behind (R4, e1146): the schema must not offer a review the tool never
+// performs, and the struct must not keep the editor seam or the fallback writer
+// that only a review needed.
+func TestNewEdictSchemaOffersNoReview(t *testing.T) {
+	props, ok := (NewEdictTool{}).ParameterSchema()["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("new_edict schema must declare properties")
+	}
+	if _, found := props["review_in_editor"]; found {
+		t.Fatal("new_edict must not offer review_in_editor: the tool opens no editor")
+	}
+	if strings.Contains((NewEdictTool{}).Description(), "review_in_editor") {
+		t.Error("new_edict's description must not promise a review pass")
+	}
+
+	// A dead field is a dead parameter one refactor away from being used again.
+	typ := reflect.TypeOf(NewEdictTool{})
+	for _, dead := range []string{"NotifyFn", "ReviewOut"} {
+		if _, found := typ.FieldByName(dead); found {
+			t.Errorf("new_edict must not keep the %s field: it exists only to open an editor", dead)
+		}
+	}
+}
+
+// TestReplaceEdictDraftAppliesWithoutEditor is the acceptance test for R4's
+// second half (e1146): the drafting loop's draft path applies the Secretary's
+// revision and opens NO editor, so a drafting round raises exactly one review
+// and it is the consent gate. An explicit review_in_editor from a stale caller
+// is ignored, not honoured.
+func TestReplaceEdictDraftAppliesWithoutEditor(t *testing.T) {
+	drafts := &mockDraftUpdater{}
+	ctx, id := setupDraftEdictCtx(t)
+	opened := 0
+	tool := ReplaceEdictTool{
+		Ctx:    ctx,
 		Drafts: drafts,
+		NotifyFn: func() func(any) {
+			return func(msg any) {
+				if _, ok := msg.(EditorRequest); ok {
+					opened++
+				}
+			}
+		},
+	}
+	input, _ := json.Marshal(map[string]any{
+		"edict_id": id, "suggestion": "the Secretary's revision", "summary": "s",
+		"review_in_editor": true,
+	})
+	result, err := tool.Call(context.Background(), string(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opened != 0 {
+		t.Fatalf("replace_edict's draft path must open no editor, got %d EditorRequests", opened)
+	}
+	if drafts.called != 1 {
+		t.Fatalf("the draft must be updated once, got %d", drafts.called)
+	}
+	if !strings.Contains(result, `"status":"updated"`) {
+		t.Fatalf("expected an updated status, got %s", result)
+	}
+	if strings.Contains(result, "review_in_editor") {
+		t.Fatalf("the result must not carry a review contract the draft path no longer has: %s", result)
+	}
+}
+
+// TestReplaceEdictNonDraftReviewKept asserts the out-of-scope path is intact:
+// a large non-draft replacement still gets its $EDITOR review pass.
+func TestReplaceEdictNonDraftReviewKept(t *testing.T) {
+	requester := &reviewRequester{}
+	ctx, id := setupApprovedEdictCtx(t)
+	opened := 0
+	tool := ReplaceEdictTool{
+		Ctx:       ctx,
+		Requester: requester,
 		NotifyFn: func() func(any) {
 			return func(msg any) {
 				req, ok := msg.(EditorRequest)
 				if !ok {
 					return
 				}
-				reviewed = req.Content
-				// The Ruler edits the short document and saves.
-				req.ResultChan <- EditorResult{Outcome: EditorModified, Content: req.Content + " (reviewed)"}
+				opened++
+				req.ResultChan <- EditorResult{Outcome: EditorUnchanged}
 			}
 		},
 	}
-
-	input := `{"suggestion":"short idea","summary":"short","review_in_editor":true}`
-	out, err := tool.Call(context.Background(), input)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if reviewed == "" {
-		t.Fatalf("a document under 500 chars with review_in_editor=true must be sent for review")
-	}
-
-	var res struct {
-		Status   string `json:"status"`
-		Modified string `json:"modified"`
-		Diff     string `json:"diff"`
-		Next     string `json:"next"`
-	}
-	if err := json.Unmarshal([]byte(out), &res); err != nil {
-		t.Fatalf("parse result: %v (raw %s)", err, out)
-	}
-	if res.Status != "ruler_modified" {
-		t.Fatalf("expected ruler_modified, got %q", res.Status)
-	}
-	// Nothing was created: the modification applies nothing.
-	if drafts.called != 0 {
-		t.Errorf("a modified review must create ZERO edicts, got %d", drafts.called)
-	}
-	// The re-call contract is stated explicitly.
-	if !strings.Contains(res.Next, "without review_in_editor") {
-		t.Errorf("the result must state the re-call contract, got %q", res.Next)
-	}
-	if !strings.Contains(res.Modified, "(reviewed)") {
-		t.Errorf("the modified text must be carried back, got %q", res.Modified)
-	}
-}
-
-// TestNewEdictNilNotifyPrintsDocument is the acceptance test for R7's silence
-// rule: a nil notify is not consent and not a review. The document is printed in
-// full before proceeding, rather than skipped silently.
-func TestNewEdictNilNotifyPrintsDocument(t *testing.T) {
-	drafts := &mockDraftCreator{nextID: 9}
-	var out strings.Builder
-	tool := NewEdictTool{
-		Ctx:       ToolContext{MinisterID: "secretary"},
-		Drafts:    drafts,
-		NotifyFn:  nil, // no seam
-		ReviewOut: &out,
-	}
-
-	doc := "a short but explicitly reviewed idea"
 	input, _ := json.Marshal(map[string]any{
-		"suggestion":       doc,
-		"summary":          "short",
-		"review_in_editor": true,
+		"edict_id": id, "suggestion": strings.Repeat("long replacement text. ", 40), "summary": "s",
 	})
 	if _, err := tool.Call(context.Background(), string(input)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-
-	if !strings.Contains(out.String(), doc) {
-		t.Errorf("a nil notify must print the document, got: %q", out.String())
+	if opened != 1 {
+		t.Fatalf("the non-draft path's review is out of e1146's scope and must survive, got %d reviews", opened)
 	}
-	// With no editor, the tool proceeds to create the draft (the review was
-	// shown, not silently dropped).
-	if drafts.called != 1 {
-		t.Errorf("expected the draft to be created after printing, got %d", drafts.called)
-	}
-}
-
-// TestRegisteredNewEdictCarriesNotifySeam is the acceptance test for R7's
-// "wire the seam" rule: the registered new_edict tool actually carries the
-// NotifyFn. An unwired seam relocates the silence.
-func TestRegisteredNewEdictCarriesNotifySeam(t *testing.T) {
-	r := NewToolRegistry()
-	notify := func() func(any) { return func(any) {} }
-	RegisterBuiltinTools(r, ToolRegistrationOpts{
-		Ctx:          testCtx(),
-		DraftCreator: &mockDraftCreator{},
-		NotifyFn:     notify,
-	})
-
-	entry, ok := r.Get("new_edict")
-	if !ok {
-		t.Fatal("new_edict must be registered")
-	}
-	tool, ok := entry.Tool.(NewEdictTool)
-	if !ok {
-		t.Fatalf("new_edict is %T, want NewEdictTool", entry.Tool)
-	}
-	if tool.NotifyFn == nil {
-		t.Fatal("the registered new_edict must carry the notify seam, not a nil one")
-	}
-	if tool.NotifyFn() == nil {
-		t.Fatal("the registered notify seam must resolve to a function")
-	}
-}
-
-// TestRegisteredReplaceEdictCarriesNotifySeam closes the same hole for the other
-// edict tool: replace_edict's $EDITOR review is unreachable unless the
-// registered tool carries the seam. A seam wired for one tool and not the other
-// relocates the silence (R7, e1138).
-func TestRegisteredReplaceEdictCarriesNotifySeam(t *testing.T) {
-	r := NewToolRegistry()
-	notify := func() func(any) { return func(any) {} }
-	RegisterBuiltinTools(r, ToolRegistrationOpts{
-		Ctx:                testCtx(),
-		DraftCreator:       &mockDraftCreator{},
-		DraftUpdater:       &mockDraftUpdater{},
-		ZhengmingRequester: &mockRequester{},
-		NotifyFn:           notify,
-	})
-
-	entry, ok := r.Get("replace_edict")
-	if !ok {
-		t.Fatal("replace_edict must be registered")
-	}
-	tool, ok := entry.Tool.(ReplaceEdictTool)
-	if !ok {
-		t.Fatalf("replace_edict is %T, want ReplaceEdictTool", entry.Tool)
-	}
-	if tool.NotifyFn == nil {
-		t.Fatal("the registered replace_edict must carry the notify seam")
-	}
-	if tool.NotifyFn() == nil {
-		t.Fatal("the registered replace_edict notify seam must resolve to a function")
-	}
-}
-
-// TestNewEdictEditorReviewPrintsWhenNoEditorAvailable pins the third clause of
-// R8 (e1138): where the editor genuinely cannot be opened, the document is
-// printed in full before proceeding — for new_edict's own path, not only for
-// replace_edict's shared helper.
-func TestNewEdictEditorReviewPrintsWhenNoEditorAvailable(t *testing.T) {
-	drafts := &mockDraftCreator{nextID: 11}
-	var out strings.Builder
-	tool := NewEdictTool{
-		Ctx:       ToolContext{MinisterID: "secretary"},
-		Drafts:    drafts,
-		NotifyFn:  nil, // no editor seam at all
-		ReviewOut: &out,
-	}
-	input, _ := json.Marshal(map[string]any{
-		"suggestion":       "an idea that must be shown, not silently accepted",
-		"summary":          "shown",
-		"review_in_editor": true,
-	})
-	if _, err := tool.Call(context.Background(), string(input)); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(out.String(), "an idea that must be shown") {
-		t.Fatalf("the document must be printed when no editor can be opened, got %q", out.String())
-	}
-	if drafts.called != 1 {
-		t.Fatalf("after showing the document the draft proceeds, got %d creates", drafts.called)
-	}
-}
-
-// TestNewEdictDiscardCreatesNothing is the acceptance test for BLOCKING 2
-// (e1138): a deliberate discard of the reviewed document is not consent. On
-// reviewRejected, new_edict must create ZERO edicts and return status
-// "rejected" — mirroring propose.go, not the old fall-through that created the
-// very edict the Ruler discarded.
-func TestNewEdictDiscardCreatesNothing(t *testing.T) {
-	drafts := &mockDraftCreator{nextID: 99}
-	tool := NewEdictTool{
-		Ctx:    ToolContext{MinisterID: "secretary"},
-		Drafts: drafts,
-		NotifyFn: func() func(any) {
-			return func(msg any) {
-				req, ok := msg.(EditorRequest)
-				if !ok {
-					return
-				}
-				req.ResultChan <- EditorResult{Outcome: EditorDiscarded}
-			}
-		},
-	}
-
-	input := `{"suggestion":"an idea","summary":"idea","review_in_editor":true}`
-	out, err := tool.Call(context.Background(), input)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	var res struct {
-		Status string `json:"status"`
-	}
-	if err := json.Unmarshal([]byte(out), &res); err != nil {
-		t.Fatalf("parse result: %v (raw %s)", err, out)
-	}
-	if res.Status != "rejected" {
-		t.Fatalf("a deliberate discard must return status rejected, got %q", res.Status)
-	}
-	if drafts.called != 0 {
-		t.Fatalf("a deliberate discard must create ZERO edicts, got %d", drafts.called)
+	if len(requester.asked) != 1 {
+		t.Fatalf("expected one zhengming request after the review, got %d", len(requester.asked))
 	}
 }
