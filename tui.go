@@ -3541,9 +3541,11 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		// Update available - ask for confirmation
-		question := fmt.Sprintf("%sUpdate available: %s → %s. Do you want to update now?", systemPrefix, utils.AsimiVersion, msg.latest)
-		return m, m.enterYesNoOrAuto(question, true)
+		// Update available - the user already asked for it by typing :update,
+		// so start right away and report progress with a toast.
+		m.commandLine.ClearToasts()
+		m.commandLine.AddToast(fmt.Sprintf("Updating to version %s...", msg.latest), "info", 10*time.Minute)
+		return m, handleUpdateConfirm(&m)
 
 	case updateAvailableMsg:
 		// Background update check found a new version - just set the flag
@@ -3755,6 +3757,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.enterYesNoOrAuto(fmt.Sprintf("Allow `%s` to run?", displayCmd), true)
 
 	case updateCompleteMsg:
+		m.commandLine.ClearToasts()
 		if msg.err != nil {
 			errMsg := NewChatMsgBuilder(systemPrefix)
 			errMsg.WriteLnf("❌ Update failed: %v", msg.err)
@@ -3763,6 +3766,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		m.commandLine.AddToast("Update installed. Run :qa to restart asimi.", "success", 2*time.Hour)
 		successMsg := NewChatMsgBuilder(systemPrefix)
 		successMsg.WriteLn("✓ Update successful!")
 		successMsg.WriteLn("Please restart asimi to use the new version.")

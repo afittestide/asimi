@@ -12077,6 +12077,46 @@ func TestEscCancelsRenderedGateInTUI(t *testing.T) {
 	assert.NotEqual(t, "normal", updated.Mode, "esc must not merely toggle vi mode while a gate is armed")
 }
 
+// TestUpdate_NoConfirmPromptToast verifies that :update skips the yes/no
+// prompt and shows an "Updating to version" toast instead.
+func TestUpdate_NoConfirmPromptToast(t *testing.T) {
+	model := newTestModel(t)
+
+	newModel, _ := model.Update(updateCheckMsg{hasUpdate: true, latest: "1.2.3"})
+	updated := newModel.(TUIModel)
+
+	assert.False(t, updated.commandLine.IsInYesNoMode(), "update should not ask for confirmation")
+	toasts := updated.commandLine.ActiveToasts()
+	require.NotEmpty(t, toasts)
+	assert.Equal(t, "Updating to version 1.2.3...", toasts[len(toasts)-1].Message)
+}
+
+// TestUpdateComplete_ReplacesProgressToast verifies that a successful update
+// swaps the progress toast for a restart hint.
+func TestUpdateComplete_ReplacesProgressToast(t *testing.T) {
+	model := newTestModel(t)
+	model.commandLine.AddToast("Updating to version 1.2.3...", "info", time.Minute)
+
+	newModel, _ := model.Update(updateCompleteMsg{success: true})
+	updated := newModel.(TUIModel)
+
+	toasts := updated.commandLine.ActiveToasts()
+	require.Len(t, toasts, 1)
+	assert.Equal(t, "Update installed. Run :qa to restart asimi.", toasts[0].Message)
+}
+
+// TestUpdateComplete_FailureClearsProgressToast verifies that a failed update
+// removes the progress toast.
+func TestUpdateComplete_FailureClearsProgressToast(t *testing.T) {
+	model := newTestModel(t)
+	model.commandLine.AddToast("Updating to version 1.2.3...", "info", time.Minute)
+
+	newModel, _ := model.Update(updateCompleteMsg{err: errors.New("boom")})
+	updated := newModel.(TUIModel)
+
+	assert.Empty(t, updated.commandLine.ActiveToasts())
+}
+
 // TestZhengmingDialogRendersDocumentInFullExactlyOnce is the end-to-end half of
 // R5's "one render per gate" (e1146). presentZhengmingDialog suppresses the
 // tab's copy whenever GateShowsDocumentWhole says the prompt shows the whole
