@@ -111,6 +111,10 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 	} else {
 		cmd = exec.CommandContext(runCtx, "bash", "-c", input.Command)
 	}
+	// Kill the whole tree on cancel, and stop waiting on output pipes that a
+	// surviving grandchild still holds open.
+	setProcessGroup(cmd)
+	cmd.WaitDelay = time.Second
 	// Children must never emit interactive credential prompts; see
 	// NonInteractiveGitEnv for why. GOCACHE is pinned to the project root so
 	// every edict worktree reuses one shared build cache (see GoCacheEnv);

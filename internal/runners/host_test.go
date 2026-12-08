@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -33,6 +34,30 @@ func TestHostRunnerRunWithBypassApproval(t *testing.T) {
 
 // A spawned command must observe the non-interactive git env so no
 // child can emit a credential prompt.
+// A cancelled host command must return promptly even when the shell forks a
+// child (sleep) that keeps the output pipe open, as `sleep 300; echo` does.
+func TestHostRunnerCancelReturnsForForkedChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses bash and sleep")
+	}
+	runner := NewHostRunner(0, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(ctx, Input{Command: "sleep 300; echo done", BypassApproval: true})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(15 * time.Second):
+		t.Fatal("cancelled host command did not return; forked sleep kept the pipe open")
+	}
+}
+
 func TestHostRunnerForcesNonInteractiveGitEnv(t *testing.T) {
 	runner := NewHostRunner(0, t.TempDir())
 
