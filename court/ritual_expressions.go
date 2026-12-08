@@ -1658,6 +1658,76 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 		if edict.Intent == "" {
 			return fmt.Errorf("edict %d has empty intent", thenKey.ID)
 		}
+
+		// The Ruler reviews the document before being asked to consent to it
+		// (R1, e1146). No size threshold: the Ruler asked to see the intent,
+		// not the intents longer than 500 characters.
+		//
+		// There is exactly one outcome mapping in package court, and it is
+		// here, on tools' own vocabulary — no status of our own is invented.
+		if !exec.hasNotify() {
+			// No editor host: there is no notify seam to carry the request.
+			// A nil seam is not a review and not consent, so the document is
+			// written to the named carrier, the fact is logged, and only then
+			// is the gate raised (R3, e1146). Headless is not this case — it
+			// has a seam and answers EditorUnchanged after printing.
+			out := r.reviewOut
+			if out == nil {
+				out = os.Stderr
+			}
+			fmt.Fprintf(out, "\n--- Edict %d intent for review (no editor available; shown in full) ---\n%s\n--- End ---\n", thenKey.ID, edict.Intent)
+			r.logger.Info("no editor seam for intent review; full intent written to reviewOut",
+				"edict_id", thenKey.ID, "bytes", len(edict.Intent))
+		} else {
+			review, reviewErr := tools.ReviewInEditor(ctx, func(msg any) { exec.notifyAny(msg) }, edict.Intent, fmt.Sprintf("edict_%d_intent.md", thenKey.ID))
+			if reviewErr != nil {
+				// A failed review is not a review. Surface it and do not raise
+				// the gate as though the Ruler had seen the document; this
+				// fails the step and spends a retry (R2, e1146).
+				return fmt.Errorf("edict %d intent review failed: %w", thenKey.ID, reviewErr)
+			}
+			switch review.Outcome {
+			case tools.EditorModified:
+				// The Ruler's saved bytes ARE the intent. Persist before
+				// anything else so the text survives even if a later attempt
+				// exhausts the retry budget (R2, e1146).
+				if r.updateDraftIntent == nil {
+					return fmt.Errorf("cannot persist the Ruler's edited intent for edict %d: updateDraftIntent not configured", thenKey.ID)
+				}
+				if err := r.updateDraftIntent(thenKey, review.Content); err != nil {
+					return fmt.Errorf("failed to persist the Ruler's edited intent for edict %d: %w", thenKey.ID, err)
+				}
+				// Routing through the Court's draft path invalidated the
+				// (chancellor, intent) seal earned against the old text, so no
+				// gate can be raised on it. Flag the drafting act to preserve
+				// the Ruler's text verbatim, and carry the Ruler's revision back
+				// to Chancellor review through the loop's only carrier.
+				if exec.Data == nil {
+					exec.Data = storage.JSON{}
+				}
+				exec.Data["ruler_edited"] = true
+				// This path raises no Zhengming, so no request ID may be left
+				// behind for the then loop to wait on.
+				delete(exec.Data, "pending_zhengming")
+				return fmt.Errorf("%w: the Ruler's edited intent was saved (%d bytes) and the edict is back with the Chancellor", ErrRulerRevisionRequested, len(review.Content))
+			case tools.EditorUnchanged, tools.EditorDiscarded:
+				// Unchanged means reviewed and left as it was; a discard refuses
+				// the document, not the decision. Both raise the gate so the
+				// Ruler answers Approve/Cancel/Chat deliberately (R3, e1146).
+				// Neither grants a seal by itself.
+			case tools.EditorFailed:
+				// A failed review is not a review. ReviewInEditor reports it as
+				// an error too, so this case exists only to keep the type
+				// switch honest: without it a failed outcome would fall through
+				// to raising the gate, which is consent nobody gave (R3, e1146).
+				return fmt.Errorf("edict %d intent review failed: the editor reported a failure", thenKey.ID)
+			default:
+				// Fail closed on any outcome this gate does not know. A new
+				// EditorOutcome must become an error, never a silent approval.
+				return fmt.Errorf("edict %d intent review returned an unrecognised outcome %q; refusing to treat it as consent", thenKey.ID, review.Outcome)
+			}
+		}
+
 		summary := fmt.Sprintf("Approve intent for edict %d", thenKey.ID)
 		if edict.Summary != "" {
 			summary = fmt.Sprintf("Approve intent for edict %d: %s", thenKey.ID, edict.Summary)

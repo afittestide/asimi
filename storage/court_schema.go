@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
+	"strconv"
 	"time"
 
 	"gorm.io/gorm"
@@ -114,6 +116,54 @@ type EdictKey struct {
 	ID       uint   `json:"id"`
 	Username string `json:"username"`
 	Project  string `json:"project"`
+}
+
+// EdictIDUnattributable is the marker stored in an `edict_id` column when the
+// original value names no edict and cannot be attributed to one. It repairs
+// legacy rows whose `edict_id` rested as text (an empty string, 'pending',
+// 'wakeup', …), which no `uint` reader can scan.
+//
+// The value is chosen by what a reader can do with it, not merely by what a
+// writer can store. All three tables below are read through `EdictID uint`, so
+// the marker must:
+//
+//	scan into uint  — MaxUint32 fits every target, including 32-bit;
+//	not collide     — it is far above any real edict id;
+//	be nameable     — EdictIDLabel renders it as "unattributed".
+//
+// `-1` and NULL are rejected for exactly this reason: both store fine, but
+// `database/sql` takes the reflect-uint branch and ParseUint fails, so every
+// reader keeps failing as before. Storing an integer is not reading into a uint.
+//
+// EdictID contract for `zhengming_requests.edict_id`, `tian_events.edict_id`
+// and `tian_event_dlq.edict_id` (正名):
+//
+//	EdictID == 0                 the Court/system key — a LIVE OWNER
+//	                             (court CourtEdictKey()). System events, MCP
+//	                             classification and proposal gates are
+//	                             published under it.
+//	EdictID == EdictIDUnattributable
+//	                             an unattributable legacy row: its provenance
+//	                             is unknown and it names no edict.
+//	EdictID > 0 (other)          the id of the owning edict.
+//
+// This contract is DELIBERATELY DIFFERENT from JudgeVerdict.EdictID and
+// CensorPrecedent.EdictID (see their contracts below), where 0 means "no owning
+// edict". Those tables are not addressed by CourtEdictKey(); these three are.
+// Reading one by analogy with the other is a mistake this edict has had to fix
+// twice — do not inherit it a third time.
+//
+// EdictIDUnattributable is never a filterable edict id: a zero filter keeps
+// meaning "no filter", so the marker cannot be selected deliberately.
+const EdictIDUnattributable uint = math.MaxUint32
+
+// EdictIDLabel renders an edict_id for display. It is the single definition of
+// how the marker is spelled; no call site re-implements it.
+func EdictIDLabel(id uint) string {
+	if id == EdictIDUnattributable {
+		return "unattributed"
+	}
+	return strconv.FormatUint(uint64(id), 10)
 }
 
 // EdictStatus represents the current status of an edict
@@ -314,7 +364,7 @@ func TerminalZhengmingStatus(status ZhengmingStatus) bool {
 // Zhengming represents a clarification request from a minister
 type Zhengming struct {
 	RequestID  string             `gorm:"primaryKey;column:request_id"`
-	EdictID    uint               `gorm:"column:edict_id;index"`
+	EdictID    uint               `gorm:"column:edict_id;index"` // 0 = Court/system key; EdictIDUnattributable = unattributable legacy row.
 	Username   string             `gorm:"column:username"`
 	Project    string             `gorm:"column:project"`
 	MinisterID string             `gorm:"column:minister_id"`
@@ -449,7 +499,7 @@ func (TianEvent) TableName() string {
 type TianEventDLQ struct {
 	ID           uint       `gorm:"primaryKey;autoIncrement"`
 	OriginalID   uint       `gorm:"column:original_id"`
-	EdictID      uint       `gorm:"column:edict_id;index"`
+	EdictID      uint       `gorm:"column:edict_id;index"` // 0 = Court/system key; EdictIDUnattributable = unattributable legacy row.
 	Username     string     `gorm:"column:username"`
 	Project      string     `gorm:"column:project"`
 	EventType    CourtEvent `gorm:"column:event_type"`
@@ -543,6 +593,14 @@ const (
 //
 // No backfill: pre-existing rows have EdictID == 0 and become account
 // history, never gate-relevant.
+//
+// Migration law (e1153): if the edict-level sweep is ever widened to include
+// legacy rows it MUST use null-safe equality
+// (`jv.edict_id = ? OR (jv.edict_id IS NULL AND ? = 0)`), because `NULL = 0` is
+// UNKNOWN and a bare `= 0` predicate silently skips NULL rows. That is the only
+// path by which NULL could become gate-relevant; it must not happen by accident.
+// NULLs in this table are deliberately NOT normalized (2334 rows, all
+// manifest-scoped, provably inert to both gates).
 type JudgeVerdict struct {
 	VerdictID  string         `gorm:"primaryKey;column:verdict_id"`
 	ManifestID string         `gorm:"column:manifest_id;index"`

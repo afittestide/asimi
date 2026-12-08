@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -677,6 +678,13 @@ func PostGormMigrate(db *gorm.DB, slugUser string) error {
 	}
 	slog.Debug("post-GORM migration: rewrote Court project slugs to the verified-user shape")
 
+	// Heal legacy non-integer edict_id values (e1153) before any Go-typed read
+	// touches them. This half repairs boot today; backfillZhengmingKind's
+	// tolerant read repairs the future. Neither substitutes for the other.
+	if err := normalizeUnattributableEdictIDs(db); err != nil {
+		return err
+	}
+
 	// Backfill zhengming_requests.kind for legacy rows (R6, e1138). Kind became
 	// the authoritative gate identity in e1138; rows written before it exist
 	// with the empty kind. Their options are the only evidence available, so
@@ -685,6 +693,68 @@ func PostGormMigrate(db *gorm.DB, slugUser string) error {
 	// and is therefore not auto-answerable.
 	if err := backfillZhengmingKind(db); err != nil {
 		return err
+	}
+	return nil
+}
+
+// unattributableEdictIDTables are the tables whose `edict_id` follows the
+// three-table contract documented at EdictIDUnattributable (0 = Court/system
+// key, marker = unattributable legacy row). tian_event_dlq is included for
+// class completeness and forward safety: it holds no junk today (only
+// MoveToDLQ copies an already-hydrated event.EdictID), but its column is the
+// same declared INTEGER and a future writer must not reintroduce the defect.
+var unattributableEdictIDTables = []string{
+	"zhengming_requests",
+	"tian_events",
+	"tian_event_dlq",
+}
+
+// normalizeUnattributableEdictIDs rewrites every legacy non-integer `edict_id`
+// to EdictIDUnattributable, in flat SQL, with no Go-typed scan of the junk.
+//
+// Two halves, both load-bearing:
+//   - an audit read that cannot itself abort boot, logged at WARN before the
+//     rewrite: destroying provenance must never be silent;
+//   - a single UPDATE scoped to `typeof(edict_id) <> 'integer'`. Under integer
+//     affinity the stored value is an integer, so no new text is created.
+//
+// Idempotent: the marker's typeof is 'integer', so a re-run affects 0 rows.
+// Scoped to edict_id only — username/project are never touched.
+func normalizeUnattributableEdictIDs(db *gorm.DB) error {
+	for _, table := range unattributableEdictIDTables {
+		if !db.Migrator().HasTable(table) {
+			continue
+		}
+		var audit []struct {
+			Original sql.NullString
+			Count    int64
+		}
+		// CAST keeps the distinct-value report readable for every storage class
+		// without letting SQLite hand back a non-string we must type-switch on.
+		if err := db.Raw(fmt.Sprintf(
+			`SELECT CAST(edict_id AS TEXT) AS original, COUNT(*) AS count
+			 FROM %s WHERE typeof(edict_id) <> 'integer' GROUP BY edict_id`, table,
+		)).Scan(&audit).Error; err != nil {
+			return fmt.Errorf("audit %s.edict_id: %w", table, err)
+		}
+		if len(audit) == 0 {
+			continue
+		}
+		for _, row := range audit {
+			slog.Warn("unattributable legacy edict_id",
+				"table", table,
+				"original", row.Original.String,
+				"count", row.Count)
+		}
+		res := db.Exec(fmt.Sprintf(
+			`UPDATE %s SET edict_id = ? WHERE typeof(edict_id) <> 'integer'`, table,
+		), EdictIDUnattributable)
+		if res.Error != nil {
+			return fmt.Errorf("normalize %s.edict_id: %w", table, res.Error)
+		}
+		slog.Warn("normalized unattributable legacy edict_id",
+			"table", table,
+			"rows_affected", res.RowsAffected)
 	}
 	return nil
 }
@@ -705,7 +775,9 @@ func backfillZhengmingKind(db *gorm.DB) error {
 	var rows []struct {
 		RequestID string
 		Question  sql.NullString
-		EdictID   sql.NullInt64
+		// A tolerant read: any unreadable shape (text, NULL, negative, the
+		// marker) must never abort boot the way sql.NullInt64 did (e1153).
+		EdictID legacyEdictID
 	}
 	if err := db.Raw(`SELECT request_id, question, edict_id FROM zhengming_requests WHERE kind IS NULL OR kind = ''`).Scan(&rows).Error; err != nil {
 		return fmt.Errorf("backfill zhengming kind: read legacy rows: %w", err)
@@ -719,7 +791,7 @@ func backfillZhengmingKind(db *gorm.DB) error {
 		if err := json.Unmarshal([]byte(row.Question.String), &qs); err != nil || len(qs) == 0 || len(qs[0].Options) == 0 {
 			continue // unparseable or optionless: leave unspecified, not auto-answerable
 		}
-		kind := legacyZhengmingKindFor(qs[0].Options[0], row.EdictID.Int64)
+		kind := legacyZhengmingKindFor(qs[0].Options[0], row.EdictID.owner)
 		if kind == ZhengmingKindUnspecified {
 			continue
 		}
@@ -732,6 +804,32 @@ func backfillZhengmingKind(db *gorm.DB) error {
 	slog.Debug("post-GORM migration: backfilled zhengming_requests.kind", "rows_affected", updated)
 	return nil
 }
+
+// legacyEdictID is the tolerant read of a legacy `edict_id`. It exists so one
+// unreadable shape can never abort boot the way sql.NullInt64 did (e1153).
+//
+// Its Scan is deliberately type-driven, not text-parsing: only an INTEGER value
+// is accepted as an owner; every other storage class — text, NULL, blob — is
+// coerced to 0 ("no owning edict"). Numeric-looking text cannot even rest as
+// text under INTEGER affinity (INSERT ('42') stores integer 42), so no
+// recoverable owner is lost, and no parser exists to be misused later. That is
+// a review rule of this edict: no text value is ever parsed back into an owner.
+type legacyEdictID struct {
+	owner int64
+}
+
+// Scan implements sql.Scanner. Unreadable shapes coerce to 0 rather than error.
+func (l *legacyEdictID) Scan(value any) error {
+	l.owner = 0
+	if n, ok := value.(int64); ok && n > 0 && n != int64(EdictIDUnattributable) {
+		l.owner = n
+	}
+	return nil
+}
+
+// Value implements driver.Valuer. GORM requires it alongside Scan to treat the
+// field as a scalar, not a relation.
+func (l legacyEdictID) Value() (driver.Value, error) { return l.owner, nil }
 
 // legacyZhengmingKindFor maps a legacy row's first option (and its target) onto
 // the explicit kind vocabulary. It MUST be no narrower than the fallback it

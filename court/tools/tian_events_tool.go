@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -96,6 +95,8 @@ func (t TianLedgerTool) Call(ctx context.Context, input string) (string, error) 
 	}
 
 	query := t.Ctx.DB.Where("username = ? AND project = ?", t.Ctx.Username, t.Ctx.Project)
+	// A zero filter means "no filter". storage.EdictIDUnattributable is never a
+	// filterable edict id, so the marker cannot be selected deliberately.
 	if params.EdictID != 0 {
 		query = query.Where("edict_id = ?", params.EdictID)
 	}
@@ -138,7 +139,7 @@ func (t TianLedgerTool) Call(ctx context.Context, input string) (string, error) 
 	}
 	for i, ev := range events {
 		envelope.Rows[i] = []string{
-			strconv.FormatUint(uint64(ev.EdictID), 10),
+			storage.EdictIDLabel(ev.EdictID),
 			tianEventCell(ev.EventType, ev.Payload),
 			tianRelativeTime(ev.CreatedAt),
 			summaries[i].Detail,

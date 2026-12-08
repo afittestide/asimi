@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 
 	"github.com/afittestide/asimi/storage"
 )
@@ -12,8 +13,13 @@ import (
 // Ruler via Zhengming (an async request). The tool writes nothing itself: on
 // approval the Court overwrites the target edict's intent (no Clarification
 // block, no concatenation) and invalidates its seals; on rejection nothing
-// changes. For suggestions over 500 chars, the Ruler reviews them in $EDITOR
-// first (via reviewInEditor).
+// changes. For non-draft suggestions over 500 chars, the Ruler reviews them in
+// $EDITOR first (via reviewInEditor).
+//
+// A DRAFT target is updated in place with no editor: every revision inside the
+// drafting loop is upstream of the consent gate, and the gate is the review
+// (Ruler ruling, e1146). A review here would be a second review moment on a text
+// the Chancellor has not yet approved.
 //
 // Target eligibility: a cancelled or ruler-sealed edict is NOT a valid
 // replacement target — the call fails before any request is raised. Use
@@ -36,12 +42,13 @@ func (t ReplaceEdictTool) Name() string { return "replace_edict" }
 func (t ReplaceEdictTool) Description() string {
 	return `Replace the intent of an existing edict. ` +
 		`For a draft edict (not yet approved by the Ruler), updates the intent in place immediately ` +
-		`and returns {"status":"updated","edict_id":N} without interrupting the Ruler. ` +
+		`and returns {"status":"updated","edict_id":N} without interrupting the Ruler. A draft is ` +
+		`never reviewed in $EDITOR here: the Ruler reviews an intent once, at the consent gate. ` +
 		`For an intent-approved, active, or blocked edict, routes the replacement to the Ruler via ` +
 		`an async Zhengming request (on approval the edict's intent is overwritten and its seals invalidated). ` +
 		`A cancelled or ruler-sealed edict is not a valid target — use new_edict for those. ` +
-		`If status is "ruler_modified", nothing was saved: integrate the Ruler's modified text ` +
-		`into the suggestion and call replace_edict again — that is the designed loop.`
+		`If status is "ruler_modified", nothing was saved: re-call replace_edict with the modified ` +
+		`text — that is the designed loop.`
 }
 
 func (t ReplaceEdictTool) Call(ctx context.Context, input string) (string, error) {
@@ -88,7 +95,9 @@ func (t ReplaceEdictTool) Call(ctx context.Context, input string) (string, error
 	}
 
 	// Draft edicts are updated in place without interrupting the Ruler so the
-	// Secretary can revise drafts cleanly inside the drafting ritual loop.
+	// Secretary can revise drafts cleanly inside the drafting ritual loop. No
+	// editor opens here: the loop's revisions are upstream of the consent gate,
+	// and the gate is the review (Ruler ruling, e1146).
 	if status == storage.EdictDraft {
 		if t.Drafts == nil {
 			return "", fmt.Errorf("draft updater not configured")
@@ -101,7 +110,7 @@ func (t ReplaceEdictTool) Call(ctx context.Context, input string) (string, error
 
 	// Large suggestions get an $EDITOR review pass before they hit Zhengming
 	// (see new_edict.go for the ruler_modified contract).
-	modified, done, err := reviewSuggestionInEditor(ctx, t.NotifyFn, questionText, "edict_suggestion.md", false, nil, t.Name())
+	modified, done, err := reviewReplacementInEditor(ctx, t.NotifyFn, questionText, "edict_suggestion.md")
 	if err != nil || done {
 		if err != nil {
 			return "", err
@@ -121,6 +130,52 @@ func (t ReplaceEdictTool) Call(ctx context.Context, input string) (string, error
 	}
 
 	return fmt.Sprintf(`{"status":"suggested","request_id":"%s"}`, requestID), nil
+}
+
+// reviewReplacementInEditor runs the $EDITOR review pass for replace_edict's
+// NON-draft path, which still reviews a large replacement before it is routed to
+// the Ruler. The drafting loop gets no review of its own: an intent is reviewed
+// exactly once, at the consent gate, after the Chancellor has read it (Ruler
+// ruling, e1146).
+//
+// It returns (result, done, err): when done is true the caller returns result
+// unchanged (ruler_modified); when done is false the request continues with the
+// original text. When no notify seam is available the document is NOT silently
+// skipped: it is printed in full on stderr so the Ruler can see what is about to
+// be proposed — a nil notify is not consent and not a review.
+func reviewReplacementInEditor(ctx context.Context, notifyFn func() func(any), questionText, filename string) (string, bool, error) {
+	if len(questionText) <= 500 {
+		return "", false, nil
+	}
+	var notify func(any)
+	if notifyFn != nil {
+		notify = notifyFn()
+	}
+	if notify == nil {
+		// No host seam: there is no editor to open. Print the document rather
+		// than pretend a review happened.
+		fmt.Fprintf(os.Stderr, "\n--- Suggestion for review (no editor available; shown in full) ---\n%s\n--- End ---\n", questionText)
+		return "", false, nil
+	}
+	review, err := reviewInEditor(ctx, notify, questionText, filename)
+	if err != nil {
+		return "", false, fmt.Errorf("editor review failed: %w", err)
+	}
+
+	if review.Status == reviewModified {
+		// Nothing was applied. State the re-call contract explicitly so a caller
+		// cannot mistake this for an applied change.
+		recall := "Nothing was applied. Re-call replace_edict with the modified text."
+		originalJSON, _ := json.Marshal(questionText)
+		modifiedJSON, _ := json.Marshal(review.Content)
+		diffJSON, _ := json.Marshal(review.Diff)
+		recallJSON, _ := json.Marshal(recall)
+		return fmt.Sprintf(`{"status":"ruler_modified","original":%s,"modified":%s,"diff":%s,"next":%s}`,
+			originalJSON, modifiedJSON, diffJSON, recallJSON), true, nil
+	}
+	// approved, or a deliberate discard → fall through to the zhengming path,
+	// where the Court records the Ruler's answer.
+	return "", false, nil
 }
 
 func (t ReplaceEdictTool) Format(input, result string, err error) string {

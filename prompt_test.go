@@ -1386,3 +1386,186 @@ func TestCtrlYOnOrdinaryGateIsInert(t *testing.T) {
 	assert.Equal(t, modeBefore, prompt.ViCurrentMode,
 		"ctrl+y must not change the prompt mode")
 }
+
+// TestAnsweringPromptConsentGateShowsDocument asserts an intent-approval gate
+// renders the document, not the summary, and that an absent kind fails closed.
+func TestAnsweringPromptConsentGateShowsDocument(t *testing.T) {
+	intent := "# Edict intent\n\nThe full body of the document."
+	summary := "Approve intent for edict 7: tiny summary"
+
+	for _, kind := range []storage.ZhengmingKind{
+		storage.ZhengmingKindIntentApproval, // a consent gate
+		storage.ZhengmingKindUnspecified,    // absent → fail closed
+	} {
+		prompt := NewPromptComponent(80, 10)
+		prompt.SetScreenHeight(60)
+		prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+			RequestID:  "gate",
+			MinisterID: "chancellor",
+			Kind:       kind,
+			Questions: storage.ZhengmingQuestions{
+				{Text: intent, Summary: summary, Options: []string{"Approve intent", "Cancel edict"}},
+			},
+		})
+		view := stripANSI(prompt.View())
+		if strings.Contains(view, "tiny summary") {
+			t.Errorf("kind %q: the prompt must not replace the document with its summary", kind)
+		}
+		if !strings.Contains(view, "The full body of the document.") {
+			t.Errorf("kind %q: the prompt must show the document", kind)
+		}
+	}
+}
+
+// TestAnsweringPromptOperationalGateKeepsSummary asserts summary substitution
+// survives for an operational gate (no regression to e1138's compact display).
+func TestAnsweringPromptOperationalGateKeepsSummary(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.SetScreenHeight(60)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "gate",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{
+			{Text: "A very long operational question body", Summary: "Short?", Options: []string{"Yes", "No"}},
+		},
+	})
+	view := stripANSI(prompt.View())
+	if !strings.Contains(view, "Short?") {
+		t.Error("an operational gate still shows its summary")
+	}
+}
+
+// TestAnsweringGateHeightMatchesRenderForConsentDocument asserts height and
+// render agree for a consent gate, and that a gate's document is rendered in
+// full exactly once (prompt for a small document, tab for a large one).
+func TestAnsweringGateHeightMatchesRenderForConsentDocument(t *testing.T) {
+	intent := "# Intent\n\nFirst requirement.\nSecond requirement.\nThird requirement."
+	prompt := NewPromptComponent(80, 10)
+	prompt.SetScreenHeight(60) // MaxHeight = 30
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "gate",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{
+			{Text: intent, Summary: "summary", Options: []string{"Approve intent", "Cancel edict"}},
+		},
+	})
+
+	desired := prompt.CalculateDesiredHeight()
+	prompt.SetHeight(desired)
+	plain := stripANSI(prompt.View())
+	contentLines := strings.Count(plain, "\n") + 1 - 2 // minus borders
+	if contentLines != desired {
+		t.Errorf("consent gate view height %d != CalculateDesiredHeight %d", contentLines, desired)
+	}
+	if !prompt.GateShowsDocumentWhole(court.ZhengmingPendingMsg{
+		RequestID:  "gate",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{
+			{Text: intent, Summary: "summary", Options: []string{"Approve intent", "Cancel edict"}},
+		},
+	}) {
+		t.Error("a small document fits the prompt, so the tab copy must be suppressed")
+	}
+
+	// A document far larger than the prompt's budget must not claim to be shown
+	// whole, so the tab keeps the full copy.
+	huge := strings.Repeat("A requirement line.\n", 200)
+	if prompt.GateShowsDocumentWhole(court.ZhengmingPendingMsg{
+		RequestID:  "gate-2",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{
+			{Text: huge, Summary: "summary", Options: []string{"Approve intent", "Cancel edict"}},
+		},
+	}) {
+		t.Error("a document over the prompt's budget must be windowed, leaving the tab the full copy")
+	}
+}
+
+// TestGateShowsDocumentWholeAgreesWithDialog is the boundary test for R5's
+// "rendered in full exactly once" (e1146). GateShowsDocumentWhole decides
+// whether the tab keeps its own copy of the body, so its verdict must agree with
+// what the dialog actually renders for the SAME gate. If it claims "shown
+// whole" for a document the dialog windows, the tab copy is suppressed and the
+// document's tail is rendered nowhere — while the prompt says it is in the tab.
+func TestGateShowsDocumentWholeAgreesWithDialog(t *testing.T) {
+	makeGate := func(text string) court.ZhengmingPendingMsg {
+		return court.ZhengmingPendingMsg{
+			RequestID:  "gate-budget",
+			MinisterID: "chancellor",
+			Kind:       storage.ZhengmingKindIntentApproval,
+			Questions: storage.ZhengmingQuestions{
+				{Text: text, Summary: "summary", Options: []string{"Approve intent", "Cancel edict"}},
+			},
+		}
+	}
+
+	// Walk across the boundary rather than testing one length: a probe that is
+	// off by a line or two must not pass by luck.
+	for _, lines := range []int{3, 20, 23, 24, 25, 26, 27, 28, 30, 40} {
+		body := strings.Join(repeatLines("requirement", lines), "\n")
+
+		prompt := NewPromptComponent(78, 10)
+		prompt.SetScreenHeight(60) // MaxHeight = 30
+		claimsWhole := prompt.GateShowsDocumentWhole(makeGate(body))
+
+		// The real dialog, sized the way View() sizes the prompt.
+		prompt.HandleZhengmingPending(makeGate(body))
+		prompt.SetScreenHeight(60)
+		prompt.SetWidth(78)
+		prompt.SetHeight(prompt.CalculateDesiredHeight())
+		dialogWindowed := strings.Contains(stripANSI(prompt.View()), "full text in the tab")
+
+		if claimsWhole && dialogWindowed {
+			t.Fatalf("%d-line document: GateShowsDocumentWhole says the prompt shows it whole, but the dialog windows it. "+
+				"The tab copy is suppressed on that word, so the document's tail is rendered nowhere", lines)
+		}
+		if !claimsWhole && !dialogWindowed && lines <= 3 {
+			t.Fatalf("%d-line document: a document that fits must not be rendered twice", lines)
+		}
+	}
+}
+
+// repeatLines returns n identical lines.
+func repeatLines(s string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = s
+	}
+	return out
+}
+
+// TestEstablishAnsweringGeometryMatchesView pins the contract its own comment
+// states: establishAnsweringGeometry must sync geometry "exactly as View() would
+// on the next frame" (prompt.go:256-258). View() calls SetScreenHeight and
+// SetWidth unconditionally every frame (tui.go:4519-4520), so a prompt holding
+// geometry from an earlier, larger window MUST be re-sized. As forged it only
+// acts when MaxHeight <= 0 (prompt.go:260), so a stale height survives and the
+// duplication probe prices the gate against a window that no longer exists.
+func TestEstablishAnsweringGeometryMatchesView(t *testing.T) {
+	// A prompt sitting on geometry from a tall window.
+	stale := NewPromptComponent(78, 10)
+	stale.SetScreenHeight(60) // MaxHeight 30
+	stale.SetWidth(78)
+
+	// View() then runs at a 20-row window.
+	asView := stale
+	asView.SetScreenHeight(20)
+	asView.SetWidth(78)
+
+	// The helper is asked the same question.
+	helped := stale
+	helped.establishAnsweringGeometry(20, 78)
+
+	if helped.MaxHeight != asView.MaxHeight {
+		t.Fatalf("establishAnsweringGeometry left MaxHeight=%d while View() would use %d: "+
+			"a stale geometry makes the duplication probe disagree with the renderer it predicts",
+			helped.MaxHeight, asView.MaxHeight)
+	}
+	if helped.Width != asView.Width {
+		t.Fatalf("establishAnsweringGeometry left Width=%d while View() would use %d", helped.Width, asView.Width)
+	}
+}

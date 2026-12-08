@@ -14,7 +14,15 @@
       given:
         - the edict details
       act: |
-        {{- if not .edict.intent }}
+        {{- if .ruler_edited }}
+        The Ruler edited the draft intent for edict {{ .edict_id }} in $EDITOR. Their edited text
+        is now the current intent and is shown below. It must be preserved VERBATIM: it is the
+        draft to work from, not a finding to address. Do not restate it, do not paraphrase it,
+        and do not call replace_edict to rewrite it. Read it, then stop.
+
+        ## The Ruler's text (preserve verbatim)
+        {{ .edict.intent }}
+        {{- else if not .edict.intent }}
         Write the complete draft intent for edict {{ .edict_id }}{{ if .edict.summary }} ({{ .edict.summary }}){{ end }} using replace_edict (edict_id {{ .edict_id }}).
         {{- if .error }}
 
@@ -36,12 +44,11 @@
         - the edict details
       act: |
         Review the draft intent for edict {{ .edict_id }}.
-        Check for clarity, completeness, scope, alignment with codebase conventions, and unresolved ambiguity.
-        If the draft intent below is empty or incomplete, reject it.
-        Call record_precedent ONCE with edict_id {{ .edict_id }} and principle "intent_review" (approved=true if ready for the Ruler, approved=false if blocking issues remain).
+        Don't get too techincal - leave the details to the forge. 
+        Check for clarity, completeness, scope and alignment.
+        Call record_precedent ONCE with edict_id {{ .edict_id }}
         Do NOT call replace_edict or new_edict — the Secretary handles revisions.
         Include every blocking issue and concrete revision guidance in BOTH record_precedent's reasoning AND your final response.
-
         ## Draft Edict
         {{ .edict.intent }}
       then:

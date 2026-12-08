@@ -3358,9 +3358,9 @@ func TestInitRitualWithLLM_E2E(t *testing.T) {
 	// 4. Launch teatest — Init() will connect to the real LLM
 	tm := teatest.NewTestModel(t, tuiModel, teatest.WithInitialTermSize(200, 50))
 	// Intercept EditorRequest messages before they reach the TUI — teatest's
-	// tea.ExecProcess does not run external commands, so any tool that sends an
-	// EditorRequest (e.g. new_edict → editor review for large payloads)
-	// would otherwise block forever waiting on ResultChan.
+	// tea.ExecProcess does not run external commands, so a tool that sends an
+	// EditorRequest (e.g. propose's optional review) would otherwise block
+	// forever waiting on ResultChan.
 	c.SetNotify(func(msg any) {
 		if req, ok := msg.(tools.EditorRequest); ok {
 			req.ResultChan <- tools.EditorResult{Err: errors.New("editor not available in test environment")}
@@ -8285,6 +8285,68 @@ func TestZhengmingPendingMsg_FallbackToActiveTab(t *testing.T) {
 	assert.Contains(t, prompt.answering.Title, "war", "title should mention the asking minister")
 }
 
+func TestZhengmingPendingMsg_RendersDetailInChatAndDeduplicates(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.tabs.SwitchToTabType("secretary")
+	require.Equal(t, "secretary", string(model.tabs.ActiveTab().Type))
+
+	// 1. Tabless minister (rites) with ChannelID=="" renders q.Text into active tab's chat.
+	ritesMsg := court.ZhengmingPendingMsg{
+		RequestID:  "req-rites-1",
+		MinisterID: "rites",
+		Questions: storage.ZhengmingQuestions{
+			{
+				Summary: "Classify ht-mcp tools",
+				Text:    "## MCP Tool Classification Proposal\n\n| Tool | Perms |\n| send_keys | rwx------ |",
+				Options: []string{"Approve proposal", "Reject"},
+			},
+		},
+	}
+
+	secChat := model.tabs.ChatByTab("secretary")
+	require.NotNil(t, secChat)
+	beforeCount := len(secChat.Messages)
+
+	newModel, _ := model.handleCustomMessages(ritesMsg)
+	updated, ok := newModel.(TUIModel)
+	require.True(t, ok)
+
+	assert.Equal(t, beforeCount+1, len(secChat.Messages), "q.Text should be rendered into active tab chat for tabless minister")
+	assert.Contains(t, secChat.Messages[len(secChat.Messages)-1].Content, "MCP Tool Classification Proposal")
+	assert.True(t, updated.prompt().HasAnsweringRequest("req-rites-1"))
+
+	// Duplicate delivery of the same RequestID must NOT duplicate q.Text in chat.
+	newModel, _ = updated.handleCustomMessages(ritesMsg)
+	updated, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	assert.Equal(t, beforeCount+1, len(secChat.Messages), "duplicate RequestID must not duplicate q.Text in chat")
+
+	// 2. deliverGateDialog routes to minister's tab (judge) and renders q.Text there.
+	judgeChat := updated.tabs.ChatByTab("judge")
+	require.NotNil(t, judgeChat)
+	judgeBefore := len(judgeChat.Messages)
+
+	gateMsg := court.ZhengmingPendingMsg{
+		RequestID:  "req-judge-gate",
+		MinisterID: "judge",
+		Questions: storage.ZhengmingQuestions{
+			{
+				Summary: "Review test change",
+				Text:    "Detailed gate body for judge review",
+				Options: []string{"Approve", "Reject"},
+			},
+		},
+	}
+	deliverGateDialog(&updated, gateMsg)
+	assert.Equal(t, judgeBefore+1, len(judgeChat.Messages), "deliverGateDialog should render q.Text into routed tab chat")
+	assert.Contains(t, judgeChat.Messages[len(judgeChat.Messages)-1].Content, "Detailed gate body for judge review")
+
+	// Duplicate deliverGateDialog must not duplicate q.Text either.
+	deliverGateDialog(&updated, gateMsg)
+	assert.Equal(t, judgeBefore+1, len(judgeChat.Messages), "duplicate deliverGateDialog must not duplicate q.Text")
+}
+
 // TestZhengmingPendingMsg_RoutesToChannelTab verifies that when a
 // ZhengmingPendingMsg carries a ChannelID (ritual work: "e<N>"), the handler
 // routes to the channel's tab rather than the minister's tab. This exercises
@@ -9917,6 +9979,34 @@ func TestStreamStartMsg_ForClosedChannelIsIgnored(t *testing.T) {
 	assert.False(t, m.tabs.TabByTarget("e895").Streaming,
 		"the active tab must not be marked streaming for a closed channel")
 	assert.Nil(t, m.tabs.TabByTarget("e896"))
+}
+
+// TestEventsDrainedMsg_RendersSentinelAsUnattributed is the display half of
+// e1153: a drained event on an unattributable edict must be named, never shown
+// as a bare 4294967295. The structured EdictKey.ID keeps the raw value.
+func TestEventsDrainedMsg_RendersSentinelAsUnattributed(t *testing.T) {
+	model := newTestModel(t)
+	model.addTab(ritualTabLabel("e42"), "ritual", "e42", nil)
+	m := *model
+
+	newModel, _ := m.Update(court.EventsDrainedMsg{ChannelID: "e42", Events: []court.DrainedEvent{
+		{EventType: storage.EventStepStarted, EdictKey: storage.EdictKey{ID: storage.EdictIDUnattributable,
+			Username: "ruler", Project: "proj"}},
+		{EventType: storage.EventStepStarted, EdictKey: storage.EdictKey{ID: 42,
+			Username: "ruler", Project: "proj"}},
+	}})
+	m = newModel.(TUIModel)
+
+	chat := m.tabs.ChatByTab("e42")
+	require.Len(t, chat.Messages, 3) // header + one line per event
+	var lines []string
+	for _, msg := range chat.Messages {
+		lines = append(lines, msg.Content)
+	}
+	joined := strings.Join(lines, "\n")
+	assert.Contains(t, joined, "[edict:unattributed]")
+	assert.Contains(t, joined, "[edict:42]")
+	assert.NotContains(t, joined, "4294967295", "the marker must never be rendered as a bare literal")
 }
 
 // TestStreamChunkMsg_NoChannelStillRendersOnActiveTab preserves the legacy path:
@@ -12025,4 +12115,380 @@ func TestUpdateComplete_FailureClearsProgressToast(t *testing.T) {
 	updated := newModel.(TUIModel)
 
 	assert.Empty(t, updated.commandLine.ActiveToasts())
+}
+
+// TestZhengmingDialogRendersDocumentInFullExactlyOnce is the end-to-end half of
+// R5's "one render per gate" (e1146). presentZhengmingDialog suppresses the
+// tab's copy whenever GateShowsDocumentWhole says the prompt shows the whole
+// document, so the two must agree for the gate actually on screen — or a
+// document is rendered twice, or (worse) the prompt windows it while the
+// suppressed tab copy held the only full text.
+func TestZhengmingDialogRendersDocumentInFullExactlyOnce(t *testing.T) {
+	const tail = "TAIL-MARKER-THE-RULER-MUST-READ"
+
+	newGate := func(body string) court.ZhengmingPendingMsg {
+		return court.ZhengmingPendingMsg{
+			RequestID:  "zm-once",
+			EdictKey:   storage.EdictKey{ID: 7, Username: "test", Project: "test"},
+			MinisterID: "chancellor",
+			ChannelID:  "e7",
+			Kind:       storage.ZhengmingKindIntentApproval,
+			Questions: storage.ZhengmingQuestions{{
+				Text:    body,
+				Summary: "Approve intent for edict 7: short",
+				Options: []string{"Approve intent", "Cancel edict"},
+			}},
+		}
+	}
+
+	// modelFor returns a model whose "e7" prompt is already sized (size=true) —
+	// the state a tab is in from its second gate onward — or a fresh tab whose
+	// prompt has never been sized.
+	modelFor := func(t *testing.T, size bool) *TUIModel {
+		t.Helper()
+		model := newTestModel(t)
+		model.width = 80
+		model.height = 60
+		model.tabs.DismissWelcome()
+		model.addTab("e7", "ritual", "e7", nil)
+		model.tabs.SwitchToTarget("e7")
+		if size {
+			model.prompt().SetScreenHeight(model.height) // MaxHeight = 30
+			model.prompt().SetWidth(model.width - 2)
+		}
+		return model
+	}
+
+	// render sizes the prompt the way View() does and reports where the body is.
+	render := func(model *TUIModel) (inPrompt, inTab bool) {
+		model.prompt().SetScreenHeight(model.height)
+		model.prompt().SetWidth(model.width - 2)
+		model.prompt().SetHeight(model.prompt().CalculateDesiredHeight())
+		inPrompt = strings.Contains(stripANSI(model.prompt().View()), tail)
+		if chat := model.tabs.ChatByTab("e7"); chat != nil {
+			for _, m := range chat.Messages {
+				if strings.Contains(m.Content, tail) {
+					inTab = true
+				}
+			}
+		}
+		return inPrompt, inTab
+	}
+
+	// 1. A document that overflows the prompt: the prompt windows it and says
+	//    so, and the tab keeps the full copy — the tail stays readable.
+	t.Run("overflowing document keeps the tab copy", func(t *testing.T) {
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("requirement line", 25), "\n") + "\n" + tail
+		model := modelFor(t, true)
+		presentZhengmingDialog(model, newGate(body))
+		inPrompt, inTab := render(model)
+		if inPrompt && inTab {
+			t.Error("a document the prompt windows must not also be duplicated into the tab")
+		}
+		if !inPrompt && !inTab {
+			t.Fatal("the document's tail is rendered nowhere: the prompt windows it and the tab copy was suppressed. " +
+				"GateShowsDocumentWhole disagreed with the dialog it predicts")
+		}
+	})
+
+	// 2. A document that fits a sized prompt: shown in full in the prompt,
+	//    with the tab copy suppressed — exactly once.
+	t.Run("fitting document is shown once on a sized tab", func(t *testing.T) {
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("requirement line", 3), "\n") + "\n" + tail
+		model := modelFor(t, true)
+		presentZhengmingDialog(model, newGate(body))
+		inPrompt, inTab := render(model)
+		if !inPrompt {
+			t.Fatal("a small document must be shown in the prompt")
+		}
+		if inTab {
+			t.Error("a document the prompt shows whole must not be rendered again in the tab")
+		}
+	})
+
+	// 3. A gate on a tab whose prompt has never been sized: the prompt will end
+	//    up showing the document in full, so the tab copy must not appear as
+	//    well. This is the first gate on a new edict's tab — not an edge case.
+	t.Run("fitting document is shown once on a fresh tab", func(t *testing.T) {
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("requirement line", 3), "\n") + "\n" + tail
+		model := modelFor(t, false)
+		presentZhengmingDialog(model, newGate(body))
+		inPrompt, inTab := render(model)
+		if !inPrompt {
+			t.Fatal("a small document must be shown in the prompt")
+		}
+		if inTab {
+			t.Error("the prompt shows the document whole, so the tab must not render a second full copy")
+		}
+	})
+
+	// 4. The same case as production wires it: the ritual tab does NOT exist
+	//    when the gate arrives, so presentZhengmingDialog must size the prompt
+	//    it is about to draw into — not the prompt of whatever tab the Ruler
+	//    happened to be on. Establishing geometry on the old tab's prompt
+	//    leaves the fresh prompt at MaxHeight 0, the probe answers "unknown",
+	//    and the body is rendered twice.
+	t.Run("fitting document is shown once when the tab is created by the gate", func(t *testing.T) {
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("requirement line", 3), "\n") + "\n" + tail
+
+		model := newTestModel(t)
+		model.width = 80
+		model.height = 60
+		model.tabs.DismissWelcome() // the Ruler is on some other tab; no "e7" tab exists
+
+		presentZhengmingDialog(model, newGate(body))
+
+		require.NotNil(t, model.tabs.TabByTarget("e7"), "the gate must open its own tab")
+		inPrompt, inTab := render(model)
+		if !inPrompt {
+			t.Fatal("a small document must be shown in the prompt on the tab the gate created")
+		}
+		if inTab {
+			t.Error("the prompt shows the document whole, so the tab must not render a second full copy. " +
+				"presentZhengmingDialog established the answering geometry on the tab the Ruler was on, before routing to the new one")
+		}
+	})
+
+	// 4b. The gate was presented once while it fit, and is then re-opened after
+	//    the terminal SHRANK (:gates re-dispatch, court.GetZhengming). The first
+	//    presentation wrote nothing to the tab — the prompt showed the whole
+	//    document — so the dedup record must not be set on that non-write, or
+	//    the second presentation skips the tab copy on a stale verdict while the
+	//    prompt now windows the document: the body is rendered nowhere and the
+	//    prompt still says "full text in the tab". The suppression decision is
+	//    re-made per render, so a record of nothing cannot outlive the geometry
+	//    that produced it.
+	t.Run("reopened after a shrink must still render the body once", func(t *testing.T) {
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("requirement line", 3), "\n") + "\n" + tail
+
+		model := modelFor(t, true) // MaxHeight 30: the 5-line body fits
+		presentZhengmingDialog(model, newGate(body))
+		if inPrompt, inTab := render(model); !inPrompt || inTab {
+			t.Fatalf("first presentation: inPrompt=%v inTab=%v — a fitting document must be shown exactly once, in the prompt",
+				inPrompt, inTab)
+		}
+
+		// The terminal shrinks to 20 rows; the same gate is re-opened.
+		model.height = 20
+		model.prompt().SetScreenHeight(20) // MaxHeight 10: the body now overflows
+		presentZhengmingDialog(model, newGate(body))
+
+		model.prompt().SetScreenHeight(model.height)
+		model.prompt().SetHeight(model.prompt().CalculateDesiredHeight())
+		windowedNotice := strings.Contains(stripANSI(model.prompt().View()), "full text in the tab")
+		inPrompt := strings.Contains(stripANSI(model.prompt().View()), tail)
+		inTab := false
+		for _, m := range model.tabs.ChatByTab("e7").Messages {
+			if strings.Contains(m.Content, tail) {
+				inTab = true
+			}
+		}
+		if inPrompt && inTab {
+			t.Error("the document is rendered twice: the prompt shows it and the tab holds a copy")
+		}
+		if !inPrompt && !inTab {
+			t.Fatalf("the document's tail is rendered nowhere (windowedNotice=%v): the prompt windows it while the tab copy an earlier 'shown whole' verdict suppressed is never restored. "+
+				"The suppression record must mean \"the tab holds the copy the prompt cannot show\", and must not be set by a render that wrote nothing", windowedNotice)
+		}
+	})
+
+	// 4c. The gate is presented once, fitting, and then the terminal SHRINKS
+	//    with NO re-presentation. This is the sequence the suite never drove, and
+	//    it is the one that exposes a write-once suppression record: the prompt
+	//    recomputes "shown whole" every frame, so it starts windowing the
+	//    document while the copy that verdict suppressed was never written.
+	//    Nothing tells the tab to catch up unless the decision is reconciled on
+	//    the geometry change itself.
+	t.Run("shrink with no re-presentation must not promise a copy it lacks", func(t *testing.T) {
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("requirement line", 3), "\n") + "\n" + tail
+
+		model := modelFor(t, true) // MaxHeight 30: the 5-line body fits
+		presentZhengmingDialog(model, newGate(body))
+		if inPrompt, inTab := render(model); !inPrompt || inTab {
+			t.Fatalf("first presentation: inPrompt=%v inTab=%v — a fitting document must be shown exactly once, in the prompt",
+				inPrompt, inTab)
+		}
+
+		// The Ruler shrinks the terminal. No gate is re-opened; the resize itself
+		// must reconcile.
+		shrunk, _ := model.handleWindowSizeMsg(tea.WindowSizeMsg{Width: 80, Height: 20})
+		resized := shrunk.(TUIModel)
+		model = &resized
+
+		model.prompt().SetScreenHeight(model.height)
+		model.prompt().SetHeight(model.prompt().CalculateDesiredHeight())
+		view := stripANSI(model.prompt().View())
+		windowedNotice := strings.Contains(view, "full text in the tab")
+		inPrompt := strings.Contains(view, tail)
+		inTab := false
+		for _, msg := range model.tabs.ChatByTab("e7").Messages {
+			if strings.Contains(msg.Content, tail) {
+				inTab = true
+			}
+		}
+		if !inPrompt && !inTab {
+			t.Fatalf("the document's tail is rendered nowhere after a resize (windowedNotice=%v): the prompt windowed it while the tab copy a now-stale 'shown whole' verdict suppressed was never written. "+
+				"The write decision must be reconciled when the geometry changes, not only when a gate is presented", windowedNotice)
+		}
+		if windowedNotice && !inTab {
+			t.Fatal("the prompt says the full text is in the tab and it is not: windowedNotice ⇒ inTab")
+		}
+	})
+
+	// 4d. The same hole, reached by the vi `gt` tab sequence rather than
+	//    resize. `tab`/`shift+tab` reconcile (tui.go:1119-1126), but gt/gT go
+	//    through TabManager.HandlePendingG and activate a tab without
+	//    reconciling — so a gate whose copy was suppressed while it fitted is
+	//    activated at a shrunk height, the prompt re-prices it to windowed, and
+	//    the body is never written. Every activation path must reconcile alike
+	//    (R5, e1146).
+	t.Run("activating the gate's tab with gt must still render the body once", func(t *testing.T) {
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("requirement line", 3), "\n") + "\n" + tail
+
+		model := modelFor(t, true) // MaxHeight 30: the body fits
+		presentZhengmingDialog(model, newGate(body))
+		if inPrompt, inTab := render(model); !inPrompt || inTab {
+			t.Fatalf("first presentation: inPrompt=%v inTab=%v — a fitting document must be shown exactly once, in the prompt", inPrompt, inTab)
+		}
+
+		// Another tab exists and is active, so only ITS prompt was re-sized.
+		model.addTab("other", "ritual", "other", nil)
+		model.tabs.SwitchToTarget("other")
+		model.height = 20
+		model.prompt().SetScreenHeight(20)
+
+		// Activate the gate's tab with gt, not tab/shift+tab.
+		for i := 0; i < 10 && model.tabs.ActiveTab().Target != "e7"; i++ {
+			model.tabs.SetPendingG()
+			next, _ := model.handleViNormalMode(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+			val := next.(TUIModel)
+			model = &val
+		}
+		if got := model.tabs.ActiveTab().Target; got != "e7" {
+			t.Fatalf("could not activate e7 via gt (active=%q)", got)
+		}
+
+		model.prompt().SetScreenHeight(model.height)
+		model.prompt().SetWidth(model.width - 2)
+		model.prompt().SetHeight(model.prompt().CalculateDesiredHeight())
+		v := stripANSI(model.prompt().View())
+		inPrompt := strings.Contains(v, tail)
+		windowedNotice := strings.Contains(v, "full text in the tab")
+		copies := 0
+		for _, m := range model.tabs.ChatByTab("e7").Messages {
+			if strings.Contains(m.Content, tail) {
+				copies++
+			}
+		}
+		if inPrompt && copies > 0 {
+			t.Fatal("the document is rendered twice after gt activation")
+		}
+		if !inPrompt && copies == 0 {
+			t.Fatal("the document's tail is rendered nowhere after activating its tab with gt: " +
+				"gt/gT activate a tab like tab/shift+tab, so they must reconcile the gate's tab copy too")
+		}
+		if windowedNotice && copies == 0 {
+			t.Fatal("the prompt says the full text is in the tab and it is not (via gt)")
+		}
+	})
+
+	// 5. A gate arriving after the terminal SHRANK, on a tab whose prompt still
+	//    carries the geometry of the earlier, taller window. Only the active
+	//    prompt is re-sized on a resize (tui.go:4518), so the target's geometry
+	//    is stale. establishAnsweringGeometry only acts when MaxHeight <= 0
+	//    (prompt.go:260), so the stale height survives, the probe prices the
+	//    document against a window that no longer exists, claims "shown whole",
+	//    and suppresses the tab copy — while the next View() windows the text at
+	//    the real height. The tail is then rendered nowhere, and the prompt says
+	//    it is in the tab.
+	t.Run("stale geometry after a shrink must not suppress the tab copy", func(t *testing.T) {
+		model := newTestModel(t)
+		model.width = 80
+		model.height = 60
+		model.tabs.DismissWelcome()
+
+		// The edict's tab exists from an earlier, taller session.
+		model.addTab("e7", "ritual", "e7", nil)
+		model.tabs.SwitchToTarget("e7")
+		model.prompt().SetScreenHeight(60) // MaxHeight 30
+		model.prompt().SetWidth(78)
+
+		// The Ruler moves away and the terminal shrinks to 20 rows.
+		model.addTab("other", "ritual", "other", nil)
+		model.tabs.SwitchToTarget("other")
+		model.height = 20
+		model.prompt().SetScreenHeight(20) // only the ACTIVE prompt is re-sized
+
+		// 12 lines: fits the stale 30-line budget, overflows the real 10.
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("r", 10), "\n") + "\n" + tail
+
+		presentZhengmingDialog(model, newGate(body))
+
+		inPrompt, inTab := render(model)
+		if !inPrompt && !inTab {
+			t.Fatal("the document's tail is rendered nowhere: the probe priced a stale MaxHeight from the " +
+				"pre-resize window, claimed the prompt shows it whole, and suppressed the only full copy. " +
+				"establishAnsweringGeometry must sync geometry unconditionally, as View() does every frame")
+		}
+	})
+}
+
+// TestZhengmingDialogKeepsEveryQuestionsBody is the multi-question half of R5's
+// "rendered in full exactly once" (e1146). GateShowsDocumentWhole decides one
+// thing — whether the prompt shows Questions[0] whole — but its verdict
+// suppresses the tab render for the entire gate (tui.go:5062-5067), and that
+// tab render is the loop that writes EVERY question's text (tui.go:5068-5072).
+// When the first question fits and a later one does not, the later question's
+// body is rendered nowhere: the prompt substitutes its summary and the only
+// full copy was suppressed on a verdict about a different question.
+func TestZhengmingDialogKeepsEveryQuestionsBody(t *testing.T) {
+	const tail = "SECOND-QUESTION-TAIL-MUST-BE-READABLE"
+
+	model := newTestModel(t)
+	model.width = 80
+	model.height = 60
+	model.tabs.DismissWelcome()
+	model.addTab("e7", "ritual", "e7", nil)
+	model.tabs.SwitchToTarget("e7")
+	model.prompt().SetScreenHeight(60) // MaxHeight 30
+	model.prompt().SetWidth(78)
+
+	// ask_ruler's kind and shape: several questions, optional summaries.
+	msg := court.ZhengmingPendingMsg{
+		RequestID:  "zm-multi",
+		EdictKey:   storage.EdictKey{ID: 7, Username: "test", Project: "test"},
+		MinisterID: "secretary",
+		ChannelID:  "e7",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{
+			{Text: "Which approach?", Options: []string{"A", "B"}}, // fits
+			{
+				Text:    strings.Join(repeatLines("long line", 40), "\n") + "\n" + tail,
+				Summary: "pick the long one", // overflows with its summary shown
+				Options: []string{"Yes", "No"},
+			},
+		},
+	}
+
+	presentZhengmingDialog(model, msg)
+
+	inTab := false
+	for _, m := range model.tabs.ChatByTab("e7").Messages {
+		if strings.Contains(m.Content, tail) {
+			inTab = true
+		}
+	}
+	if !inTab {
+		t.Fatal("the second question's body is rendered nowhere: GateShowsDocumentWhole priced only " +
+			"Questions[0], claimed the prompt shows the gate whole, and suppressed the tab copy that " +
+			"would have carried every question's text")
+	}
 }

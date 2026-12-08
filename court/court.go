@@ -355,7 +355,10 @@ func NewCourt(db *gorm.DB, cfg *config.CourtConfig, runner runners.Runner, logge
 		WaitForZhengming: s.WaitForZhengming,
 		RequestZhengming: s.RequestZhengming,
 		DeliverZhengming: s.DeliverZhengmingAnswer,
-		FlatlineRunners:  s.flatlineIdleRunners,
+		UpdateDraftIntent: func(key storage.EdictKey, intent string) error {
+			return s.UpdateDraftEdict(key.ID, intent, "", "")
+		},
+		FlatlineRunners: s.flatlineIdleRunners,
 	})
 	// These seams are set from the OUTSIDE on the guard the Court just built,
 	// deliberately and permanently: two of them are the guard's OWN
@@ -3318,27 +3321,16 @@ func (s *Court) proposeMCPToolsWithRites(ctx context.Context, serverID string, d
 	return nil, nil
 }
 
+// allDiscoveredProposed reports whether Rites already closed every discovered
+// tool: proposed, sealed, denied, preclassified, or rejected by the Ruler for
+// the same schema hash. A fast rejection before Rites finishes its closing turn
+// therefore exits cleanly instead of falling through to a JSON-parse fallback.
 func (s *Court) allDiscoveredProposed(serverID string, discovered []courtmcp.ToolDescriptor) bool {
 	bridge := s.currentMCPBridge()
-	if bridge == nil || len(discovered) == 0 {
+	if bridge == nil {
 		return false
 	}
-	statusByTool := make(map[string]courtmcp.ToolStatus)
-	for _, srv := range bridge.Status() {
-		if srv.ID != serverID {
-			continue
-		}
-		for _, ts := range srv.Tools {
-			statusByTool[ts.Name] = ts
-		}
-	}
-	for _, d := range discovered {
-		ts, ok := statusByTool[d.Name]
-		if !ok || (ts.State != courtmcp.ToolStateProposed && ts.State != courtmcp.ToolStateSealed && ts.State != courtmcp.ToolStateDenied) {
-			return false
-		}
-	}
-	return true
+	return bridge.AllDiscoveredHandled(serverID, discovered)
 }
 
 type ritesToolPromptEntry struct {
@@ -3366,7 +3358,7 @@ func buildRitesClassificationPrompt(serverID string, discovered []courtmcp.ToolD
 	var b strings.Builder
 	fmt.Fprintf(&b, "Classify the following MCP tools from server %q into the Three Realms permission model.\n\n", serverID)
 	b.WriteString("Permission format: strict 9-character Unix-style rwx string for Earth/Heaven/Intent (positions 0-2 Earth, 3-5 Heaven, 6-8 Intent).\n")
-	b.WriteString("Map non-filesystem tools by actual effect: terminal/command execution -> Earth execute (`x`), test/observability/CI -> Heaven, docs/court records -> Intent, dangerous/opaque side effects -> \"---------\" (sealed deny).\n")
+	b.WriteString("Map non-filesystem tools by actual effect: tools capable of spawning shells, executing arbitrary commands, or injecting interactive keystrokes can read, write, and execute on Earth and MUST be classified `rwx------` (admitting Forge and Judge only, excluding Secretary whose Earth permission is `r-x`). Reserve `--x------` / `r-x------` strictly for non-mutating execution (tools that cannot write files or run arbitrary shell commands). Test/observability/CI -> Heaven, docs/court records -> Intent, dangerous/opaque side effects -> \"---------\" (sealed deny).\n")
 	b.WriteString("If a tool's effect is ambiguous, invoke `ask_ruler` first.\n")
 	b.WriteString("Submit the classification table using the `propose` tool with `kind: \"mcp_classification\"`, a short `summary`, and `payload: {\"server_id\": \"...\", \"proposals\": [{\"tool_name\": \"...\", \"permissions\": \"r--------\", \"rationale\": \"...\", \"schema_hash\": \"...\"}]}`.\n\n")
 	b.WriteString("Discovered tools:\n```json\n")

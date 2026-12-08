@@ -38,12 +38,27 @@ Ref: https://github.com/afittestide/asimi/issues/158
 
 ## v0.19.0
 
-### Drafting ritual (rolled forward from v0.18.0)
+The drafting line. An intent now reaches the Ruler once, deliberately: the
+Chancellor reviews the draft first, and the Ruler's consent is a recorded,
+deliberate act against a document actually laid before him.
+
+### Drafting ritual — shipped
 - [x] Drafting ritual (e1009) — draft edicts (`CreateDraftEdict`), `edict_drafted`
   event, builtin `drafting` ritual (`drafting -> reviewing` through Chancellor before
-  Ruler intent approval), and draft guards on Earth rituals and seals. Long-lived
-  per-minister sessions and serialized lings remain follow-up work (see
-  `intent/letters/e940.md`, Letter 4).
+  Ruler intent approval), and draft guards on Earth rituals and seals
+- [x] Ruler intent approval routed through Zhengming with the full intent rendered
+  in the edict's own tab (e1127), and a consent gate that cannot be answered on
+  the Ruler's behalf (e1138), with one deliberate `$EDITOR` review at the gate
+  (e1146)
+- Follow-up still open: long-lived per-minister sessions and serialized lings
+  (see `intent/letters/e940.md`, Letter 4)
+
+## v0.20.0
+
+### Carried forward from v0.19.0
+
+Planned for v0.19.0 and not delivered there. The drafting line took the
+release; these carry their order unchanged.
 
 ### Software Factory sandbox
 - Upgrade the per-project sandbox to a software factory built on a common lean
@@ -73,8 +88,6 @@ ExcludeTools plumbing — nothing depends on it.
 - Sharpen roles into classical court prose (https://github.com/afittestide/asimi/issues/156),
   tools (https://github.com/afittestide/asimi/issues/155), and DB schema
   (https://github.com/afittestide/asimi/issues/152)
-
-## v0.20.0
 
 ### The nvim base
 

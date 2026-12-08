@@ -51,44 +51,130 @@ func TestBashrcGitShimPresent(t *testing.T) {
 		"git shim must block --force flag")
 }
 
-// TestTemplateDockerfileBaseImageAndToolchain guards the merged template's base
-// image and toolchain self-heal: the golang:1-trixie base plus a standalone
-// `ENV GOTOOLCHAIN=auto` (the golang base pins GOTOOLCHAIN=local, which fails
-// builds after a go.mod toolchain bump). GOTOOLCHAIN must stay on its own ENV
-// line, before the throttle ENV whose shape throttleEnvRe anchors on.
+// TestTemplateDockerfileBaseImageAndToolchain guards that the template is a
+// *pattern*, not a copy of this repository's image: the base image is a
+// placeholder the project-init establish-infrastructure step replaces (see
+// court/builtin_rituals.yaml), and there is no toolchain override.
+//
+// The live sandbox's `FROM golang:1-trixie` is deliberately NOT mirrored here.
+// A future "sync template with live improvements" must not re-introduce it: a
+// fresh Rails or Django project gains nothing from a Go base image, and
+// GOTOOLCHAIN only means something on a golang base.
 func TestTemplateDockerfileBaseImageAndToolchain(t *testing.T) {
 	require.NotEmpty(t, dotagentsDockerfile)
-	assert.Regexp(t, `(?m)^FROM\s+golang:1-trixie\s*$`, dotagentsDockerfile,
-		"template must use the golang:1-trixie base image")
-	assert.Regexp(t, `(?m)^ENV\s+GOTOOLCHAIN=auto\s*$`, dotagentsDockerfile,
-		"template must override GOTOOLCHAIN on its own ENV line so the sandbox self-heals to the go.mod toolchain")
-	assert.Less(t,
-		strings.Index(dotagentsDockerfile, "ENV GOTOOLCHAIN=auto"),
-		strings.Index(dotagentsDockerfile, "ENV GOFLAGS=-p=2"),
-		"GOTOOLCHAIN ENV must come before the throttle ENV")
+	assert.Regexp(t, `(?m)^FROM\s+<a debian 13 "trixie" base, slim if available>$`, dotagentsDockerfile,
+		"template FROM must stay the placeholder the establish-infrastructure step replaces, not a real image")
+	assert.NotContains(t, dotagentsDockerfile, "GOTOOLCHAIN",
+		"template must not carry a toolchain override — it is meaningful only on a golang base image")
 }
 
-// TestTemplateDockerfilePackageList guards the template's tool package install:
-// the union of the template's and the live sandbox's packages, installed
-// alphabetically with --no-install-recommends and apt list cleanup.
+// TestTemplateDockerfilePackageList guards that the template installs the
+// generic core set, in the reference order (deliberately not alphabetical),
+// and none of this repository's infrastructure. The failure is a rule, not a
+// preference: the template carries patterns, not this repo's infrastructure.
 func TestTemplateDockerfilePackageList(t *testing.T) {
 	require.NotEmpty(t, dotagentsDockerfile)
-	m := regexp.MustCompile(`(?s)apt-get update && apt-get install -y --no-install-recommends \\\n(.*?)\n    && rm -rf /var/lib/apt/lists/\*`).
+	// The reference shape shares the cleanup with the last package line:
+	//   just && rm -rf /var/lib/apt/lists/*
+	m := regexp.MustCompile(`(?s)apt-get update && apt-get install -y --no-install-recommends \\\n(.*?)(?: &&)? rm -rf /var/lib/apt/lists/\*`).
 		FindStringSubmatch(dotagentsDockerfile)
 	require.NotNil(t, m, "template must install packages with --no-install-recommends and clean apt lists")
 	var got []string
 	for _, line := range strings.Split(m[1], "\n") {
-		if pkg := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), " \\")); pkg != "" {
-			got = append(got, pkg)
+		pkg := strings.TrimSuffix(strings.TrimSpace(line), " \\")
+		if pkg = strings.TrimSuffix(strings.TrimSpace(pkg), "&&"); pkg != "" {
+			got = append(got, strings.TrimSpace(pkg))
 		}
 	}
-	want := []string{
-		"apt-transport-https", "ca-certificates", "curl", "gh", "git", "gnupg",
-		"google-cloud-cli", "just", "libbtrfs-dev", "libdevmapper-dev",
-		"libgpgme-dev", "pkg-config", "ripgrep", "sqlite3", "wget",
-	}
+	want := []string{"git", "curl", "ripgrep", "just"}
 	assert.Equal(t, want, got,
-		"template package list must be exactly the sorted union; a drift breaks new-project parity with the live sandbox")
+		"the template carries patterns, not this repo's infrastructure: it must install exactly git, curl, ripgrep, just in that order")
+
+	for _, forbidden := range []string{
+		"google-cloud-cli", "libbtrfs-dev", "libdevmapper-dev", "libgpgme-dev",
+		"sqlite3", "apt-transport-https", "CLOUDSDK_CORE_DISABLE_PROMPTS",
+		"packages.cloud.google.com", "cli.github.com",
+	} {
+		assert.NotContains(t, dotagentsDockerfile, forbidden,
+			"the template carries patterns, not this repo's infrastructure: %q belongs to the live sandbox image only", forbidden)
+	}
+}
+
+// TestTemplateJustfileCarriesProjectNameMarker guards the contract between the
+// template Justfile and getInfrastructureTemplates: the projection replaces
+// `PROJECT_NAME := "CHANGE_ME"` with the resolved slug. When the template stops
+// carrying that exact marker the substitution silently becomes a no-op and the
+// configured slug never reaches the generated Justfile — the image tag
+// build-sandbox produces then disagrees with the image_name in .agents/asimi.conf
+// (exactly the drift e534 introduced and e1154 repaired).
+//
+// The template's TODO: placeholder recipes are HANDLED-by-design (the
+// project-init customization contract) and are deliberately not asserted here.
+func TestTemplateJustfileCarriesProjectNameMarker(t *testing.T) {
+	require.NotEmpty(t, dotagentsJustfile)
+	assert.Contains(t, dotagentsJustfile, `PROJECT_NAME := "CHANGE_ME"`,
+		`the template Justfile must carry the PROJECT_NAME := "CHANGE_ME" marker — it is the contract with getInfrastructureTemplates; without it the configured slug is silently discarded and the sandbox image tag diverges from asimi.conf`)
+}
+
+// TestTemplateJustfileBuildSandboxHasNoHostTuning guards that the template's
+// build-sandbox recipe stays a pattern: the machine bootstrap, the rmi (which
+// is what makes a rebuild pick up changes), and the build invocation, and none
+// of one host's tuning. `--disk-size 30` and `builder prune -f` encode this
+// repository's sandbox VM, not a rule for a new project; the live Justfile
+// keeps its own sizing and that is fine for the live file (e1154).
+func TestTemplateJustfileBuildSandboxHasNoHostTuning(t *testing.T) {
+	require.NotEmpty(t, dotagentsJustfile)
+	for _, forbidden := range []string{"--disk-size", "builder prune"} {
+		assert.NotContains(t, dotagentsJustfile, forbidden,
+			"the template carries patterns, not this repo's infrastructure: %q is one host's tuning and belongs to the live Justfile only", forbidden)
+	}
+	// The rebuild loop must survive the strip: without the rmi a stale image is
+	// reused and a project's edited Dockerfile never takes effect.
+	assert.Contains(t, dotagentsJustfile, "podman rmi localhost/asimi/sandbox/{{PROJECT_NAME}}:latest",
+		"the template build-sandbox must keep the rmi so a rebuild picks up Dockerfile changes")
+	assert.Contains(t, dotagentsJustfile, "podman build -t localhost/asimi/sandbox/{{PROJECT_NAME}}:latest -f .agents/sandbox/Dockerfile .",
+		"the template build-sandbox must keep the build invocation byte-identical")
+}
+
+// orphanTemplateAllowlist lists files under court/dotagents/ that the
+// project-init templates may ship without being embedded, each with the reason
+// it is not written into a new project. Empty today: every template file is
+// embedded and installed.
+var orphanTemplateAllowlist = map[string]string{}
+
+// TestDotagentsTemplatesAreConsumed guards the orphan-template class: every
+// file under court/dotagents/ must either be embedded via a //go:embed in
+// court/ritual.go (i.e. actually shipped to new projects) or be named in
+// orphanTemplateAllowlist with a reason. An unconsumed template file — like the
+// .dockerignore that sat there unnoticed for months while encoding this repo's
+// artifacts — fails immediately instead of accumulating.
+func TestDotagentsTemplatesAreConsumed(t *testing.T) {
+	ritual := readRootFile(t, "court/ritual.go")
+	embedded := map[string]bool{}
+	for _, m := range regexp.MustCompile(`(?m)^//go:embed\s+(\S+)\s*$`).FindAllStringSubmatch(ritual, -1) {
+		embedded["court/"+m[1]] = true
+	}
+	require.True(t, embedded["court/dotagents/Justfile"],
+		"could not find the //go:embed block in court/ritual.go — update this guard")
+
+	root := "dotagents"
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel := filepath.ToSlash(filepath.Join("court", path))
+		if embedded[rel] {
+			return nil
+		}
+		_, allowed := orphanTemplateAllowlist[rel]
+		assert.True(t, allowed,
+			"%s is not embedded by court/ritual.go and is not in orphanTemplateAllowlist — an uninstalled template file is dead weight in a project's scaffolding; embed it or allowlist it with a reason", rel)
+		return nil
+	})
+	require.NoError(t, err, "walk court/dotagents")
 }
 
 // TestTemplateDockerfileCMDIsExecFormBash guards edict 1131's CMD resolution:
@@ -166,8 +252,8 @@ func TestDockerfileThrottleIsEnvDefault(t *testing.T) {
 // live sandbox image must install the gcloud CLI from Google's apt repo so
 // ministers and rituals can run `gcloud` inside the sandbox, and it must
 // disable gcloud's interactive prompts because `podman exec` has no TTY.
-// This guard protects the live file; since edict 1131 the embedded template
-// carries the same gcloud setup and its own template tests cover it.
+// This guard protects the live file; the embedded template stays minimal, as
+// the Ruler scoped gcloud to this repo (e1154 restored that scope).
 func TestLiveDockerfileInstallsGoogleCloudCLI(t *testing.T) {
 	dockerfile := readRootFile(t, ".agents/sandbox/Dockerfile")
 
