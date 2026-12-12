@@ -798,3 +798,53 @@ func TestCleanupRefusesEmptyLimits(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }
+
+// TestStorageSentinelCrossesTheSeam pins the whole point of storage.ErrNotFound:
+// that a "genuinely absent" verdict produced deep inside ./storage survives the
+// boundary as NOT_FOUND, while a faulty store does not.
+//
+// The fix's own test (storage.TestErrNotFoundSentinel) proves storage wraps the
+// sentinel; TestNotFoundOnlyForMissingRow proves the GORM path maps a missing
+// edict. Neither proves the sentinel actually CROSSES mapStorageError at a
+// consumer, which is the behaviour a third-party archive is told to reproduce.
+// So this plants the minimal schema LoadSession needs and exercises the real
+// storage method through the client.
+func TestStorageSentinelCrossesTheSeam(t *testing.T) {
+	client, gdb := newTestArchive(t)
+	ctx := context.Background()
+
+	// storage.LoadSession joins sessions -> branches -> repositories, so the
+	// fixture's stub tables must carry the columns it selects. Rebuild them.
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS sessions`,
+		`DROP TABLE IF EXISTS branches`,
+		`DROP TABLE IF EXISTS repositories`,
+		`CREATE TABLE repositories (id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, org TEXT, project TEXT)`,
+		`CREATE TABLE branches (id INTEGER PRIMARY KEY AUTOINCREMENT, repository_id INTEGER, name TEXT)`,
+		`CREATE TABLE sessions (
+			id TEXT PRIMARY KEY, repository_id INTEGER, branch_id INTEGER,
+			created_at INTEGER, last_updated INTEGER, first_prompt TEXT,
+			provider TEXT, model TEXT, working_dir TEXT, project_slug TEXT,
+			tab_type TEXT, messages TEXT NOT NULL DEFAULT '[]',
+			context_files TEXT, message_count INTEGER NOT NULL DEFAULT 0
+		)`,
+	} {
+		require.NoError(t, gdb.Exec(stmt).Error)
+	}
+
+	// Absent row -> storage returns "%w: session ..." wrapping ErrNotFound.
+	_, err := client.LoadSession(ctx, &archivev1.LoadSessionRequest{SessionId: "no-such-session"})
+	require.Error(t, err)
+	assert.Equal(t, codes.NotFound, status.Code(err),
+		"storage.ErrNotFound must cross the seam as NOT_FOUND")
+
+	// Same call, broken store (the table the query needs is gone) -> INTERNAL.
+	// If the mapping were still blanket, this would lie and say the session is
+	// simply gone, telling a consumer to stop retrying over a schema fault.
+	require.NoError(t, gdb.Exec(`DROP TABLE messages`).Error)
+	require.NoError(t, gdb.Exec(`DROP TABLE sessions`).Error)
+	_, err = client.LoadSession(ctx, &archivev1.LoadSessionRequest{SessionId: "no-such-session"})
+	require.Error(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err),
+		"a broken store must not be reported as an absent record")
+}
