@@ -159,10 +159,13 @@ and never spawned.
 
 ## e838 reconciliation
 
-There is **one** mandate concept. `internal/mandate.Client` (the e838 shape —
-the Court's contract with a credential-holding server) is retained as a grant
-**strategy** (brokering), not a rival definition: where a credential can be
-brokered, the sandbox never receives the raw secret and the mandate need not
-carry a mount for it at all. No `internal/mandate` package exists in this tree;
-nothing is duplicated. If e838's client is later revived, it must fulfil a
-`Grant` here rather than mint a second `Mandate` type.
+There is **one** mandate concept. The client that e838's earlier draft called
+`MandateClient` is `ArchiveClient` — the durable-record contract in package
+`archive` (edict 838), served in-process by `LocalArchiveClient` and, in the
+follow-up, by a remote **Archive server**. An archive archives records and
+holds no keys, so it never rivals the mandate. Wielding granted authority stays
+a grant **strategy** (brokering): where a credential can be brokered, the
+sandbox never receives the raw secret and the mandate need not carry a mount
+for it at all. No `internal/mandate` package exists in this tree; nothing is
+duplicated, and a revived client must fulfil a `Grant` here rather than mint a
+second `Mandate` type.
