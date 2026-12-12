@@ -139,7 +139,12 @@ service ArchiveService {
 
   // Scoped reads: username/project never default to "any user". An empty
   // scope is an error, not a wildcard, so a remote archive cannot be made to
-  // cross ledger boundaries by omission (edict 1005, edict 1006).
+  // cross ledger boundaries by omission (edict 1005, edict 1006). The scoped
+  // rule covers the Court-aggregate reads below (Edict, Zhengming, TianEvent,
+  // Ling, ForgeManifest, JudgeVerdict, CensorPrecedent, Incident, RulerCouncil,
+  // MCPToolClassification). It does NOT cover the session, workflow and history
+  // reads above: those tables carry no username dimension and keep storage's
+  // documented "all-empty filters means all rows" behaviour.
   rpc GetZhengming(GetZhengmingRequest) returns (GetZhengmingResponse);
   rpc SaveZhengming(SaveZhengmingRequest) returns (google.protobuf.Empty);
   rpc ListZhengmings(ListZhengmingsRequest) returns (ListZhengmingsResponse);

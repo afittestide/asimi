@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1281,4 +1282,30 @@ func TestMigrateV8toV9_BackfillsRealmAndLegacyIntentSeals(t *testing.T) {
 	var afterCount int
 	require.NoError(t, db.Conn().QueryRow("SELECT COUNT(*) FROM seals").Scan(&afterCount))
 	require.Equal(t, beforeCount, afterCount, "re-running migrateV8toV9 must be idempotent")
+}
+
+// TestErrNotFoundSentinel pins that the "not found" branches of the session
+// store wrap the shared storage.ErrNotFound sentinel, so callers (the archive
+// contract maps absent to gRPC NOT_FOUND and everything else to INTERNAL) can
+// tell a missing record from a broken store with errors.Is.
+func TestErrNotFoundSentinel(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "session_sentinel_*.db")
+	require.NoError(t, err)
+	tmpFile.Close()
+	defer os.Remove(tmpFile.Name())
+
+	db, err := InitDB(tmpFile.Name())
+	require.NoError(t, err)
+	defer db.Close()
+
+	store := NewSessionStore(db, &SessionConfig{Enabled: true})
+
+	_, _, _, _, _, err = store.LoadSession("does-not-exist")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LoadSession on a missing id = %v, want errors.Is(err, ErrNotFound)", err)
+	}
+
+	if err := store.DeleteSession("does-not-exist"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteSession on a missing id = %v, want errors.Is(err, ErrNotFound)", err)
+	}
 }

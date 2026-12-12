@@ -22,7 +22,10 @@ import (
 //     that behaviour, so the read path re-uses it rather than re-implementing
 //     the bound.
 
-// jsonToWire renders a storage.JSON as the wire's JSON string.
+// jsonToWire renders a storage.JSON as the wire's JSON string. On a marshal
+// failure it emits the marker with an EMPTY payload rather than a bounded
+// excerpt: there is no raw text to bound, unlike the read path, where a
+// poisoned column is excerpted.
 func jsonToWire(j storage.JSON) string {
 	if j == nil {
 		return ""
@@ -588,10 +591,4 @@ func requireScope(username, project string) error {
 		return fmt.Errorf("archive: project is required")
 	}
 	return nil
-}
-
-// errRecordNotFound builds the NOT_FOUND error for a scoped aggregate delete.
-// It names the record class and scope, never a raw SQL error.
-func errRecordNotFound(record, username, project string) error {
-	return fmt.Errorf("archive: no %s for %q in project %q", record, username, project)
 }
