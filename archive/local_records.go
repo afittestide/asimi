@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"fmt"
 
 	archivev1 "github.com/afittestide/asimi/archive/v1"
 	"github.com/afittestide/asimi/storage"
@@ -29,7 +30,7 @@ func (c *LocalArchiveClient) SaveSession(ctx context.Context, in *archivev1.Save
 func (c *LocalArchiveClient) LoadSession(ctx context.Context, in *archivev1.LoadSessionRequest, opts ...grpc.CallOption) (*archivev1.LoadSessionResponse, error) {
 	session, host, org, project, branch, err := c.sessions().LoadSession(in.GetSessionId())
 	if err != nil {
-		return nil, notFound(err)
+		return nil, mapStorageError(err, "session")
 	}
 	return &archivev1.LoadSessionResponse{
 		Session: SessionToWire(*session),
@@ -58,12 +59,17 @@ func (c *LocalArchiveClient) ListAllSessions(ctx context.Context, in *archivev1.
 
 func (c *LocalArchiveClient) DeleteSession(ctx context.Context, in *archivev1.DeleteSessionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	if err := c.sessions().DeleteSession(in.GetSessionId()); err != nil {
-		return nil, internal(err)
+		return nil, mapStorageError(err, "session")
 	}
 	return &emptypb.Empty{}, nil
 }
 
 func (c *LocalArchiveClient) CleanupOldSessions(ctx context.Context, in *archivev1.CleanupOldSessionsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	// A cleanup with no limit would delete nothing and report success. Refuse
+	// it so a caller cannot mistake a no-op for a completed sweep.
+	if in.GetMaxSessions() <= 0 && in.GetMaxAgeDays() <= 0 {
+		return nil, invalidArgument(fmt.Errorf("cleanup requires max_sessions or max_age_days"))
+	}
 	store := storage.NewSessionStore(c.db, &storage.SessionConfig{
 		MaxSessions: int(in.GetMaxSessions()),
 		MaxAgeDays:  int(in.GetMaxAgeDays()),
@@ -75,6 +81,9 @@ func (c *LocalArchiveClient) CleanupOldSessions(ctx context.Context, in *archive
 }
 
 func (c *LocalArchiveClient) CleanupProjectSessions(ctx context.Context, in *archivev1.CleanupProjectSessionsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	if in.GetMaxSessions() <= 0 && in.GetMaxAgeDays() <= 0 {
+		return nil, invalidArgument(fmt.Errorf("cleanup requires max_sessions or max_age_days"))
+	}
 	store := storage.NewSessionStore(c.db, &storage.SessionConfig{
 		MaxSessions: int(in.GetMaxSessions()),
 		MaxAgeDays:  int(in.GetMaxAgeDays()),
@@ -180,7 +189,7 @@ func (c *LocalArchiveClient) ListActiveWorkflows(ctx context.Context, in *archiv
 
 func (c *LocalArchiveClient) DeleteWorkflow(ctx context.Context, in *archivev1.DeleteWorkflowRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	if err := c.workflows().DeleteWorkflow(in.GetWorkflowId()); err != nil {
-		return nil, notFound(err)
+		return nil, mapStorageError(err, "workflow")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -270,6 +279,9 @@ func (c *LocalArchiveClient) ClearCommandHistory(ctx context.Context, in *archiv
 }
 
 func (c *LocalArchiveClient) CleanupOldHistory(ctx context.Context, in *archivev1.CleanupOldHistoryRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	if in.GetMaxAgeDays() <= 0 {
+		return nil, invalidArgument(fmt.Errorf("cleanup requires max_age_days"))
+	}
 	store := storage.NewHistoryStore(c.db, &storage.HistoryConfig{MaxAgeDays: int(in.GetMaxAgeDays())})
 	if err := store.CleanupOldHistory(in.GetHost(), in.GetOrg(), in.GetProject(), in.GetBranch()); err != nil {
 		return nil, internal(err)

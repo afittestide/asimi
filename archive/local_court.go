@@ -2,12 +2,14 @@ package archive
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 
 	archivev1 "github.com/afittestide/asimi/archive/v1"
 	"github.com/afittestide/asimi/storage"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"gorm.io/gorm"
 )
 
 // The court aggregates. Each pair here is a plain transmutation of a
@@ -28,15 +30,27 @@ func (c *LocalArchiveClient) scoped(username, project string) error {
 // match any real constraint. Update-then-create states the intent without
 // relying on that fiction, and Select("*") keeps zero values (an empty answer,
 // a cleared issue_ref) instead of silently skipping them.
+//
+// created_at is Omitted from the update set: an edit that does not re-send it
+// hands the boundary the zero time, and writing that over the stored value
+// would destroy the audit record of when the row was first archived — data
+// loss this store, of all stores, must never cause. autoCreateTime does not
+// apply on Update, so without the Omit every edit would zero it.
+//
+// The pair runs in one transaction so two concurrent saves of a new key cannot
+// both observe RowsAffected == 0 and race into Create, turning an upsert into a
+// UNIQUE violation reported as Internal.
 func (c *LocalArchiveClient) upsert(model any, where string, args []any, value any) error {
-	res := c.gorm.Model(model).Where(where, args...).Select("*").Updates(value)
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return c.gorm.Create(value).Error
-	}
-	return nil
+	return c.gorm.Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(model).Where(where, args...).Select("*").Omit("created_at").Updates(value)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return tx.Create(value).Error
+		}
+		return nil
+	})
 }
 
 // --- Edict ------------------------------------------------------------------
@@ -89,7 +103,7 @@ func (c *LocalArchiveClient) DeleteEdict(ctx context.Context, in *archivev1.Dele
 		return nil, internal(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return nil, notFound(errRecordNotFound("edict", key.Username, key.Project))
+		return nil, notFoundRecord("edict", "")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -144,9 +158,18 @@ func (c *LocalArchiveClient) ListZhengmings(ctx context.Context, in *archivev1.L
 }
 
 func (c *LocalArchiveClient) DisposeZhengming(ctx context.Context, in *archivev1.DisposeZhengmingRequest, opts ...grpc.CallOption) (*archivev1.DisposeZhengmingResponse, error) {
-	wrote, err := c.seals().DisposeZhengming(in.GetRequestId(), storage.ZhengmingStatus(in.GetStatus()), in.GetReason())
+	// Bad input is the caller's to fix; a write failure is not. Validate the
+	// request here so the two cannot be conflated into one status code.
+	if in.GetRequestId() == "" {
+		return nil, invalidArgument(fmt.Errorf("request_id is required"))
+	}
+	disposition := storage.ZhengmingStatus(in.GetStatus())
+	if !storage.TerminalZhengmingStatus(disposition) {
+		return nil, invalidArgument(fmt.Errorf("status %q is not a terminal disposition", in.GetStatus()))
+	}
+	wrote, err := c.seals().DisposeZhengming(in.GetRequestId(), disposition, in.GetReason())
 	if err != nil {
-		return nil, invalidArgument(err)
+		return nil, internal(err)
 	}
 	return &archivev1.DisposeZhengmingResponse{Disposed: wrote}, nil
 }
@@ -161,7 +184,7 @@ func (c *LocalArchiveClient) DeleteZhengming(ctx context.Context, in *archivev1.
 		return nil, internal(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return nil, notFound(errRecordNotFound("zhengming", in.GetUsername(), in.GetProject()))
+		return nil, notFoundRecord("zhengming", "")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -177,17 +200,17 @@ func (c *LocalArchiveClient) AppendTianEvent(ctx context.Context, in *archivev1.
 }
 
 func (c *LocalArchiveClient) ListTianEvents(ctx context.Context, in *archivev1.ListTianEventsRequest, opts ...grpc.CallOption) (*archivev1.ListTianEventsResponse, error) {
-	q := c.gorm.Model(&storage.TianEvent{})
+	// Scope is required, not a wildcard: an omitted ledger means the caller
+	// forgot, not that they may read every user's ledger (edict 1005/1006).
+	if err := c.scoped(in.GetUsername(), in.GetProject()); err != nil {
+		return nil, invalidArgument(err)
+	}
+	q := c.gorm.Model(&storage.TianEvent{}).
+		Where("username = ? AND project = ?", in.GetUsername(), in.GetProject())
 	// edict_id 0 means "no filter". It is NOT a wildcard for the
 	// unattributable marker, which is never a filterable edict id.
 	if in.GetEdictId() != 0 {
 		q = q.Where("edict_id = ?", in.GetEdictId())
-	}
-	if in.GetUsername() != "" {
-		q = q.Where("username = ?", in.GetUsername())
-	}
-	if in.GetProject() != "" {
-		q = q.Where("project = ?", in.GetProject())
 	}
 	q = q.Order("id ASC")
 	if in.GetLimit() > 0 {
@@ -260,7 +283,7 @@ func (c *LocalArchiveClient) DeleteLing(ctx context.Context, in *archivev1.Delet
 		return nil, internal(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return nil, notFound(errRecordNotFound("ling", in.GetUsername(), in.GetProject()))
+		return nil, notFoundRecord("ling", "")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -324,7 +347,7 @@ func (c *LocalArchiveClient) DeleteForgeManifest(ctx context.Context, in *archiv
 		return nil, internal(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return nil, notFound(errRecordNotFound("manifest", in.GetUsername(), in.GetProject()))
+		return nil, notFoundRecord("manifest", "")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -388,7 +411,7 @@ func (c *LocalArchiveClient) DeleteJudgeVerdict(ctx context.Context, in *archive
 		return nil, internal(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return nil, notFound(errRecordNotFound("verdict", in.GetUsername(), in.GetProject()))
+		return nil, notFoundRecord("verdict", "")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -452,7 +475,7 @@ func (c *LocalArchiveClient) DeleteCensorPrecedent(ctx context.Context, in *arch
 		return nil, internal(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return nil, notFound(errRecordNotFound("precedent", in.GetUsername(), in.GetProject()))
+		return nil, notFoundRecord("precedent", "")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -513,7 +536,7 @@ func (c *LocalArchiveClient) DeleteIncident(ctx context.Context, in *archivev1.D
 		return nil, internal(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return nil, notFound(errRecordNotFound("incident", in.GetUsername(), in.GetProject()))
+		return nil, notFoundRecord("incident", "")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -571,7 +594,7 @@ func (c *LocalArchiveClient) DeleteRulerCouncil(ctx context.Context, in *archive
 		return nil, internal(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return nil, notFound(errRecordNotFound("council", in.GetUsername(), in.GetProject()))
+		return nil, notFoundRecord("council", "")
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -579,11 +602,14 @@ func (c *LocalArchiveClient) DeleteRulerCouncil(ctx context.Context, in *archive
 // --- MCPToolClassification --------------------------------------------------
 
 func (c *LocalArchiveClient) LookupMCPToolClassification(ctx context.Context, in *archivev1.LookupMCPToolClassificationRequest, opts ...grpc.CallOption) (*archivev1.LookupMCPToolClassificationResponse, error) {
+	if in.GetUsername() == "" || in.GetServerId() == "" || in.GetToolName() == "" {
+		return nil, invalidArgument(fmt.Errorf("username, server_id and tool_name are required"))
+	}
 	classification, err := storage.LookupMCPToolClassification(c.gorm,
 		in.GetUsername(), in.GetProject(), in.GetServerId(), in.GetToolName(),
 		in.GetSchemaHash(), in.GetCommandHash())
 	if err != nil {
-		return nil, invalidArgument(err)
+		return nil, internal(err)
 	}
 	resp := &archivev1.LookupMCPToolClassificationResponse{}
 	if classification != nil {
@@ -593,17 +619,25 @@ func (c *LocalArchiveClient) LookupMCPToolClassification(ctx context.Context, in
 }
 
 func (c *LocalArchiveClient) SaveMCPToolClassification(ctx context.Context, in *archivev1.SaveMCPToolClassificationRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	if in.GetClassification().GetUsername() == "" ||
+		in.GetClassification().GetServerId() == "" ||
+		in.GetClassification().GetToolName() == "" {
+		return nil, invalidArgument(fmt.Errorf("username, server_id and tool_name are required"))
+	}
 	classification := MCPToolClassificationFromWire(in.GetClassification())
 	if err := storage.SaveMCPToolClassification(c.gorm, &classification); err != nil {
-		return nil, invalidArgument(err)
+		return nil, internal(err)
 	}
 	return &emptypb.Empty{}, nil
 }
 
 func (c *LocalArchiveClient) ListMCPToolClassifications(ctx context.Context, in *archivev1.ListMCPToolClassificationsRequest, opts ...grpc.CallOption) (*archivev1.ListMCPToolClassificationsResponse, error) {
+	if in.GetUsername() == "" {
+		return nil, invalidArgument(fmt.Errorf("username is required"))
+	}
 	classifications, err := storage.ListMCPToolClassifications(c.gorm, in.GetUsername(), in.GetProject())
 	if err != nil {
-		return nil, invalidArgument(err)
+		return nil, internal(err)
 	}
 	out := make([]*archivev1.MCPToolClassification, len(classifications))
 	for i, v := range classifications {

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -12,6 +13,12 @@ import (
 	"gorm.io/gorm"
 	_ "modernc.org/sqlite" // SQLite driver
 )
+
+// ErrNotFound reports that the requested record does not exist. Callers that
+// distinguish "absent" from "broken" (the archive contract maps absent to
+// gRPC NOT_FOUND and everything else to INTERNAL) must test it with
+// errors.Is, because the storage methods below wrap it with context.
+var ErrNotFound = errors.New("record not found")
 
 // DBPath extracts the database file path from a gorm.DB using PRAGMA database_list.
 func DBPath(db *gorm.DB) string {

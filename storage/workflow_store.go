@@ -322,7 +322,7 @@ func (s *WorkflowStore) DeleteWorkflow(workflowID string) error {
 	}
 
 	if rows == 0 {
-		return fmt.Errorf("workflow not found: %s", workflowID)
+		return fmt.Errorf("%w: workflow %s", ErrNotFound, workflowID)
 	}
 
 	return nil

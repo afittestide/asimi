@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -66,11 +67,26 @@ func NewLocalArchiveFromGormDB(gormDB *gorm.DB) (*LocalArchiveClient, error) {
 	return NewLocalArchiveClient(storage.NewDBFromConn(sqlDB, storage.DBPath(gormDB)), gormDB)
 }
 
-// notFound, conflict and invalidArgument map local failures onto the status
-// codes the wire contract promises, so an in-process consumer never sees a
-// different shape than a remote one.
-func notFound(err error) error {
-	return status.Error(codes.NotFound, err.Error())
+// mapStorageError translates a ./storage error into the status code the wire
+// contract promises, so an in-process consumer never sees a different shape
+// than a remote one.
+//
+// Only a genuinely missing row becomes NOT_FOUND: storage.ErrNotFound,
+// sql.ErrNoRows, or gorm.ErrRecordNotFound. Everything else — a driver failure,
+// a missing table, a closed connection — is INTERNAL. Mapping those to
+// NOT_FOUND would tell a consumer "the record is gone" and stop it retrying
+// over a fault that a retry or a fix would clear.
+func mapStorageError(err error, notFoundRecord string) error {
+	if err == nil {
+		return nil
+	}
+	if notFoundRecord == "" {
+		notFoundRecord = "record"
+	}
+	if errors.Is(err, storage.ErrNotFound) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, gorm.ErrRecordNotFound) {
+		return status.Errorf(codes.NotFound, "%s not found: %v", notFoundRecord, err)
+	}
+	return status.Error(codes.Internal, err.Error())
 }
 
 func invalidArgument(err error) error {
@@ -81,10 +97,13 @@ func internal(err error) error {
 	return status.Error(codes.Internal, err.Error())
 }
 
-// notFoundRecord reports a missing singular aggregate by class and id, so a
-// caller's message (a TUI toast, a log line) names the record instead of
+// notFoundRecord reports a missing record by class and, when known, its id, so
+// a caller's message (a TUI toast, a log line) names the record instead of
 // echoing driver text.
 func notFoundRecord(record, id string) error {
+	if id == "" {
+		return status.Errorf(codes.NotFound, "%s not found", record)
+	}
 	return status.Errorf(codes.NotFound, "%s not found: %s", record, id)
 }
 
@@ -95,11 +114,8 @@ func isNotFound(err error) bool {
 
 // Ping reports that the archive is reachable.
 func (c *LocalArchiveClient) Ping(ctx context.Context, in *archivev1.PingRequest, opts ...grpc.CallOption) (*archivev1.PingResponse, error) {
-	path := ""
-	if c.db != nil {
-		path = c.db.Path()
-	}
-	return &archivev1.PingResponse{Ok: true, Path: path}, nil
+	// The constructor rejects a nil raw handle, so c.db is always set here.
+	return &archivev1.PingResponse{Ok: true, Path: c.db.Path()}, nil
 }
 
 // Stats counts the raw-SQLite rows.

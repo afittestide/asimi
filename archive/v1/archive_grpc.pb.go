@@ -225,7 +225,12 @@ type ArchiveServiceClient interface {
 	DeleteEdict(ctx context.Context, in *DeleteEdictRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Scoped reads: username/project never default to "any user". An empty
 	// scope is an error, not a wildcard, so a remote archive cannot be made to
-	// cross ledger boundaries by omission (edict 1005, edict 1006).
+	// cross ledger boundaries by omission (edict 1005, edict 1006). The scoped
+	// rule covers the Court-aggregate reads below (Edict, Zhengming, TianEvent,
+	// Ling, ForgeManifest, JudgeVerdict, CensorPrecedent, Incident, RulerCouncil,
+	// MCPToolClassification). It does NOT cover the session, workflow and history
+	// reads above: those tables carry no username dimension and keep storage's
+	// documented "all-empty filters means all rows" behaviour.
 	GetZhengming(ctx context.Context, in *GetZhengmingRequest, opts ...grpc.CallOption) (*GetZhengmingResponse, error)
 	SaveZhengming(ctx context.Context, in *SaveZhengmingRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	ListZhengmings(ctx context.Context, in *ListZhengmingsRequest, opts ...grpc.CallOption) (*ListZhengmingsResponse, error)
@@ -1228,7 +1233,12 @@ type ArchiveServiceServer interface {
 	DeleteEdict(context.Context, *DeleteEdictRequest) (*emptypb.Empty, error)
 	// Scoped reads: username/project never default to "any user". An empty
 	// scope is an error, not a wildcard, so a remote archive cannot be made to
-	// cross ledger boundaries by omission (edict 1005, edict 1006).
+	// cross ledger boundaries by omission (edict 1005, edict 1006). The scoped
+	// rule covers the Court-aggregate reads below (Edict, Zhengming, TianEvent,
+	// Ling, ForgeManifest, JudgeVerdict, CensorPrecedent, Incident, RulerCouncil,
+	// MCPToolClassification). It does NOT cover the session, workflow and history
+	// reads above: those tables carry no username dimension and keep storage's
+	// documented "all-empty filters means all rows" behaviour.
 	GetZhengming(context.Context, *GetZhengmingRequest) (*GetZhengmingResponse, error)
 	SaveZhengming(context.Context, *SaveZhengmingRequest) (*emptypb.Empty, error)
 	ListZhengmings(context.Context, *ListZhengmingsRequest) (*ListZhengmingsResponse, error)

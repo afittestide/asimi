@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"fmt"
 
 	archivev1 "github.com/afittestide/asimi/archive/v1"
 	"github.com/afittestide/asimi/storage"
@@ -93,7 +94,7 @@ func (c *LocalArchiveClient) GetSealStatus(ctx context.Context, in *archivev1.Ge
 func (c *LocalArchiveClient) GetEdictStatus(ctx context.Context, in *archivev1.GetEdictStatusRequest, opts ...grpc.CallOption) (*archivev1.GetEdictStatusResponse, error) {
 	st, err := c.seals().GetEdictStatus(EdictKeyFromWire(in.GetKey()))
 	if err != nil {
-		return nil, notFound(err)
+		return nil, mapStorageError(err, "edict")
 	}
 	return &archivev1.GetEdictStatusResponse{Status: string(st)}, nil
 }
@@ -123,6 +124,9 @@ func (c *LocalArchiveClient) IsEdictCancelled(ctx context.Context, in *archivev1
 }
 
 func (c *LocalArchiveClient) ListActiveEdicts(ctx context.Context, in *archivev1.ListActiveEdictsRequest, opts ...grpc.CallOption) (*archivev1.ListActiveEdictsResponse, error) {
+	if in.GetUsername() == "" || in.GetProject() == "" {
+		return nil, invalidArgument(fmt.Errorf("username and project are required"))
+	}
 	active, err := c.seals().ListActiveEdicts(in.GetUsername(), in.GetProject())
 	if err != nil {
 		return nil, internal(err)
