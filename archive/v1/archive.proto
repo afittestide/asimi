@@ -1,0 +1,1233 @@
+// Package asimi.archive.v1 is the Court's durable-record contract (edict 838).
+//
+// The archive is a record store: it archives Intent and Heaven records. Earth
+// is git and is referenced only by commit (earth_ref) where a record needs it;
+// git is never archived.
+//
+// This file is TRANSMUTED from ./storage, not designed afresh. Every RPC below
+// mirrors an exported ./storage symbol, so LocalArchiveClient serves the same
+// contract in-process and a remote team archive can serve it over the wire in
+// the follow-up edict. Naming is load-bearing:
+//
+//   - "Archive" names the durable record store and its client. The client is
+//     ArchiveClient, never MandateClient: a mandate is the session's granted
+//     host authority (edict 1036, gh #180) and has exactly one meaning in this
+//     tree.
+//   - There is no credential brokering here. An archive archives records; it
+//     does not hold keys and does not act in the world.
+//
+// Wire mapping (nomenclature is load-bearing):
+//
+//	storage.EdictKey      -> message EdictKey
+//	storage.JSON          -> string <name>_json: the boundary marshals, the
+//	                         proto never replicates the map shape
+//	storage.StringArray   -> repeated string
+//	time.Time             -> google.protobuf.Timestamp
+//	*time.Time (nullable) -> message field with PRESENCE: the field is
+//	                         omitted, never zeroed
+//	storage status types  -> string (EdictStatus, LingStatus, ... are string
+//	                         types in ./storage; proto enums would be a
+//	                         redesign, not a port)
+//
+// Tolerant reads must survive the wire (edict 857, edict 1153): a malformed
+// JSON row degrades to the bounded __malformed__ marker, and a legacy junk
+// edict_id coerces to the unattributable marker (4294967295). One poisoned row
+// never fails an RPC. This is PUBLISHED CONTRACT, not an implementation
+// detail: a third-party archive MUST reproduce it, because consumers rely on
+// it.
+//
+// Field numbers are permanent. Add, never renumber or reuse.
+
+syntax = "proto3";
+
+package asimi.archive.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/afittestide/asimi/archive/v1";
+
+// ArchiveService is the durable-record API. The generated gRPC client satisfies
+// archive.ArchiveClient; LocalArchiveClient satisfies the same interface
+// in-process.
+service ArchiveService {
+  // --- lifecycle ---------------------------------------------------------
+
+  // Ping reports that the archive is reachable (storage.DB lifecycle).
+  rpc Ping(PingRequest) returns (PingResponse);
+  // Stats counts the raw-SQLite rows (storage.DB.Stats).
+  rpc Stats(StatsRequest) returns (StatsResponse);
+
+  // --- repositories & branches (storage/repository.go) -------------------
+
+  rpc GetOrCreateRepository(GetOrCreateRepositoryRequest) returns (GetOrCreateRepositoryResponse);
+  rpc GetOrCreateBranch(GetOrCreateBranchRequest) returns (GetOrCreateBranchResponse);
+  // GetRepository answers a message with no presence when the repository does
+  // not exist, mirroring storage.DB.GetRepository's (nil, nil).
+  rpc GetRepository(GetRepositoryRequest) returns (GetRepositoryResponse);
+  // GetBranch agrees with GetRepository: absent branch, absent message.
+  rpc GetBranch(GetBranchRequest) returns (GetBranchResponse);
+  rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
+  rpc ListBranches(ListBranchesRequest) returns (ListBranchesResponse);
+  rpc DeleteRepository(DeleteRepositoryRequest) returns (google.protobuf.Empty);
+  rpc DeleteBranch(DeleteBranchRequest) returns (google.protobuf.Empty);
+
+  // --- sessions (storage/session_store.go) ------------------------------
+
+  rpc SaveSession(SaveSessionRequest) returns (google.protobuf.Empty);
+  rpc LoadSession(LoadSessionRequest) returns (LoadSessionResponse);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc ListAllSessions(ListAllSessionsRequest) returns (ListAllSessionsResponse);
+  rpc DeleteSession(DeleteSessionRequest) returns (google.protobuf.Empty);
+  rpc CleanupOldSessions(CleanupOldSessionsRequest) returns (google.protobuf.Empty);
+  rpc CleanupProjectSessions(CleanupProjectSessionsRequest) returns (google.protobuf.Empty);
+  rpc SearchMessages(SearchMessagesRequest) returns (SearchMessagesResponse);
+
+  // --- workflows (storage/workflow_store.go) ----------------------------
+
+  rpc SaveWorkflow(SaveWorkflowRequest) returns (google.protobuf.Empty);
+  rpc SaveWorkflowStep(SaveWorkflowStepRequest) returns (google.protobuf.Empty);
+  // LoadWorkflow answers an absent message when the workflow does not exist,
+  // mirroring storage.WorkflowStore.LoadWorkflow's (nil, nil).
+  rpc LoadWorkflow(LoadWorkflowRequest) returns (LoadWorkflowResponse);
+  rpc LoadWorkflowSteps(LoadWorkflowStepsRequest) returns (LoadWorkflowStepsResponse);
+  rpc ListWorkflows(ListWorkflowsRequest) returns (ListWorkflowsResponse);
+  rpc ListActiveWorkflows(ListActiveWorkflowsRequest) returns (ListActiveWorkflowsResponse);
+  rpc DeleteWorkflow(DeleteWorkflowRequest) returns (google.protobuf.Empty);
+  rpc UpdateWorkflowState(UpdateWorkflowStateRequest) returns (google.protobuf.Empty);
+  rpc UpdateWorkflowCurrentStep(UpdateWorkflowCurrentStepRequest) returns (google.protobuf.Empty);
+  rpc UpdateWorkflowData(UpdateWorkflowDataRequest) returns (google.protobuf.Empty);
+  rpc IncrementStepRetryCount(IncrementStepRetryCountRequest) returns (google.protobuf.Empty);
+
+  // --- history (storage/history_store.go) -------------------------------
+
+  rpc AppendPrompt(AppendPromptRequest) returns (google.protobuf.Empty);
+  rpc AppendCommand(AppendCommandRequest) returns (google.protobuf.Empty);
+  rpc LoadPromptHistory(LoadPromptHistoryRequest) returns (LoadPromptHistoryResponse);
+  rpc LoadCommandHistory(LoadCommandHistoryRequest) returns (LoadCommandHistoryResponse);
+  rpc ClearPromptHistory(ClearPromptHistoryRequest) returns (google.protobuf.Empty);
+  rpc ClearCommandHistory(ClearCommandHistoryRequest) returns (google.protobuf.Empty);
+  rpc CleanupOldHistory(CleanupOldHistoryRequest) returns (google.protobuf.Empty);
+
+  // --- the seal chain (storage/seal_service.go) -------------------------
+
+  rpc GrantSeal(GrantSealRequest) returns (google.protobuf.Empty);
+  rpc InvalidateSeals(InvalidateSealsRequest) returns (google.protobuf.Empty);
+  rpc GetSeals(GetSealsRequest) returns (GetSealsResponse);
+  rpc GetActiveSeals(GetActiveSealsRequest) returns (GetActiveSealsResponse);
+  rpc HasSeal(HasSealRequest) returns (HasSealResponse);
+  rpc GetMissingSeals(GetMissingSealsRequest) returns (GetMissingSealsResponse);
+  rpc IsPendingAscension(IsPendingAscensionRequest) returns (IsPendingAscensionResponse);
+  rpc IsPendingIntentApproval(IsPendingIntentApprovalRequest) returns (IsPendingIntentApprovalResponse);
+  rpc GetSealStatus(GetSealStatusRequest) returns (GetSealStatusResponse);
+  rpc GetEdictStatus(GetEdictStatusRequest) returns (GetEdictStatusResponse);
+  rpc IsEdictSealed(IsEdictSealedRequest) returns (IsEdictSealedResponse);
+  rpc IsEdictBlocked(IsEdictBlockedRequest) returns (IsEdictBlockedResponse);
+  rpc IsEdictCancelled(IsEdictCancelledRequest) returns (IsEdictCancelledResponse);
+  rpc ListActiveEdicts(ListActiveEdictsRequest) returns (ListActiveEdictsResponse);
+
+  // --- court aggregates (storage/court_schema.go) -----------------------
+
+  // The singular aggregate reads (GetEdict, GetZhengming, GetLing, ...) answer
+  // NOT_FOUND when the record does not exist. The local implementation returns
+  // the very same status code a remote archive would, so a consumer written
+  // against this contract cannot tell the two apart by accident.
+  rpc GetEdict(GetEdictRequest) returns (GetEdictResponse);
+  rpc SaveEdict(SaveEdictRequest) returns (google.protobuf.Empty);
+  rpc ListEdicts(ListEdictsRequest) returns (ListEdictsResponse);
+  rpc DeleteEdict(DeleteEdictRequest) returns (google.protobuf.Empty);
+
+  // Scoped reads: username/project never default to "any user". An empty
+  // scope is an error, not a wildcard, so a remote archive cannot be made to
+  // cross ledger boundaries by omission (edict 1005, edict 1006).
+  rpc GetZhengming(GetZhengmingRequest) returns (GetZhengmingResponse);
+  rpc SaveZhengming(SaveZhengmingRequest) returns (google.protobuf.Empty);
+  rpc ListZhengmings(ListZhengmingsRequest) returns (ListZhengmingsResponse);
+  rpc DisposeZhengming(DisposeZhengmingRequest) returns (DisposeZhengmingResponse);
+  rpc DeleteZhengming(DeleteZhengmingRequest) returns (google.protobuf.Empty);
+
+  // The Tian ledger is append-only: there is no update or delete.
+  rpc AppendTianEvent(AppendTianEventRequest) returns (AppendTianEventResponse);
+  rpc ListTianEvents(ListTianEventsRequest) returns (ListTianEventsResponse);
+
+  rpc GetLing(GetLingRequest) returns (GetLingResponse);
+  rpc SaveLing(SaveLingRequest) returns (google.protobuf.Empty);
+  rpc ListLings(ListLingsRequest) returns (ListLingsResponse);
+  rpc DeleteLing(DeleteLingRequest) returns (google.protobuf.Empty);
+
+  rpc GetForgeManifest(GetForgeManifestRequest) returns (GetForgeManifestResponse);
+  rpc SaveForgeManifest(SaveForgeManifestRequest) returns (google.protobuf.Empty);
+  rpc ListForgeManifests(ListForgeManifestsRequest) returns (ListForgeManifestsResponse);
+  rpc DeleteForgeManifest(DeleteForgeManifestRequest) returns (google.protobuf.Empty);
+
+  rpc GetJudgeVerdict(GetJudgeVerdictRequest) returns (GetJudgeVerdictResponse);
+  rpc SaveJudgeVerdict(SaveJudgeVerdictRequest) returns (google.protobuf.Empty);
+  rpc ListJudgeVerdicts(ListJudgeVerdictsRequest) returns (ListJudgeVerdictsResponse);
+  rpc DeleteJudgeVerdict(DeleteJudgeVerdictRequest) returns (google.protobuf.Empty);
+
+  rpc GetCensorPrecedent(GetCensorPrecedentRequest) returns (GetCensorPrecedentResponse);
+  rpc SaveCensorPrecedent(SaveCensorPrecedentRequest) returns (google.protobuf.Empty);
+  rpc ListCensorPrecedents(ListCensorPrecedentsRequest) returns (ListCensorPrecedentsResponse);
+  rpc DeleteCensorPrecedent(DeleteCensorPrecedentRequest) returns (google.protobuf.Empty);
+
+  rpc GetIncident(GetIncidentRequest) returns (GetIncidentResponse);
+  rpc SaveIncident(SaveIncidentRequest) returns (google.protobuf.Empty);
+  rpc ListIncidents(ListIncidentsRequest) returns (ListIncidentsResponse);
+  rpc DeleteIncident(DeleteIncidentRequest) returns (google.protobuf.Empty);
+
+  rpc GetRulerCouncil(GetRulerCouncilRequest) returns (GetRulerCouncilResponse);
+  rpc SaveRulerCouncil(SaveRulerCouncilRequest) returns (google.protobuf.Empty);
+  rpc ListRulerCouncils(ListRulerCouncilsRequest) returns (ListRulerCouncilsResponse);
+  rpc DeleteRulerCouncil(DeleteRulerCouncilRequest) returns (google.protobuf.Empty);
+
+  // LookupMCPToolClassification answers an absent message when no matching
+  // classification exists, mirroring storage.LookupMCPToolClassification.
+  rpc LookupMCPToolClassification(LookupMCPToolClassificationRequest) returns (LookupMCPToolClassificationResponse);
+  rpc SaveMCPToolClassification(SaveMCPToolClassificationRequest) returns (google.protobuf.Empty);
+  rpc ListMCPToolClassifications(ListMCPToolClassificationsRequest) returns (ListMCPToolClassificationsResponse);
+}
+
+// --- shared -----------------------------------------------------------------
+
+// EdictKey is the composite primary key of an edict
+// (storage.EdictKey). id == 0 is the Court/system key; id == 4294967295 is the
+// unattributable marker (storage.EdictIDUnattributable) and is never a filter.
+message EdictKey {
+  uint32 id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+// --- lifecycle --------------------------------------------------------------
+
+message PingRequest {}
+
+message PingResponse {
+  bool ok = 1;
+  // path is the archive's backing store path, when it has one.
+  string path = 2;
+}
+
+message StatsRequest {}
+
+message StatsResponse {
+  // counts mirrors storage.DB.Stats' map: repositories, branches, sessions, ...
+  map<string, int64> counts = 1;
+}
+
+// --- repositories & branches ------------------------------------------------
+
+message Repository {
+  int64 id = 1;
+  string host = 2;
+  string org = 3;
+  string project = 4;
+}
+
+message Branch {
+  int64 id = 1;
+  int64 repository_id = 2;
+  string name = 3;
+}
+
+message GetOrCreateRepositoryRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+}
+
+message GetOrCreateRepositoryResponse {
+  int64 id = 1;
+}
+
+message GetOrCreateBranchRequest {
+  int64 repository_id = 1;
+  string name = 2;
+}
+
+message GetOrCreateBranchResponse {
+  int64 id = 1;
+}
+
+message GetRepositoryRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+}
+
+message GetRepositoryResponse {
+  // Absent when no such repository exists.
+  Repository repository = 1;
+}
+
+message GetBranchRequest {
+  int64 repository_id = 1;
+  string name = 2;
+}
+
+message GetBranchResponse {
+  // Absent when no such branch exists.
+  Branch branch = 1;
+}
+
+message ListRepositoriesRequest {}
+
+message ListRepositoriesResponse {
+  repeated Repository repositories = 1;
+}
+
+message ListBranchesRequest {
+  int64 repository_id = 1;
+}
+
+message ListBranchesResponse {
+  repeated Branch branches = 1;
+}
+
+message DeleteRepositoryRequest {
+  int64 id = 1;
+}
+
+message DeleteBranchRequest {
+  int64 id = 1;
+}
+
+// --- sessions ---------------------------------------------------------------
+
+// Session is a persisted conversation (storage.SessionData).
+message Session {
+  string id = 1;
+  google.protobuf.Timestamp created_at = 2;
+  google.protobuf.Timestamp last_updated = 3;
+  string first_prompt = 4;
+  string provider = 5;
+  string model = 6;
+  string working_dir = 7;
+  string project_slug = 8;
+  string tab_type = 9;
+  // messages_json is the JSON-encoded message array (storage.SessionData's
+  // json.RawMessage). The boundary marshals; the proto never replicates it.
+  // Empty string means "no messages loaded" (the list views).
+  string messages_json = 10;
+  map<string, string> context_files = 11;
+  // message_count is populated by the list views only; it is ignored on save.
+  int32 message_count = 12;
+}
+
+message SaveSessionRequest {
+  Session session = 1;
+  string host = 2;
+  string org = 3;
+  string project = 4;
+  string branch = 5;
+}
+
+message LoadSessionRequest {
+  string session_id = 1;
+}
+
+message LoadSessionResponse {
+  Session session = 1;
+  string host = 2;
+  string org = 3;
+  string project = 4;
+  string branch = 5;
+}
+
+message ListSessionsRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+  string tab_type = 5;
+  int32 limit = 6;
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
+}
+
+message ListAllSessionsRequest {
+  int32 limit = 1;
+  string host = 2;
+  string org = 3;
+  string project = 4;
+}
+
+message ListAllSessionsResponse {
+  repeated Session sessions = 1;
+}
+
+message DeleteSessionRequest {
+  string session_id = 1;
+}
+
+// CleanupOldSessionsRequest carries its retention policy explicitly: a remote
+// archive cannot read the caller's session config, so the limits travel with
+// the request (storage.SessionConfig.MaxSessions / MaxAgeDays).
+message CleanupOldSessionsRequest {
+  int64 branch_id = 1;
+  int32 max_sessions = 2;
+  int32 max_age_days = 3;
+}
+
+message CleanupProjectSessionsRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  int32 max_sessions = 4;
+  int32 max_age_days = 5;
+}
+
+message SearchMessagesRequest {
+  string pattern = 1;
+  int32 limit = 2;
+  string host = 3;
+  string org = 4;
+  string project = 5;
+}
+
+// SearchResult is a message hit (storage.SearchResult).
+message SearchResult {
+  string session_id = 1;
+  int32 sequence = 2;
+  string role = 3;
+  string snippet = 4;
+  string first_prompt = 5;
+  string working_dir = 6;
+  string host = 7;
+  string org = 8;
+  string project = 9;
+  string branch = 10;
+}
+
+message SearchMessagesResponse {
+  repeated SearchResult results = 1;
+}
+
+// --- workflows --------------------------------------------------------------
+
+// Workflow is a stored workflow (storage.WorkflowData).
+message Workflow {
+  string id = 1;
+  int64 branch_id = 2;
+  string name = 3;
+  int32 current_step = 4;
+  // state is storage.WorkflowState (pending, running, completed, aborted,
+  // failed) — a string type in ./storage, so a string on the wire.
+  string state = 5;
+  int32 max_retries = 6;
+  // data_json is the JSON-encoded map[string]string.
+  string data_json = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+// WorkflowStep is a stored workflow step (storage.WorkflowStepData).
+message WorkflowStep {
+  int64 id = 1;
+  string workflow_id = 2;
+  int32 step_index = 3;
+  string name = 4;
+  int32 retry_count = 5;
+  string message = 6;
+  string prompt_template = 7;
+  // prepare_data_json is the JSON-encoded map[string]string.
+  string prepare_data_json = 8;
+}
+
+message SaveWorkflowRequest {
+  Workflow workflow = 1;
+  string host = 2;
+  string org = 3;
+  string project = 4;
+  string branch = 5;
+}
+
+message SaveWorkflowStepRequest {
+  WorkflowStep step = 1;
+}
+
+message LoadWorkflowRequest {
+  string workflow_id = 1;
+}
+
+message LoadWorkflowResponse {
+  // Absent when no such workflow exists.
+  Workflow workflow = 1;
+}
+
+message LoadWorkflowStepsRequest {
+  string workflow_id = 1;
+}
+
+message LoadWorkflowStepsResponse {
+  repeated WorkflowStep steps = 1;
+}
+
+message ListWorkflowsRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+  int32 limit = 5;
+}
+
+message ListWorkflowsResponse {
+  repeated Workflow workflows = 1;
+}
+
+message ListActiveWorkflowsRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+}
+
+message ListActiveWorkflowsResponse {
+  repeated Workflow workflows = 1;
+}
+
+message DeleteWorkflowRequest {
+  string workflow_id = 1;
+}
+
+message UpdateWorkflowStateRequest {
+  string workflow_id = 1;
+  string state = 2;
+}
+
+message UpdateWorkflowCurrentStepRequest {
+  string workflow_id = 1;
+  int32 current_step = 2;
+}
+
+message UpdateWorkflowDataRequest {
+  string workflow_id = 1;
+  map<string, string> data = 2;
+}
+
+message IncrementStepRetryCountRequest {
+  string workflow_id = 1;
+  int32 step_index = 2;
+}
+
+// --- history ----------------------------------------------------------------
+
+// HistoryEntry is one prompt or command (storage.HistoryEntry).
+message HistoryEntry {
+  string content = 1;
+  google.protobuf.Timestamp timestamp = 2;
+}
+
+// AppendPromptRequest carries the retention limit explicitly, for the same
+// reason CleanupOldSessionsRequest does.
+message AppendPromptRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+  string prompt = 5;
+  int32 max_entries = 6;
+}
+
+message AppendCommandRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+  string command = 5;
+  int32 max_entries = 6;
+}
+
+message LoadPromptHistoryRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+  int32 limit = 5;
+}
+
+message LoadPromptHistoryResponse {
+  repeated HistoryEntry entries = 1;
+}
+
+message LoadCommandHistoryRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+  int32 limit = 5;
+}
+
+message LoadCommandHistoryResponse {
+  repeated HistoryEntry entries = 1;
+}
+
+message ClearPromptHistoryRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+}
+
+message ClearCommandHistoryRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+}
+
+message CleanupOldHistoryRequest {
+  string host = 1;
+  string org = 2;
+  string project = 3;
+  string branch = 4;
+  int32 max_age_days = 5;
+}
+
+// --- the seal chain ---------------------------------------------------------
+
+// Seal is a minister's seal on an edict (storage.Seal).
+message Seal {
+  string seal_id = 1;
+  uint32 edict_id = 2;
+  string username = 3;
+  string project = 4;
+  string minister_id = 5;
+  // realm is "intent" or "earth".
+  string realm = 6;
+  google.protobuf.Timestamp sealed_at = 7;
+  // metadata_json is the JSON-encoded metadata map.
+  string metadata_json = 8;
+  // stale_at is NULL (absent) unless the seal was invalidated by an intent
+  // change. Presence is the semantics; it is never zeroed.
+  google.protobuf.Timestamp stale_at = 9;
+}
+
+message GrantSealRequest {
+  EdictKey key = 1;
+  string minister_id = 2;
+  string realm = 3;
+  string metadata_json = 4;
+}
+
+message InvalidateSealsRequest {
+  EdictKey key = 1;
+}
+
+message GetSealsRequest {
+  EdictKey key = 1;
+}
+
+message GetSealsResponse {
+  repeated Seal seals = 1;
+}
+
+message GetActiveSealsRequest {
+  EdictKey key = 1;
+}
+
+message GetActiveSealsResponse {
+  repeated Seal seals = 1;
+}
+
+message HasSealRequest {
+  EdictKey key = 1;
+  string minister_id = 2;
+  string realm = 3;
+}
+
+message HasSealResponse {
+  bool has_seal = 1;
+}
+
+message GetMissingSealsRequest {
+  EdictKey key = 1;
+}
+
+message GetMissingSealsResponse {
+  repeated string minister_ids = 1;
+}
+
+message IsPendingAscensionRequest {
+  EdictKey key = 1;
+}
+
+message IsPendingAscensionResponse {
+  bool pending = 1;
+}
+
+message IsPendingIntentApprovalRequest {
+  EdictKey key = 1;
+}
+
+message IsPendingIntentApprovalResponse {
+  bool pending = 1;
+}
+
+message GetSealStatusRequest {
+  EdictKey key = 1;
+}
+
+message GetSealStatusResponse {
+  // status is the earth-realm seal status per minister id (judge, chancellor,
+  // ruler), mirroring storage.SealService.GetSealStatus' map.
+  map<string, bool> status = 1;
+}
+
+message GetEdictStatusRequest {
+  EdictKey key = 1;
+}
+
+message GetEdictStatusResponse {
+  // status is storage.EdictStatus: draft, intent-approved, active, blocked,
+  // sealed, cancelled. Derived from seals and zhengming, never stored.
+  string status = 1;
+}
+
+message IsEdictSealedRequest {
+  EdictKey key = 1;
+}
+
+message IsEdictSealedResponse {
+  bool sealed = 1;
+}
+
+message IsEdictBlockedRequest {
+  EdictKey key = 1;
+}
+
+message IsEdictBlockedResponse {
+  bool blocked = 1;
+}
+
+message IsEdictCancelledRequest {
+  EdictKey key = 1;
+}
+
+message IsEdictCancelledResponse {
+  bool cancelled = 1;
+}
+
+message ListActiveEdictsRequest {
+  string username = 1;
+  string project = 2;
+}
+
+// ActiveEdict is an un-cancelled, unsealed edict with its earth seal status
+// (storage.ActiveEdict).
+message ActiveEdict {
+  Edict edict = 1;
+  bool has_judge_seal = 2;
+  bool has_chancellor_seal = 3;
+}
+
+message ListActiveEdictsResponse {
+  repeated ActiveEdict edicts = 1;
+}
+
+// --- Edict ------------------------------------------------------------------
+
+// Edict is a unit of Court work (storage.Edict). Its status is derived from
+// seals and zhengming, never stored — see GetEdictStatus.
+message Edict {
+  uint32 id = 1;
+  string username = 2;
+  string project = 3;
+  string session_id = 4;
+  string issue_ref = 5;
+  string summary = 6;
+  string intent = 7;
+  // cancelled_at is NULL (absent) while the edict stands; presence is the
+  // candidate's "cancelled at this time" and is never zeroed.
+  google.protobuf.Timestamp cancelled_at = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message GetEdictRequest {
+  EdictKey key = 1;
+}
+
+message GetEdictResponse {
+  Edict edict = 1;
+}
+
+message SaveEdictRequest {
+  Edict edict = 1;
+}
+
+message ListEdictsRequest {
+  string username = 1;
+  string project = 2;
+  int32 limit = 3;
+}
+
+message ListEdictsResponse {
+  repeated Edict edicts = 1;
+}
+
+message DeleteEdictRequest {
+  EdictKey key = 1;
+}
+
+// --- Zhengming --------------------------------------------------------------
+
+// ZhengmingQuestion is one question of a gate (storage.ZhengmingQuestion).
+message ZhengmingQuestion {
+  string text = 1;
+  // summary is the short display text; text is used when empty.
+  string summary = 2;
+  repeated string options = 3;
+}
+
+// Zhengming is a clarification/consent request (storage.Zhengming).
+//
+// edict_id contract (正名): 0 is the Court/system key — a LIVE OWNER; 4294967295
+// is an unattributable legacy row; any other value is the owning edict. This is
+// deliberately different from JudgeVerdict/CensorPrecedent, where 0 means "no
+// owning edict".
+message Zhengming {
+  string request_id = 1;
+  uint32 edict_id = 2;
+  string username = 3;
+  string project = 4;
+  string minister_id = 5;
+  string session_id = 6;
+  repeated ZhengmingQuestion questions = 7;
+  // kind is storage.ZhengmingKind, the authoritative class of the gate. Legacy
+  // rows carry the empty kind and are resolved conservatively.
+  string kind = 8;
+  string answer = 9;
+  // presented_at records when the gate was last delivered for display. Absent
+  // means never presented.
+  google.protobuf.Timestamp presented_at = 10;
+  // disposition_reason records why the Court retired an unanswered prompt. It
+  // is deliberately distinct from answer, which keeps meaning "the Ruler
+  // replied".
+  string disposition_reason = 11;
+  string priority = 12;
+  string status = 13;
+  google.protobuf.Timestamp timeout_at = 14;
+  // answered_at is absent while unanswered.
+  google.protobuf.Timestamp answered_at = 15;
+  google.protobuf.Timestamp created_at = 16;
+  google.protobuf.Timestamp updated_at = 17;
+}
+
+message GetZhengmingRequest {
+  string request_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message GetZhengmingResponse {
+  Zhengming zhengming = 1;
+}
+
+message SaveZhengmingRequest {
+  Zhengming zhengming = 1;
+}
+
+message ListZhengmingsRequest {
+  string username = 1;
+  string project = 2;
+  string status = 3;
+  int32 limit = 4;
+}
+
+message ListZhengmingsResponse {
+  repeated Zhengming zhengmings = 1;
+}
+
+// DisposeZhengming retires a pending prompt with a terminal disposition. Only
+// expired, superseded_by_edict and dismissed are accepted — they are never
+// interchangeable (e1037).
+message DisposeZhengmingRequest {
+  string request_id = 1;
+  string status = 2;
+  string reason = 3;
+}
+
+message DisposeZhengmingResponse {
+  // disposed is false when the request was not pending (idempotent no-op).
+  bool disposed = 1;
+}
+
+message DeleteZhengmingRequest {
+  string request_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+// --- Tian ledger ------------------------------------------------------------
+
+// TianEvent is an append-only ledger event (storage.TianEvent).
+message TianEvent {
+  uint32 id = 1;
+  uint32 edict_id = 2;
+  string username = 3;
+  string project = 4;
+  string event_type = 5;
+  // payload_json is the JSON-encoded payload map.
+  string payload_json = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message AppendTianEventRequest {
+  TianEvent event = 1;
+}
+
+message AppendTianEventResponse {
+  uint32 id = 1;
+}
+
+message ListTianEventsRequest {
+  // edict_id 0 means "no filter"; the unattributable marker is never a filter.
+  uint32 edict_id = 1;
+  string username = 2;
+  string project = 3;
+  int32 limit = 4;
+}
+
+message ListTianEventsResponse {
+  repeated TianEvent events = 1;
+}
+
+// --- Ling -------------------------------------------------------------------
+
+// Ling is a sub-task of an edict's plan (storage.Ling).
+message Ling {
+  string ling_id = 1;
+  uint32 edict_id = 2;
+  string username = 3;
+  string project = 4;
+  string description = 5;
+  // dependencies is storage.StringArray.
+  repeated string dependencies = 6;
+  string status = 7;
+  string minister = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message GetLingRequest {
+  string ling_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message GetLingResponse {
+  Ling ling = 1;
+}
+
+message SaveLingRequest {
+  Ling ling = 1;
+}
+
+message ListLingsRequest {
+  uint32 edict_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message ListLingsResponse {
+  repeated Ling lings = 1;
+}
+
+message DeleteLingRequest {
+  string ling_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+// --- ForgeManifest ----------------------------------------------------------
+
+// ForgeManifest records a forged file change (storage.ForgeManifest).
+message ForgeManifest {
+  string manifest_id = 1;
+  uint32 edict_id = 2;
+  string username = 3;
+  string project = 4;
+  string ling_id = 5;
+  string file_path = 6;
+  string func_name = 7;
+  string content_sha = 8;
+  string commit_hash = 9;
+  string status = 10;
+  string verdict_id = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message GetForgeManifestRequest {
+  string manifest_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message GetForgeManifestResponse {
+  ForgeManifest manifest = 1;
+}
+
+message SaveForgeManifestRequest {
+  ForgeManifest manifest = 1;
+}
+
+message ListForgeManifestsRequest {
+  uint32 edict_id = 1;
+  string status = 2;
+  string username = 3;
+  string project = 4;
+}
+
+message ListForgeManifestsResponse {
+  repeated ForgeManifest manifests = 1;
+}
+
+message DeleteForgeManifestRequest {
+  string manifest_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+// --- JudgeVerdict -----------------------------------------------------------
+
+// JudgeVerdict is the Judge's ruling (storage.JudgeVerdict).
+//
+// edict_id contract (正名): 0 means the verdict has no owning edict — legacy or
+// deliberately account-level — and it must never block an edict. Unlike
+// Zhengming/TianEvent, 0 here is NOT a live Court key.
+message JudgeVerdict {
+  string verdict_id = 1;
+  string manifest_id = 2;
+  uint32 edict_id = 3;
+  string username = 4;
+  string project = 5;
+  string test_suite = 6;
+  string outcome = 7;
+  // evidence_json is the JSON-encoded evidence map.
+  string evidence_json = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message GetJudgeVerdictRequest {
+  string verdict_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message GetJudgeVerdictResponse {
+  JudgeVerdict verdict = 1;
+}
+
+message SaveJudgeVerdictRequest {
+  JudgeVerdict verdict = 1;
+}
+
+message ListJudgeVerdictsRequest {
+  uint32 edict_id = 1;
+  string manifest_id = 2;
+  string username = 3;
+  string project = 4;
+}
+
+message ListJudgeVerdictsResponse {
+  repeated JudgeVerdict verdicts = 1;
+}
+
+message DeleteJudgeVerdictRequest {
+  string verdict_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+// --- CensorPrecedent --------------------------------------------------------
+
+// CensorPrecedent is the Censor's ethics ruling (storage.CensorPrecedent).
+//
+// edict_id contract (正名): 0 means no owning edict (unknown/legacy, or a
+// deliberately edict-level ruling). Use presence-aware reasoning, never a
+// direct NULL comparison.
+message CensorPrecedent {
+  string precedent_id = 1;
+  string manifest_id = 2;
+  uint32 edict_id = 3;
+  string username = 4;
+  string project = 5;
+  string principle = 6;
+  string ruling = 7;
+  string justification = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message GetCensorPrecedentRequest {
+  string precedent_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message GetCensorPrecedentResponse {
+  CensorPrecedent precedent = 1;
+}
+
+message SaveCensorPrecedentRequest {
+  CensorPrecedent precedent = 1;
+}
+
+message ListCensorPrecedentsRequest {
+  uint32 edict_id = 1;
+  string manifest_id = 2;
+  string username = 3;
+  string project = 4;
+}
+
+message ListCensorPrecedentsResponse {
+  repeated CensorPrecedent precedents = 1;
+}
+
+message DeleteCensorPrecedentRequest {
+  string precedent_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+// --- Incident ---------------------------------------------------------------
+
+// Incident is a production incident (storage.Incident).
+message Incident {
+  string incident_id = 1;
+  string description = 2;
+  string severity = 3;
+  string status = 4;
+  string root_cause = 5;
+  string resolution = 6;
+  uint32 edict_id = 7;
+  // commit_hash is the earth_ref: Earth is git and is referenced by commit.
+  string commit_hash = 8;
+  string username = 9;
+  string project = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message GetIncidentRequest {
+  string incident_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message GetIncidentResponse {
+  Incident incident = 1;
+}
+
+message SaveIncidentRequest {
+  Incident incident = 1;
+}
+
+message ListIncidentsRequest {
+  string status = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message ListIncidentsResponse {
+  repeated Incident incidents = 1;
+}
+
+message DeleteIncidentRequest {
+  string incident_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+// --- RulerCouncil -----------------------------------------------------------
+
+// RulerCouncil is a high-stakes decision awaiting the Ruler
+// (storage.RulerCouncil).
+message RulerCouncil {
+  string council_id = 1;
+  uint32 edict_id = 2;
+  string username = 3;
+  string project = 4;
+  string decision = 5;
+  bool approved = 6;
+  string approved_by = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+message GetRulerCouncilRequest {
+  string council_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+message GetRulerCouncilResponse {
+  RulerCouncil council = 1;
+}
+
+message SaveRulerCouncilRequest {
+  RulerCouncil council = 1;
+}
+
+message ListRulerCouncilsRequest {
+  string username = 1;
+  string project = 2;
+}
+
+message ListRulerCouncilsResponse {
+  repeated RulerCouncil councils = 1;
+}
+
+message DeleteRulerCouncilRequest {
+  string council_id = 1;
+  string username = 2;
+  string project = 3;
+}
+
+// --- MCPToolClassification --------------------------------------------------
+
+// MCPToolClassification is a Ruler-sealed Three Realms classification for an
+// MCP tool (storage.MCPToolClassification). Its key is the composite
+// (username, project, server_id, tool_name).
+message MCPToolClassification {
+  string username = 1;
+  string project = 2;
+  string server_id = 3;
+  string tool_name = 4;
+  // permissions is the 9-char rwx Three Realms string (--------- = sealed deny).
+  string permissions = 5;
+  string schema_hash = 6;
+  string command_hash = 7;
+  google.protobuf.Timestamp sealed_at = 8;
+  string sealed_by = 9;
+}
+
+message LookupMCPToolClassificationRequest {
+  string username = 1;
+  string project = 2;
+  string server_id = 3;
+  string tool_name = 4;
+  string schema_hash = 5;
+  string command_hash = 6;
+}
+
+message LookupMCPToolClassificationResponse {
+  // Absent when no matching classification exists (nil, nil in ./storage).
+  MCPToolClassification classification = 1;
+}
+
+message SaveMCPToolClassificationRequest {
+  MCPToolClassification classification = 1;
+}
+
+message ListMCPToolClassificationsRequest {
+  string username = 1;
+  string project = 2;
+}
+
+message ListMCPToolClassificationsResponse {
+  repeated MCPToolClassification classifications = 1;
+}

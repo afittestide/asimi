@@ -860,6 +860,18 @@ func (db *DB) Conn() *sql.DB {
 	return db.conn
 }
 
+// NewDBFromConn wraps an existing *sql.DB that has ALREADY had the schema and
+// migrations applied. It exists so code that owns a gorm.DB (the Court) can
+// hand storage's raw-SQL half the same connection rather than opening a second
+// one to the same file, which SQLite handles badly: two pools race on the file
+// lock and PRAGMA busy_timeout is per-connection.
+//
+// It does not run migrations and does not take ownership: closing the returned
+// DB closes the shared pool, exactly as closing the caller's DB would.
+func NewDBFromConn(conn *sql.DB, path string) *DB {
+	return &DB{conn: conn, path: path}
+}
+
 // Path returns the database file path
 func (db *DB) Path() string {
 	return db.path
