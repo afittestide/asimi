@@ -101,7 +101,7 @@ type Client interface {
 	EnsureEdictWorktree(ctx context.Context, edictID uint) (string, error)
 
 	// ListModels lists models for a specific provider via the court's LLM
-	// client (bifrost). Used by the TUI's :models command.
+	// client (bifrost). Used by the TUI's :model command.
 	ListModels(provider string) (*schemas.BifrostListModelsResponse, error)
 
 	// ApproximateContextSize resolves an approximate context window for a

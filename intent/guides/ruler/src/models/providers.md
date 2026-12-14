@@ -11,9 +11,9 @@ specific model is the next chapter.
 | Command | What it does |
 |---------|--------------|
 | `:login` | Authenticate with a provider (store credentials) |
-| `:models` | Pick from the models you can already access |
+| `:model` | Pick from the models you can already access |
 
-They are **separate**. `:login` establishes access; `:models` chooses a model
+They are **separate**. `:login` establishes access; `:model` chooses a model
 among the providers you have access to.
 
 ## Supported providers

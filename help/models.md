@@ -1,22 +1,21 @@
 # Model Selection and LLM Configuration
 
 Asimi supports multiple AI providers and models. You can switch between them
-using the :models command (alias :model) or configure them via environment
+using the :model command or configure them via environment
 variables.
 
 ## Selecting a Model
 
-  :models          - Open the live model picker (alias :model)
+  :model           - Open the live model picker
                      Enumerates models from every configured provider
-  :models refresh  - Force a live refetch, bypassing the session cache
+  :model refresh   - Force a live refetch, bypassing the session cache
 
   :model <provider>/<name>   - Select a model directly, e.g. :model openrouter/anthropic/claude-3.5-sonnet
   :model <provider> <name>   - Same, space-separated
   :model <name>              - Uses the current provider
 
 The catalog is fetched once and cached in memory for the session, so reopening
-the picker is instant and makes no network calls. Use `:models refresh` (alias
-`:model refresh`) when you need to see a newly pulled model or a provider that
+the picker is instant and makes no network calls. Use `:model refresh` when you need to see a newly pulled model or a provider that
 was briefly unreachable.
 
 The model picker displays:
@@ -56,7 +55,7 @@ shows every model from the providers that did respond.
 Models: claude-3-5-sonnet-latest, claude-3-opus-latest, etc.
 
 Authentication options:
-  1. OAuth (recommended): Use :models to authenticate
+  1. OAuth (recommended): Use :login to authenticate
   2. API Key via environment: ANTHROPIC_API_KEY=sk-ant-...
   3. API Key via keyring: Stored securely in OS keyring
 
@@ -135,7 +134,7 @@ or when configured in the config file.
 ## Switching Providers
 
 To switch between providers:
-  1. Use :models to see all available models
+  1. Use :model to see all available models
   2. Select a model from a different provider
   3. Asimi will automatically switch providers
 
@@ -165,7 +164,7 @@ For custom or self-hosted LLM endpoints:
   - Check provider status pages
 
 ### Model not found
-  - Use :models to see available models
+  - Use :model to see available models
   - Check provider documentation for model names
   - Verify API key has access to the model
 
@@ -184,13 +183,13 @@ For custom or self-hosted LLM endpoints:
   # Use Claude with API key
   :login
   # Select Anthropic, enter API key
-  :models
+  :model
   # Select claude-3-5-sonnet-latest
 
   # Use local Ollama
   ollama pull llama2
   asimi
-  :models
+  :model
   # Select llama2
 
   # Use Vertex AI via gcloud ADC

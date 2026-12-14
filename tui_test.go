@@ -92,14 +92,14 @@ func TestLLMInitSuccess_FiresCourtStartedEvent(t *testing.T) {
 
 // TestLLMInitSuccess_DoesNotShowModelSelection verifies that the llmInitSuccessMsg
 // handler does NOT trigger a showModelSelectionMsg, which would pop up model
-// selection at startup. Models are loaded on demand when the user runs :models.
+// selection at startup. Models are loaded on demand when the user runs :model.
 func TestLLMInitSuccess_DoesNotShowModelSelection(t *testing.T) {
 	model := NewTUIModel(mockConfig(), nil, nil, nil, nil, nil, nil, nil)
 
 	newModel, cmd := model.Update(llmInitSuccessMsg{})
 
 	// llmInitSuccessMsg should NOT trigger model selection pop-up
-	// Models are loaded on demand when the user runs :models
+	// Models are loaded on demand when the user runs :model
 	if cmd != nil {
 		msg := cmd()
 		_, ok := msg.(showModelSelectionMsg)
@@ -5327,7 +5327,7 @@ func TestOnboardingYesNo_NoQuits_NoProvider(t *testing.T) {
 }
 
 // TestOnboardingYesNo_NoQuits_NoModel verifies that answering NO when provider
-// is set but model is missing references :models in the decline message.
+// is set but model is missing references :model in the decline message.
 func TestOnboardingYesNo_NoQuits_NoModel(t *testing.T) {
 	cfg := mockConfig()
 	cfg.LLM.Provider = "anthropic"

@@ -2436,7 +2436,7 @@ func (m TUIModel) handleEnterKey() (tea.Model, tea.Cmd) {
 			courtCmd := m.submitToCourt(ctx, content, contextFiles)
 			cmds = append(cmds, courtCmd)
 		} else {
-			m.commandLine.AddToast("No model configured, use :models to configure a model", "error", time.Second*5)
+			m.commandLine.AddToast("No model configured, use :model to configure a model", "error", time.Second*5)
 			m.prompt().SetValue("")
 		}
 		m.sessionPromptHistory = append(m.sessionPromptHistory, promptHistoryEntry{
@@ -2669,7 +2669,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			courtCmd := m.submitToCourt(ctx, content, contextFiles)
 			cmds = append(cmds, courtCmd)
 		} else {
-			m.commandLine.AddToast("No model configured. Use :models to select a model", "error", time.Second*5)
+			m.commandLine.AddToast("No model configured. Use :model to select a model", "error", time.Second*5)
 		}
 		m.sessionPromptHistory = append(m.sessionPromptHistory, promptHistoryEntry{
 			Prompt:          content,
@@ -3633,7 +3633,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if onboardingState(m.config) == onboardingNeedsLogin {
 				fmt.Fprintln(os.Stderr, "Asimi needs a provider to function. Run `asimi` again and use :login, or edit ~/.config/asimi/asimi.conf manually.")
 			} else {
-				fmt.Fprintln(os.Stderr, "Asimi needs a model to function. Run `asimi` again and use :models, or edit ~/.config/asimi/asimi.conf manually.")
+				fmt.Fprintln(os.Stderr, "Asimi needs a model to function. Run `asimi` again and use :model, or edit ~/.config/asimi/asimi.conf manually.")
 			}
 			return m, tea.Quit
 		}
