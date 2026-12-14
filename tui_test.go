@@ -12887,3 +12887,50 @@ func TestZhengmingDialogKeepsEveryQuestionsBody(t *testing.T) {
 			"would have carried every question's text")
 	}
 }
+
+// TestCommandProgressRoutesByChannel pins the tab-routing fix (e1158): live
+// shell-command output must appear in the tab that issued the command, never
+// in whichever tab happens to be active — a background judge session's
+// tool output must not paint onto the ruler's secretary chat tab.
+func TestCommandProgressRoutesByChannel(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.Add("Ritual:e1158", "ritual", "chan-e1158")
+	model.tabs.SwitchTo(0) // the added tab is background; a different tab is active
+	background := model.tabs.ChatByTab("chan-e1158")
+	active := model.tabs.Content().Chat
+	require.NotSame(t, background, active, "test setup: background tab must not be active")
+
+	// A stale channel (tab closed mid-command) is dropped entirely.
+	_, _ = model.handleCustomMessages(runners.CommandProgressMsg{
+		Command: "go test ./...", Chunk: "STALE\n", ChannelID: "chan-gone",
+	})
+	assert.NotContains(t, active.Viewport.View(), "STALE",
+		"progress for a dead channel must not land on the active tab")
+	assert.NotContains(t, background.Viewport.View(), "STALE")
+
+	// Progress for the background channel lands on that tab, even while
+	// another tab is active.
+	_, _ = model.handleCustomMessages(runners.CommandProgressMsg{
+		Command: "just test", Chunk: "ok ... 19.514s\n", ChannelID: "chan-e1158",
+	})
+	assert.Contains(t, background.Viewport.View(), "ok ... 19.514s",
+		"progress must render in the originating tab")
+	assert.NotContains(t, active.Viewport.View(), "ok ... 19.514s",
+		"progress from a background channel must not leak into the active tab")
+}
+
+// TestCommandProgressEmptyChannelRendersInActiveTab pins the `:!` path:
+// user-typed shell commands bypass the scheduler and emit progress with an
+// empty ChannelID; it must continue to render in the active tab (no silent
+// regression of e1112).
+func TestCommandProgressEmptyChannelRendersInActiveTab(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.Add("Ritual:e1158", "ritual", "chan-e1158") // some other tab exists
+
+	_, _ = model.handleCustomMessages(runners.CommandProgressMsg{
+		Command: "nproc", Chunk: "12\n",
+	})
+
+	assert.Contains(t, model.tabs.Content().Chat.Viewport.View(), "12",
+		"`:!` progress (empty channel) must render in the active tab")
+}

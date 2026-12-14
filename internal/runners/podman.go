@@ -127,7 +127,7 @@ func (r *PodmanRunner) SetMessageChannel(msgChan chan<- Msg) {
 // up to maxConcurrency tool calls at once and they all share one runner, so a
 // runner field would be written by every Run and read by every concurrent
 // execCommand — a data race, and output attributed to the wrong command.
-func (r *PodmanRunner) newProgressThrottleFor(msgChan chan<- Msg, command string) *progressThrottle {
+func (r *PodmanRunner) newProgressThrottleFor(msgChan chan<- Msg, command string, channelID string) *progressThrottle {
 	if msgChan == nil {
 		return nil
 	}
@@ -135,7 +135,7 @@ func (r *PodmanRunner) newProgressThrottleFor(msgChan chan<- Msg, command string
 		// Never block the command on UI delivery: a full channel drops
 		// the chunk rather than stalling the pipeline.
 		select {
-		case msgChan <- CommandProgressMsg{Command: command, Chunk: chunk}:
+		case msgChan <- CommandProgressMsg{Command: command, Chunk: chunk, ChannelID: channelID}:
 		default:
 		}
 	}
@@ -1006,7 +1006,7 @@ func (r *PodmanRunner) Run(ctx context.Context, input Input) (Output, error) {
 
 	// Live output for the ruler. The throttle is local to this Run: concurrent
 	// tool calls share the runner, so it must not live on the struct.
-	progress := r.newProgressThrottleFor(r.msgChan, input.Command)
+	progress := r.newProgressThrottleFor(r.msgChan, input.Command, input.ChannelID)
 
 	output, exitCode, err := r.execCommand(execCtx, input.Command, progress)
 	progress.Flush()

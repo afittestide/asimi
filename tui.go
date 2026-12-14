@@ -4386,7 +4386,20 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Live output for a running shell command — a `:!` command and an
 		// agent tool call both stream it over the runner channel, so the
 		// ruler sees progress instead of silent waiting.
-		m.tabs.Content().Chat.AppendShellProgress(msg.Command, msg.Chunk)
+		//
+		// Route by channel. An empty ChannelID is a user-typed `:!`
+		// command (it never traverses the scheduler, and only one may run
+		// at a time), so it renders in the active tab. A non-empty channel
+		// with no matching tab is stale — the tab closed mid-command — and
+		// is dropped rather than painted onto whichever tab is active.
+		if msg.ChannelID == "" {
+			m.tabs.Content().Chat.AppendShellProgress(msg.Command, msg.Chunk)
+			return m, nil
+		}
+		if m.tabs.TabByTarget(msg.ChannelID) == nil {
+			return m, nil
+		}
+		m.tabs.ChatByTab(msg.ChannelID).AppendShellProgress(msg.Command, msg.Chunk)
 		return m, nil
 
 	case commandTimerTickMsg:

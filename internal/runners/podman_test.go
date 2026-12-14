@@ -2907,7 +2907,7 @@ func TestPodmanRunnerStreamsProgressToMsgChan(t *testing.T) {
 	msgChan := make(chan Msg, 10)
 	runner.SetMessageChannel(msgChan)
 	// Build the production progress bridge (what Run does) as a local.
-	progress := runner.newProgressThrottleFor(msgChan, "echo hi")
+	progress := runner.newProgressThrottleFor(msgChan, "echo hi", "chan-e1158")
 
 	// execCommand needs a conn-derived ctx (the podman client travels in
 	// it), exactly like Run and healthcheck derive theirs.
@@ -2927,6 +2927,8 @@ func TestPodmanRunnerStreamsProgressToMsgChan(t *testing.T) {
 		require.True(t, ok, "expected CommandProgressMsg, got %T", msg)
 		assert.Contains(t, progress.Chunk, "__ASIMI_HEALTHY",
 			"exec output must be streamed to the message channel")
+		assert.Equal(t, "chan-e1158", progress.ChannelID,
+			"progress must carry the originating channel")
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for command progress message")
 	}
@@ -2966,7 +2968,7 @@ func TestPodmanRunnerProgressDropsWhenChannelFull(t *testing.T) {
 func TestProgressThrottleForNoChannelIsNil(t *testing.T) {
 	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{Slug: "test/nil"}, "0", nil)
 	assert.NotPanics(t, func() {
-		assert.Nil(t, runner.newProgressThrottleFor(nil, "echo hi"),
+		assert.Nil(t, runner.newProgressThrottleFor(nil, "echo hi", ""),
 			"no channel bound must mean no throttle")
 	})
 }
@@ -2984,8 +2986,8 @@ func TestPodmanRunnerConcurrentRunsDoNotShareThrottle(t *testing.T) {
 	msgChan := make(chan Msg, 1024)
 
 	// Two independent throttles, as two concurrent Runs would build.
-	first := runner.newProgressThrottleFor(msgChan, "cmd-A")
-	second := runner.newProgressThrottleFor(msgChan, "cmd-B")
+	first := runner.newProgressThrottleFor(msgChan, "cmd-A", "chan-A")
+	second := runner.newProgressThrottleFor(msgChan, "cmd-B", "chan-B")
 	require.NotNil(t, first)
 	require.NotNil(t, second)
 	assert.NotSame(t, first, second,

@@ -20,6 +20,11 @@ type Input struct {
 	Command        string `json:"command"`
 	Description    string `json:"description"`
 	BypassApproval bool   `json:"-"` // Internal field, not included in JSON
+	// ChannelID attributes live progress (CommandProgressMsg) to the session
+	// tab that issued the command. Internal: set from the tool-call context,
+	// never over the wire. Empty for user-typed `:!` commands, which render
+	// in the active tab.
+	ChannelID string `json:"-"`
 }
 
 // Output is the output of shell command execution
@@ -93,8 +98,9 @@ type SandboxUnhealthyMsg struct {
 // the runner message channel so the TUI can show command progress instead
 // of silently waiting.
 type CommandProgressMsg struct {
-	Command string `msgpack:"command"`
-	Chunk   string `msgpack:"chunk"`
+	Command   string `msgpack:"command"`
+	Chunk     string `msgpack:"chunk"`
+	ChannelID string `msgpack:"channel_id,omitempty"`
 }
 
 // CommandDeniedError is returned when a user denies a host command approval request

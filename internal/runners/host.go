@@ -78,10 +78,10 @@ func (r *HostRunner) SetMessageChannel(msgChan chan<- Msg) {
 // runner's message channel as CommandProgressMsg values, so an agent-side
 // host command streams to the TUI like a sandboxed one. Delivery never
 // blocks the command: a full channel drops the chunk.
-func (r *HostRunner) channelProgress(command string) ProgressFunc {
+func (r *HostRunner) channelProgress(command string, channelID string) ProgressFunc {
 	return func(chunk string) {
 		select {
-		case r.msgChan <- CommandProgressMsg{Command: command, Chunk: chunk}:
+		case r.msgChan <- CommandProgressMsg{Command: command, Chunk: chunk, ChannelID: channelID}:
 		default:
 		}
 	}
@@ -201,7 +201,7 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 	// bound message channel is the transport; no channel means no streaming.
 	var progress ProgressFunc
 	if r.msgChan != nil {
-		progress = r.channelProgress(input.Command)
+		progress = r.channelProgress(input.Command, input.ChannelID)
 	}
 	throttle := newProgressThrottle(progress, progressInterval)
 	cmd.Stdout = newTeeWriter(&stdout, throttle)

@@ -602,6 +602,7 @@ func TestHostRunnerStreamsProgressToMsgChan(t *testing.T) {
 	_, err := runner.Run(context.Background(), Input{
 		Command:        "echo streamed",
 		BypassApproval: true,
+		ChannelID:      "chan-e1158",
 	})
 	require.NoError(t, err)
 
@@ -613,6 +614,8 @@ func TestHostRunnerStreamsProgressToMsgChan(t *testing.T) {
 				continue
 			}
 			assert.Contains(t, progress.Chunk, "streamed")
+			assert.Equal(t, "chan-e1158", progress.ChannelID,
+				"progress must carry the originating channel")
 			return
 		case <-time.After(5 * time.Second):
 			t.Fatal("host command output must stream to the message channel")
