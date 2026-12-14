@@ -1,64 +1,8 @@
 # Roadmap
 
-## v0.18.0
-
-### Full Parallelism
-- [x] Ling ignition on by default — the engine runs each ling in the edict's
-  worktree (e923), e1088 wired `[court] max_parallel_lings` into Court
-  construction, and e1122 flips the default to `max_parallel_lings = 3` (with
-  explicit `0` still disabling ignition) alongside compact per-tab
-  `[L1]`/`[L2]` attribution across prose, thinking, banners, and tool calls
-
-### Headless Cloud Factory (asimi-factory)
-- [x] Event-driven headless mode via `--event` and the builtin `hello`
-  ritual (e1093, e1107, e1113)
-- [x] Root `Dockerfile` and multi-arch GHCR publishing (`ghcr.io/afittestide/asimi`)
-  for the Cloud Run Job image (e1094)
-
-### MCP Support (e661)
-
-e661 adds the Minister of Rites to ingest MCP servers as foreign envoys: it
-classifies each offered tool into the three-realm permission model
-(Earth/Heaven/Intent, read/write/execute) for the Ruler to seal; only sealed
-tools enter the registry, gated by minister realm permissions. Landing in
-v0.18.0 makes a headless terminal emulator MCP server available ahead of
-v0.20.0 nvim client development.
-
-- [x] Bifrost-native `stdio`-only MCP client (connection, discovery, reconciliation)
-- [x] Project `[[mcp.servers]]` gated in the launch-time trust dialog (`SeamMCPServer`);
-  only user config (`~/.config/asimi/asimi.conf`) may pre-classify without Rites
-  + `propose`
-- [x] General `propose` tool backed by a Court `ProposalHandler` registry for Ruler sealing
-- [x] `mcp_tool_classifications` cache (per-project + cross-project reuse keyed by
-  `schema_hash` and `command_hash`, `---------` sealed deny)
-- [x] After e661, a headless terminal emulator (for nvim + terminal-bench drives) is
-  added via config alone (`ht-mcp` configured in `.agents/asimi.conf`).
-
-Ref: https://github.com/afittestide/asimi/issues/158
-
-## v0.19.0
-
-The drafting line. An intent now reaches the Ruler once, deliberately: the
-Chancellor reviews the draft first, and the Ruler's consent is a recorded,
-deliberate act against a document actually laid before him.
-
-### Drafting ritual — shipped
-- [x] Drafting ritual (e1009) — draft edicts (`CreateDraftEdict`), `edict_drafted`
-  event, builtin `drafting` ritual (`drafting -> reviewing` through Chancellor before
-  Ruler intent approval), and draft guards on Earth rituals and seals
-- [x] Ruler intent approval routed through Zhengming with the full intent rendered
-  in the edict's own tab (e1127), and a consent gate that cannot be answered on
-  the Ruler's behalf (e1138), with one deliberate `$EDITOR` review at the gate
-  (e1146)
-- Follow-up still open: long-lived per-minister sessions and serialized lings
-  (see `intent/letters/e940.md`, Letter 4)
-
 ## v0.20.0
 
 ### Carried forward from v0.19.0
-
-Planned for v0.19.0 and not delivered there. The drafting line took the
-release; these carry their order unchanged.
 
 ### Software Factory sandbox
 - Upgrade the per-project sandbox to a software factory built on a common lean
