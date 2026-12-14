@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // init initializes globalTheme for testing
@@ -431,5 +433,72 @@ func TestInputModeCancelsClearsState(t *testing.T) {
 	// Prompt should be cleared
 	if cl.inputPrompt != "" {
 		t.Errorf("Expected prompt to be cleared, got %q (was %q)", cl.inputPrompt, originalPrompt)
+	}
+}
+
+// TestYesNoModeCtrlCExitsAndClears pins issue #138: CTRL-C during a YESNO
+// authorization prompt must exit YESNO mode and clear the command line,
+// behaving exactly like esc.
+func TestYesNoModeCtrlCExitsAndClears(t *testing.T) {
+	cl := NewCommandLineComponent()
+
+	// Enter yes/no mode with a pending question
+	cmd := cl.EnterYesNoMode("Allow `gh --version` to run?")
+	require.NotNil(t, cmd)
+	require.True(t, cl.IsInYesNoMode())
+
+	// Type 'y' so yesNoInput is non-empty, proving the clear actually
+	// wipes state.
+	_, handled := cl.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	require.True(t, handled)
+	assert.Equal(t, "y", cl.yesNoInput)
+
+	// CTRL-C must exit YESNO mode and clear the input
+	_, handled = cl.HandleKey(tea.KeyMsg{Type: tea.KeyCtrlC})
+	require.True(t, handled, "CTRL-C must be handled in YESNO mode")
+
+	assert.False(t, cl.IsInYesNoMode(), "CTRL-C must exit YESNO mode")
+	assert.Empty(t, cl.yesNoQuestion, "question must be cleared")
+	assert.Empty(t, cl.yesNoInput, "input must be cleared")
+}
+
+// TestYesNoModeCtrlCEmitsDenyResponse verifies the CTRL-C handler also
+// emits the denial so the waiting approval request is answered (false)
+// rather than left hanging — a YESNO exit without a response would leak the
+// blocked runner.
+func TestYesNoModeCtrlCEmitsDenyResponse(t *testing.T) {
+	cl := NewCommandLineComponent()
+	cl.EnterYesNoMode("Allow `gh --version` to run?")
+
+	handledCmd, handled := cl.HandleKey(tea.KeyMsg{Type: tea.KeyCtrlC})
+	require.True(t, handled)
+	require.NotNil(t, handledCmd, "CTRL-C must emit a response message batch")
+
+	// The batch is a tea.Batch of the mode-exit msg and the denial.
+	msgs := collectBatchMsgs(handledCmd())
+	denied := false
+	for _, m := range msgs {
+		if resp, ok := m.(yesNoResponseMsg); ok && !resp.answer {
+			denied = true
+		}
+	}
+	assert.True(t, denied, "CTRL-C must answer the pending approval with false")
+}
+
+// collectBatchMsgs runs a command and flattens tea.Batch commands it
+// contains, returning the messages produced by each leaf command.
+func collectBatchMsgs(m tea.Msg) []tea.Msg {
+	switch v := m.(type) {
+	case tea.BatchMsg:
+		var out []tea.Msg
+		for _, cmd := range v {
+			if cmd == nil {
+				continue
+			}
+			out = append(out, collectBatchMsgs(cmd())...)
+		}
+		return out
+	default:
+		return []tea.Msg{m}
 	}
 }

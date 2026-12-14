@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -1308,4 +1309,49 @@ func TestErrNotFoundSentinel(t *testing.T) {
 	if err := store.DeleteSession("does-not-exist"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("DeleteSession on a missing id = %v, want errors.Is(err, ErrNotFound)", err)
 	}
+}
+
+// TestSessionStore_SanitizesInvalidUTF8OnRoundTrip pins the property the
+// ":resume" path relies on: a session whose messages carry invalid UTF-8 is
+// repaired by the storage layer, so a resumed session cannot resume the leak.
+// Note the guard is the per-message re-marshal into a plain Go string, not
+// json.Marshal of the whole RawMessage (which validates JSON, not UTF-8).
+func TestSessionStore_SanitizesInvalidUTF8OnRoundTrip(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "utf8_roundtrip_*.db")
+	require.NoError(t, err)
+	tmpFile.Close()
+	defer os.Remove(tmpFile.Name())
+
+	db, err := InitDB(tmpFile.Name())
+	require.NoError(t, err)
+	defer db.Close()
+
+	store := NewSessionStore(db, &SessionConfig{Enabled: true})
+
+	poisoned := json.RawMessage(`[{"role":"tool","role_id":"t1","content":"HEAD` + "\xff\xfe\xfd" + `TAIL"}]`)
+	require.False(t, utf8.ValidString(string(poisoned)), "test setup: fixture must carry invalid UTF-8")
+
+	session := &SessionData{
+		ID:          "utf8-roundtrip",
+		FirstPrompt: "p",
+		Model:       "m",
+		Provider:    "p",
+		WorkingDir:  "/tmp",
+		TabType:     "ruling",
+		Messages:    poisoned,
+	}
+	require.NoError(t, store.SaveSession(session, "github.com", "t", "r", "main"))
+
+	var stored string
+	require.NoError(t, db.conn.QueryRow(
+		"SELECT content FROM messages WHERE session_id = ?", session.ID).Scan(&stored))
+	require.True(t, utf8.ValidString(stored), "stored message is invalid UTF-8: %q", stored)
+	require.Contains(t, stored, "\uFFFD", "expected U+FFFD repair in %q", stored)
+
+	loaded, _, _, _, _, err := store.LoadSession(session.ID)
+	require.NoError(t, err)
+	require.True(t, utf8.ValidString(string(loaded.Messages)),
+		"loaded session carries invalid UTF-8: %q", string(loaded.Messages))
+	require.Contains(t, string(loaded.Messages), "HEAD")
+	require.Contains(t, string(loaded.Messages), "TAIL")
 }

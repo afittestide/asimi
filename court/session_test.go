@@ -1,6 +1,7 @@
 package court
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,12 +11,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/afittestide/asimi/court/tools"
 	internalconfig "github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/mocks"
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/internal/runners"
+	"github.com/bytedance/sonic"
+	"github.com/bytedance/sonic/encoder"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -4454,4 +4458,174 @@ func TestGenerateLLMResponse_WatchdogBoundsWedgedProvider(t *testing.T) {
 	require.Error(t, err, "a wedged provider must surface as an error, not a hang")
 	assert.Less(t, elapsed, 2*time.Second,
 		"the provider watchdog (50ms) must bound the request, not the 5s parent budget")
+}
+
+// TestFinalizeToolOutputSanitizesBeforeTruncation pins the ordering of the
+// tool-output boundary: invalid UTF-8 is repaired before any length decision,
+// so the cap is computed from the bytes that are actually sent, never from a
+// stale pre-sanitization length.
+func TestFinalizeToolOutputSanitizesBeforeTruncation(t *testing.T) {
+	raw := "HEAD" + "\xff\xfe\xfd" + "TAIL"
+	got := finalizeToolOutput(raw, 1024)
+	if !utf8.ValidString(got) {
+		t.Fatalf("boundary output is not valid UTF-8: %q", got)
+	}
+	if !strings.Contains(got, "\uFFFD") {
+		t.Fatalf("expected U+FFFD replacement in %q", got)
+	}
+	// Valid non-ASCII passes through byte-for-byte.
+	valid := "─ → 中書令 🏛"
+	if got := finalizeToolOutput(valid, 1024); got != valid {
+		t.Fatalf("valid non-ASCII mutated: got %q, want %q", got, valid)
+	}
+
+	// Ordering: this raw string is 10 bytes (under the 10-byte cap) but its
+	// run of two invalid bytes becomes one 3-byte U+FFFD, so the sanitized
+	// string is 11 and over the cap. Only a sanitize-then-cap ordering can
+	// observe that difference.
+	narrow := "HEAD" + "\xff\xfe" + "TAIL"
+	if len(narrow) > 10 {
+		t.Fatalf("test setup: raw must fit the cap, len=%d", len(narrow))
+	}
+	if got := finalizeToolOutput(narrow, 10); got != "result is too long, please improve your call" {
+		t.Fatalf("length decision saw unsanitized bytes: got %q", got)
+	}
+}
+
+// TestProviderMarshalInvalidUTF8Probe exercises the load-bearing claim: on a
+// JIT-encoder build, the provider's sonic config emits invalid bytes verbatim.
+// Mirrors vendor/.../providers/utils/utils.go sortedAPI.
+func TestProviderMarshalInvalidUTF8Probe(t *testing.T) {
+	sortedAPI := sonic.Config{SortMapKeys: true}.Froze()
+	body, err := sortedAPI.MarshalIndent(map[string]string{"c": "\xff\xfe\xfd"}, "", "  ")
+	require.NoError(t, err)
+
+	if encoder.EnableFallback {
+		// compat build: sonic delegates to encoding/json, which repairs.
+		assert.False(t, bytes.Contains(body, []byte("\xff")), "fallback build must not emit raw invalid bytes: %q", body)
+		assert.True(t, utf8.Valid(body), "fallback body must be valid UTF-8: %q", body)
+		t.Log("sonic fallback encoder in this build: the JIT raw-byte leak cannot be reproduced here")
+		return
+	}
+
+	// JIT build: the wire really does carry invalid bytes.
+	assert.True(t, bytes.Contains(body, []byte("\xff")), "JIT build must emit the invalid byte verbatim: %q", body)
+	assert.False(t, utf8.Valid(body), "JIT body is expected to be invalid UTF-8: %q", body)
+}
+
+// mockToolRawBytes emits output and errors containing invalid UTF-8 without
+// sanitizing them. It stands in for any tool the court did not write - an MCP
+// tool, a future tool - proving the repair lives at the boundary, not in the
+// individual tools.
+type mockToolRawBytes struct {
+	out string
+	err error
+}
+
+func (t *mockToolRawBytes) Name() string        { return "raw_bytes_tool" }
+func (t *mockToolRawBytes) Description() string { return "emits raw invalid UTF-8" }
+func (t *mockToolRawBytes) Call(ctx context.Context, input string) (string, error) {
+	return t.out, t.err
+}
+func (t *mockToolRawBytes) Format(input, result string, err error) string { return "raw" }
+func (t *mockToolRawBytes) ParameterSchema() map[string]any {
+	return map[string]any{"type": "object", "properties": map[string]any{}}
+}
+
+// TestSession_ExecuteToolCall_SanitizesRawToolOutput is the load-bearing test
+// for the edict: a tool result that no tool-level fix touched still leaves the
+// session as valid UTF-8, because executeToolCall is the boundary. Reverting
+// executeToolCall to TruncateOutput alone must fail this test.
+func TestSession_ExecuteToolCall_SanitizesRawToolOutput(t *testing.T) {
+	t.Parallel()
+
+	tool := &mockToolRawBytes{out: "HEAD" + "\xff\xfe\xfd" + "TAIL"}
+	sess, err := NewSession(nil, &SessionConfig{}, []Tool{tool}, nil, func(any) {}, "", "")
+	require.NoError(t, err)
+	sess.scheduler = nil
+
+	resp := sess.executeToolCall(context.Background(), tool, "tc1", "raw_bytes_tool", "{}")
+
+	content := msgContentStr(resp)
+	if !utf8.ValidString(content) {
+		t.Fatalf("tool result reached the boundary invalid: %q", content)
+	}
+	if !strings.Contains(content, "\uFFFD") {
+		t.Fatalf("expected U+FFFD replacement in %q", content)
+	}
+	if !strings.Contains(content, "HEAD") || !strings.Contains(content, "TAIL") {
+		t.Fatalf("surrounding text lost: %q", content)
+	}
+	// The message that will be re-sent every turn must itself be clean.
+	payload, err := sonic.ConfigStd.Marshal(resp)
+	require.NoError(t, err)
+	if !utf8.Valid(payload) {
+		t.Fatalf("serialized tool message carries invalid bytes: %q", payload)
+	}
+}
+
+// TestSession_ExecuteToolCall_SanitizesRawToolError covers the second call site
+// in executeToolCall: a provider or tool error may quote raw bytes, and that
+// string is also re-sent on every later turn.
+func TestSession_ExecuteToolCall_SanitizesRawToolError(t *testing.T) {
+	t.Parallel()
+
+	tool := &mockToolRawBytes{err: errors.New("bad file: \xff\xfe\xfd")}
+	sess, err := NewSession(nil, &SessionConfig{}, []Tool{tool}, nil, func(any) {}, "", "")
+	require.NoError(t, err)
+	sess.scheduler = nil
+
+	resp := sess.executeToolCall(context.Background(), tool, "tc1", "raw_bytes_tool", "{}")
+
+	content := msgContentStr(resp)
+	if !utf8.ValidString(content) {
+		t.Fatalf("tool error reached the boundary invalid: %q", content)
+	}
+	if !strings.Contains(content, "Error:") {
+		t.Fatalf("error prefix lost: %q", content)
+	}
+	if !strings.Contains(content, "bad file: ") {
+		t.Fatalf("error message lost: %q", content)
+	}
+}
+
+// TestSession_ExecuteToolCall_SanitizesThroughScheduler proves the repair
+// survives the normal execution path, where results arrive over the scheduler
+// channel rather than from a direct call.
+func TestSession_ExecuteToolCall_SanitizesThroughScheduler(t *testing.T) {
+	t.Parallel()
+
+	tool := &mockToolRawBytes{out: "x\xffy"}
+	scheduler := runners.NewCoreToolScheduler(func(any) {})
+	sess, err := NewSession(nil, &SessionConfig{}, []Tool{tool}, scheduler, func(any) {}, "", "")
+	require.NoError(t, err)
+
+	resp := sess.executeToolCall(context.Background(), tool, "tc1", "raw_bytes_tool", "{}")
+
+	content := msgContentStr(resp)
+	if !utf8.ValidString(content) {
+		t.Fatalf("scheduler path leaked invalid bytes: %q", content)
+	}
+	if !strings.Contains(content, "\uFFFD") {
+		t.Fatalf("expected U+FFFD replacement in %q", content)
+	}
+}
+
+// TestSession_ExecuteToolCall_TruncationStillAppliesWithInvalidBytes guards the
+// interaction: sanitizing must not resurrect output the size cap is meant to
+// reject, and the size cap must not resurrect invalid bytes.
+func TestSession_ExecuteToolCall_TruncationStillAppliesWithInvalidBytes(t *testing.T) {
+	t.Parallel()
+
+	huge := strings.Repeat("ab\xffcd", 20*1024) // ~100KB of invalid-bearing output
+	tool := &mockToolRawBytes{out: huge}
+	sess, err := NewSession(nil, &SessionConfig{}, []Tool{tool}, nil, func(any) {}, "", "")
+	require.NoError(t, err)
+	sess.scheduler = nil
+
+	resp := sess.executeToolCall(context.Background(), tool, "tc1", "raw_bytes_tool", "{}")
+
+	content := msgContentStr(resp)
+	assert.Contains(t, content, "result is too long")
+	assert.True(t, utf8.ValidString(content), "truncation notice must be valid UTF-8: %q", content)
 }

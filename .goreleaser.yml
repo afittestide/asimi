@@ -51,6 +51,7 @@ release:
     name: asimi
   draft: false
   prerelease: auto
+  replace_existing_artifacts: true
   mode: replace
   header: |
     ## Release {{ .Tag }}

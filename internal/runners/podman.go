@@ -110,8 +110,36 @@ func edictIDFromIdentifier(identifier string) uint {
 	return uint(id)
 }
 
+// SetMessageChannel installs the approval/notification channel. When the
+// runner also streams progress, each command Run installs a bridging
+// callback that turns throttled output chunks into CommandProgressMsg
+// values on that channel (nil-safe).
 func (r *PodmanRunner) SetMessageChannel(msgChan chan<- Msg) {
 	r.msgChan = msgChan
+}
+
+// newProgressThrottleFor returns a live-output throttle forwarding captured
+// chunks to the runner's message channel as CommandProgressMsg values.
+// Coalesced by progressInterval so a chatty command cannot flood the TUI. A
+// nil channel disables streaming (nil throttle).
+//
+// The throttle is returned, never stored on the runner: CoreToolScheduler runs
+// up to maxConcurrency tool calls at once and they all share one runner, so a
+// runner field would be written by every Run and read by every concurrent
+// execCommand — a data race, and output attributed to the wrong command.
+func (r *PodmanRunner) newProgressThrottleFor(msgChan chan<- Msg, command string, channelID string) *progressThrottle {
+	if msgChan == nil {
+		return nil
+	}
+	fn := func(chunk string) {
+		// Never block the command on UI delivery: a full channel drops
+		// the chunk rather than stalling the pipeline.
+		select {
+		case msgChan <- CommandProgressMsg{Command: command, Chunk: chunk, ChannelID: channelID}:
+		default:
+		}
+	}
+	return newProgressThrottle(fn, progressInterval)
 }
 
 // RunnerName returns the container name this runner executes commands in. The
@@ -525,7 +553,7 @@ func (r *PodmanRunner) healthcheck(ctx context.Context) error {
 	// can be asserted, and a zero exit status with no output is worse than a
 	// failure: initialize() treats a nil error as "existing container is
 	// healthy" and reuses it, so the whole court would run on a dead shell.
-	output, exitCode, err := r.execCommand(hcCtx, "echo __ASIMI_HEALTHY")
+	output, exitCode, err := r.execCommand(hcCtx, "echo __ASIMI_HEALTHY", nil)
 	if err != nil {
 		return fmt.Errorf("healthcheck: exec failed: %w", err)
 	}
@@ -799,7 +827,7 @@ func (r *PodmanRunner) sendContainerLaunched(containerID string) {
 // The caller is responsible for deriving ctx from r.conn with the appropriate
 // timeout and cancellation forwarding (see Run and healthcheck).
 // Returns the combined output and the exit code.
-func (r *PodmanRunner) execCommand(ctx context.Context, command string) (string, int, error) {
+func (r *PodmanRunner) execCommand(ctx context.Context, command string, progress *progressThrottle) (string, int, error) {
 	env := []string{"BASH_ENV=/root/.bashrc", "TERM=dumb"}
 	env = append(env, NonInteractiveGitEnv()...)
 	// Pin GOCACHE to the main project root (never the worktree) so every
@@ -850,20 +878,56 @@ func (r *PodmanRunner) execCommand(ctx context.Context, command string) (string,
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 
+	// Live progress: tee both streams through the throttle (nil-safe).
 	opts := (&containers.ExecStartAndAttachOptions{}).
-		WithOutputStream(&stdoutBuf).
-		WithErrorStream(&stderrBuf).
+		WithOutputStream(newTeeWriter(&stdoutBuf, progress)).
+		WithErrorStream(newTeeWriter(&stderrBuf, progress)).
 		WithAttachOutput(true).
 		WithAttachError(true)
 
 	slog.Debug("starting exec session", "execID", execID)
+
+	// Known limitation, not fixed here: ExecStartAndAttach returns only when
+	// the attach stream closes, so an in-container descendant holding the
+	// exec's stdout keeps *that call* open. The select below still bounds
+	// the wait at ctx: the tool returns at the deadline/cancellation even
+	// while the attach goroutine lingers until its socket closes. Ending
+	// the in-container wait itself would need a container-scoped kill (and
+	// `init: true` in the sandbox spec) — a follow-up edict, not this one.
+	// The exit code stays recoverable because ExecInspect runs afterwards.
+	//
 	// Upstream podman's newUpgradeRequest mutates conn.Client.Transport in
-	// place without synchronization and never restores it. Clone the
-	// bindings.Connection and http.Client per attach so concurrent execs,
-	// healthchecks, and janitor calls never race on the shared transport.
-	attachCtx, cleanupAttach := isolateAttachConn(ctx)
-	attachErr := containers.ExecStartAndAttach(attachCtx, execID, opts)
-	cleanupAttach()
+	// place without synchronization and never restores it, so each attach
+	// gets a cloned connection; its cleanup runs with the goroutine, which
+	// may outlive this function when ctx dies first.
+	attachDone := make(chan error, 1)
+	go func() {
+		attachCtx, cleanupAttach := isolateAttachConn(ctx)
+		attachErr := containers.ExecStartAndAttach(attachCtx, execID, opts)
+		cleanupAttach()
+		attachDone <- attachErr
+	}()
+
+	// The deadline/cancellation must be enforced regardless of child
+	// liveness (issue #170): the attach can outlast ctx and, when it does
+	// return, carries no error of its own (the demux loop fails only on
+	// socket errors, and ctx cancellation injects none). Returning at
+	// ctx.Done() is what makes the cap real — the tool answers at the cap,
+	// not after the socket closes. The abandoned goroutine keeps writing
+	// only into its own buffers, which we must NOT read here.
+	var attachErr error
+	select {
+	case attachErr = <-attachDone:
+	case <-ctx.Done():
+		// Dead ctx: deadline (124) or a ruler's cancellation (130) is
+		// Run's call. ctx.Err() is the unwrapped cause, so the two stay
+		// distinguishable — one "any dead ctx" sentinel would erase that.
+		return "", -1, ctx.Err()
+	}
+	if attachErr == nil && ctx.Err() != nil {
+		// The attach won the race but the ctx died; same classification.
+		return "", -1, ctx.Err()
+	}
 	if attachErr != nil {
 		return "", -1, fmt.Errorf("exec start failed: %w", attachErr)
 	}
@@ -914,6 +978,14 @@ func (r *PodmanRunner) Run(ctx context.Context, input Input) (Output, error) {
 		timeoutMinutes = r.config.TimeoutMinutes
 	}
 	timeout := time.Duration(timeoutMinutes) * time.Minute
+	// Report the bound that actually fires: when the caller (the scheduler)
+	// hands down a shorter deadline, that is the tool's cap, and naming the
+	// configuration's 10m would misstate a 500ms cap in the message.
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 && remaining < timeout {
+			timeout = remaining
+		}
+	}
 
 	r.mu.Lock()
 	conn := r.conn
@@ -932,9 +1004,23 @@ func (r *PodmanRunner) Run(ctx context.Context, input Input) (Output, error) {
 		}
 	}()
 
-	output, exitCode, err := r.execCommand(execCtx, input.Command)
+	// Live output for the ruler. The throttle is local to this Run: concurrent
+	// tool calls share the runner, so it must not live on the struct.
+	progress := r.newProgressThrottleFor(r.msgChan, input.Command, input.ChannelID)
+
+	output, exitCode, err := r.execCommand(execCtx, input.Command, progress)
+	progress.Flush()
 	if err != nil {
-		if execCtx.Err() == context.DeadlineExceeded {
+		// Deadline and cancellation are distinct results. A deadline is 124
+		// (timeout(1)) whether it is the runner's own config timeout
+		// (execCtx) or the caller's cap (ctx) — the latter is what the
+		// scheduler hands down, and it must be reported *at* the cap, never
+		// after the child's attach closes. A plain cancellation is only the
+		// caller's (execCtx is merely derived from it), and it is the
+		// ruler's keystroke: 130 / "Command cancelled". Checking the
+		// caller's ctx first is what keeps a CTRL-C from being rendered as
+		// a fabricated "timed out after 10m" on a 300ms-old command.
+		if execCtx.Err() == context.DeadlineExceeded || ctx.Err() == context.DeadlineExceeded {
 			return Output{
 				Output:   fmt.Sprintf("Command timed out after %v", timeout),
 				ExitCode: "124",

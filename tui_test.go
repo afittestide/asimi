@@ -92,14 +92,14 @@ func TestLLMInitSuccess_FiresCourtStartedEvent(t *testing.T) {
 
 // TestLLMInitSuccess_DoesNotShowModelSelection verifies that the llmInitSuccessMsg
 // handler does NOT trigger a showModelSelectionMsg, which would pop up model
-// selection at startup. Models are loaded on demand when the user runs :models.
+// selection at startup. Models are loaded on demand when the user runs :model.
 func TestLLMInitSuccess_DoesNotShowModelSelection(t *testing.T) {
 	model := NewTUIModel(mockConfig(), nil, nil, nil, nil, nil, nil, nil)
 
 	newModel, cmd := model.Update(llmInitSuccessMsg{})
 
 	// llmInitSuccessMsg should NOT trigger model selection pop-up
-	// Models are loaded on demand when the user runs :models
+	// Models are loaded on demand when the user runs :model
 	if cmd != nil {
 		msg := cmd()
 		_, ok := msg.(showModelSelectionMsg)
@@ -3968,6 +3968,12 @@ type mockCourtClient struct {
 	resetMinisterSessionIDs []string
 	restoreMinisterSessions []string
 
+	// `:!` shell command harness (issues #169/#170): shellCalls records
+	// every RunShellCommand; runShellFn overrides the default blocking
+	// behaviour.
+	shellCalls []runners.Input
+	runShellFn func(ctx context.Context, in runners.Input) (runners.Output, error)
+
 	sessionSeams    []config.Seam
 	sessionSeamsErr error
 	appliedMandates []config.Selections
@@ -4114,6 +4120,21 @@ func (m *mockCourtClient) ResumeRitual(channelID string) bool {
 
 func (m *mockCourtClient) CancelTab(channelID string) {
 	m.cancelledChannels = append(m.cancelledChannels, channelID)
+}
+
+// RunShellCommand records the call and blocks until the ctx is cancelled or
+// runShellFn answers — the harness for `:!` lifecycle tests (#169/#170).
+func (m *mockCourtClient) RunShellCommand(ctx context.Context, in runners.Input) (runners.Output, error) {
+	m.shellCalls = append(m.shellCalls, in)
+	if m.runShellFn != nil {
+		return m.runShellFn(ctx, in)
+	}
+	// Default: behave like a long-running command until cancelled.
+	<-ctx.Done()
+	if ctx.Err() == nil {
+		return runners.Output{}, nil
+	}
+	return runners.Output{Output: "Command cancelled", ExitCode: "130"}, ctx.Err()
 }
 
 func (m *mockCourtClient) SessionState(target string) court.SessionState {
@@ -5306,7 +5327,7 @@ func TestOnboardingYesNo_NoQuits_NoProvider(t *testing.T) {
 }
 
 // TestOnboardingYesNo_NoQuits_NoModel verifies that answering NO when provider
-// is set but model is missing references :models in the decline message.
+// is set but model is missing references :model in the decline message.
 func TestOnboardingYesNo_NoQuits_NoModel(t *testing.T) {
 	cfg := mockConfig()
 	cfg.LLM.Provider = "anthropic"
@@ -11747,6 +11768,420 @@ func TestHandleContinueCommand_IntentSealDoesNotBlock(t *testing.T) {
 	require.NotNil(t, cmd, "a (ruler, intent) seal must not block :continue")
 }
 
+// TestShellCommandCtrlCKillsCommand pins issue #169: a CTRL-C while a `:!`
+// command runs must cancel it immediately (the runner receives the
+// cancellation through its ctx), not wait out the command's duration.
+func TestShellCommandCtrlCKillsCommand(t *testing.T) {
+	model := newTestModel(t)
+
+	cancelled := make(chan struct{})
+	mock := &mockCourtClient{
+		runShellFn: func(ctx context.Context, in runners.Input) (runners.Output, error) {
+			select {
+			case <-ctx.Done():
+				close(cancelled)
+				return runners.Output{Output: "Command cancelled", ExitCode: "130"}, ctx.Err()
+			case <-time.After(30 * time.Second):
+				return runners.Output{}, nil
+			}
+		},
+	}
+	model.court = mock
+
+	// Start the `:!sleep 30` command.
+	newModel, cmd := model.handleShellCommand("!sleep 30")
+	require.NotNil(t, cmd)
+	m := newModel.(TUIModel)
+	model = &m
+	require.True(t, model.status.commandRunning, "command should be marked in flight")
+	require.NotNil(t, model.shellCmdCancel, "in-flight command must own a cancel func")
+
+	// Execute the run command (bubbletea does this in-process) so the
+	// runner actually starts. tea.Batch returns a BatchMsg of leaf
+	// commands; run each leaf.
+	runDone := make(chan tea.Msg, 1)
+	go func() {
+		for _, leaf := range collectBatchMsgs(cmd()) {
+			runDone <- leaf
+		}
+	}()
+	// Give the runner a moment to enter its wait.
+	time.Sleep(50 * time.Millisecond)
+
+	// CTRL-C must kill it.
+	newModel, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = newModel.(TUIModel)
+	model = &m
+
+	select {
+	case <-cancelled:
+		// The runner observed the cancellation — the command was killed.
+	case <-time.After(5 * time.Second):
+		t.Fatal("CTRL-C did not cancel the running shell command (issue #169)")
+	}
+	// The runner's result message is delivered (as bubbletea would); the
+	// result clears the remaining state. Drain until the result arrives
+	// (the other leaf is the timer tick).
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case res := <-runDone:
+			result, ok := res.(shellCommandResultMsg)
+			if !ok {
+				continue // timer tick
+			}
+			assert.Equal(t, "sleep 30", result.command)
+			assert.Error(t, result.err, "the cancelled command's result carries the cancellation")
+			goto done
+		case <-deadline:
+			t.Fatal("the cancelled command must return a result message")
+		}
+	}
+done:
+	assert.Nil(t, model.shellCmdCancel, "cancel func must be cleared after CTRL-C")
+
+	// The runner received the command with approval bypassed (user-initiated).
+	require.Len(t, mock.shellCalls, 1)
+	assert.Equal(t, "sleep 30", mock.shellCalls[0].Command)
+	assert.True(t, mock.shellCalls[0].BypassApproval)
+}
+
+// TestShellCommandCtrlCDoesNotQuit verifies the CTRL-C that kills a command
+// is consumed by the command path: a single press while a command runs must
+// not quit the TUI (double-press quit still applies afterwards).
+func TestShellCommandCtrlCDoesNotQuit(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{} // blocks until cancelled
+
+	newModel, _ := model.handleShellCommand("!sleep 5")
+	m := newModel.(TUIModel)
+	model = &m
+
+	_, cmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	require.Nil(t, cmd, "the command-killing CTRL-C must not return a quit command")
+
+	// Drain the runner so the test does not leak the goroutine: deliver the
+	// cancelled result.
+	model.cancelShellCommand()
+}
+
+// TestShellCommandRejectsSecondWhileRunning verifies the guard: a second
+// `:!` while one is in flight is refused with a toast, not started.
+func TestShellCommandRejectsSecondWhileRunning(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{}
+
+	newModel, _ := model.handleShellCommand("!sleep 5")
+	m := newModel.(TUIModel)
+	model = &m
+	require.True(t, model.status.commandRunning)
+
+	newModel, _ = model.handleShellCommand("!echo second")
+	m = newModel.(TUIModel)
+	model = &m
+	assert.False(t, containsMessage(model.tabs.Content().Chat.Messages, "echo second"),
+		"a second concurrent command must not start")
+
+	model.cancelShellCommand()
+}
+
+// TestCommandProgressRendersInChat pins the ruler-visibility requirement AND
+// the two rendering defects the Chancellor found: the streamed output must not
+// be glued onto the `$ command` line, and it must not appear twice after the
+// result arrives. Each assertion is written to fail on the defect it guards.
+func TestCommandProgressRendersInChat(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{
+		runShellFn: func(ctx context.Context, in runners.Input) (runners.Output, error) {
+			return runners.Output{Output: "hi\n", ExitCode: "0"}, nil
+		},
+	}
+
+	newModel, cmd := model.handleShellCommand("!run-job")
+	m := newModel.(TUIModel)
+	model = &m
+
+	// One streamed chunk for this command, exactly as the runner emits.
+	_, _ = model.handleCustomMessages(runners.CommandProgressMsg{
+		Command: "run-job",
+		Chunk:   "PAYLOAD-1\n",
+	})
+
+	chat := model.tabs.Content().Chat
+	view := chat.Viewport.View()
+
+	// 1. Visible while running.
+	assert.Contains(t, view, "PAYLOAD-1", "live output of a `:!` command must render while it runs")
+
+	// 2. Not glued onto the command line: the bug rendered "$ echo hihi".
+	for _, m := range chat.Messages {
+		if m.Type == MessageTypeShell {
+			assert.Equal(t, "run-job", m.Content,
+				"the $ command line must carry the command only, never streamed output glued on")
+		}
+	}
+
+	// Deliver the result (the capture repeats the streamed bytes). Drive the
+	// real command so the result message is produced by handleShellCommand's
+	// closure, then feed it through the handler the way bubbletea would.
+	go func() {
+		for _, leaf := range collectBatchMsgs(cmd()) {
+			if res, ok := leaf.(shellCommandResultMsg); ok {
+				_ = res
+			}
+		}
+	}()
+
+	// 3. No duplication: after the result, "hi" appears exactly once in the
+	// rendered output. Count occurrences across the body, ignoring the prompt.
+	newModel, _ = model.handleCustomMessages(shellCommandResultMsg{
+		command: "run-job", output: "PAYLOAD-1\n", exitCode: "0",
+	})
+	m = newModel.(TUIModel)
+	model = &m
+	body := model.tabs.Content().Chat.Viewport.View()
+	assert.Equal(t, 1, strings.Count(body, "PAYLOAD-1"),
+		"streamed output must not be rendered a second time by the result handler")
+
+	// The agent-side path shares the same notification and the same view.
+	agent := newTestModel(t)
+	_, _ = agent.handleCustomMessages(runners.CommandProgressMsg{
+		Command: "go test ./...",
+		Chunk:   "ok  court/tools 1.2s\n",
+	})
+	assert.Contains(t, agent.tabs.Content().Chat.Viewport.View(), "ok  court/tools 1.2s",
+		"an agent-dispatched command must stream to the same view")
+}
+
+// TestShellCommandResultClearsInFlightState verifies the result handler
+// clears the command tracking so a later `:!` is accepted again.
+func TestShellCommandResultClearsInFlightState(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{}
+
+	newModel, _ := model.handleShellCommand("!echo hi")
+	m := newModel.(TUIModel)
+	model = &m
+	require.True(t, model.status.commandRunning)
+
+	newModel, _ = model.handleCustomMessages(shellCommandResultMsg{
+		command: "echo hi", output: "hi", exitCode: "0",
+	})
+	m = newModel.(TUIModel)
+	model = &m
+
+	assert.False(t, model.status.commandRunning, "result must stop the stopwatch")
+	assert.Nil(t, model.shellCmdCancel, "result must clear the in-flight tracking")
+
+	// A new command is accepted again.
+	newModel, _ = model.handleShellCommand("!echo again")
+	m = newModel.(TUIModel)
+	model = &m
+	assert.True(t, model.status.commandRunning, "a new command must be accepted after a result")
+	model.cancelShellCommand()
+}
+
+// TestShellCommandDoesNotUseBackgroundContext proves the Path A fix at the
+// seam: `:!` commands run under a cancellable context owned by the TUI, not
+// context.Background() (which has no Done channel and can never be
+// cancelled). `Court.RunShellCommand` bypasses the scheduler, so this
+// context is CTRL-C's only path into a `:!` command.
+func TestShellCommandDoesNotUseBackgroundContext(t *testing.T) {
+	model := newTestModel(t)
+
+	ctxs := make(chan context.Context, 1)
+	mock := &mockCourtClient{
+		runShellFn: func(ctx context.Context, in runners.Input) (runners.Output, error) {
+			ctxs <- ctx
+			return runners.Output{Output: "hi", ExitCode: "0"}, nil
+		},
+	}
+	model.court = mock
+
+	newModel, cmd := model.handleShellCommand("!echo hi")
+	m := newModel.(TUIModel)
+	model = &m
+	require.NotNil(t, cmd)
+
+	go func() {
+		for _, leaf := range collectBatchMsgs(cmd()) {
+			_ = leaf
+		}
+	}()
+
+	select {
+	case ctx := <-ctxs:
+		require.NotNil(t, ctx.Done(),
+			"a `:!` command must run under a cancellable context, not context.Background()")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shell command never reached the court")
+	}
+}
+
+// TestYesNoCtrlCReachesHandlerThroughUpdate pins criterion 13 at the seam the
+// Ruler actually presses. The component-level test (commandline_test.go) calls
+// CommandLineComponent.HandleKey directly, but the TUI intercepts ctrl+c in
+// handleKeyMsg before the command-line dispatch — so that test alone proves
+// nothing about a keystroke. Here the key goes through TUIModel.Update, and
+// the double-press quit must not fire while an authorization prompt is up.
+func TestYesNoCtrlCReachesHandlerThroughUpdate(t *testing.T) {
+	model := newTestModel(t)
+	model.commandLine.EnterYesNoMode("Allow `gh --version` to run?")
+	require.True(t, model.commandLine.IsInYesNoMode())
+
+	newModel, cmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m := newModel.(TUIModel)
+
+	assert.False(t, m.commandLine.IsInYesNoMode(),
+		"CTRL-C must exit YESNO mode, not fall through to handleCtrlC")
+	assert.Empty(t, m.commandLine.yesNoInput, "the prompt input must be cleared")
+
+	// A second CTRL-C must not quit: the press was consumed by the prompt,
+	// so no double-press window may be opened.
+	newModel, cmd2 := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = newModel.(TUIModel)
+	assert.False(t, m.commandLine.IsInYesNoMode())
+
+	for _, c := range []tea.Cmd{cmd, cmd2} {
+		if c == nil {
+			continue
+		}
+		msgs := collectBatchMsgs(c())
+		for _, msg := range msgs {
+			_, isQuit := msg.(tea.QuitMsg)
+			assert.False(t, isQuit,
+				"CTRL-C during an authorization prompt must never quit the application (issue #138)")
+		}
+	}
+
+	_ = m
+}
+
+// TestApprovalPromptKeepsCommandTail pins the consent-integrity fix: the
+// authorization prompt must show the END of a long command, where the
+// dangerous flags live (`--force --grace-period=0`), not chop it off. A head
+// byte-slice would hide exactly the part the ruler is agreeing to.
+func TestApprovalPromptKeepsCommandTail(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{}
+
+	cmd := "kubectl delete --all-namespaces -f very/long/path/to/manifest.yaml --force --grace-period=0"
+	_, cmd2 := model.handleCustomMessages(runners.ApprovalRequestMsg{Command: cmd})
+
+	// Drain the batch to find the YESNO entry, then read its question.
+	require.NotNil(t, cmd2)
+	_ = collectBatchMsgs(cmd2())
+
+	question := model.commandLine.yesNoQuestion
+	require.NotEmpty(t, question, "an approval request must enter YESNO mode")
+	assert.Contains(t, question, "--grace-period=0",
+		"the consent prompt must keep the dangerous tail of the command visible")
+	assert.Contains(t, question, "…", "the truncated middle must be marked")
+}
+
+// TestQueuedApprovalPromptKeepsCommandTail guards the SECOND consent-prompt
+// site: when one approval is answered and the next queued command is promoted,
+// that prompt must also keep the dangerous tail. The first site was pinned
+// above; a fix applied to one arm of a two-arm defect is not a fix.
+func TestQueuedApprovalPromptKeepsCommandTail(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{}
+
+	first := "echo first"
+	second := "kubectl delete --all-namespaces -f very/long/path/to/manifest.yaml --force --grace-period=0"
+
+	// Enqueue both: the first prompts, the second waits in the queue.
+	// Buffered ResponseChan: the promotion path answers the head of the queue
+	// synchronously, so an unbuffered channel would block the test.
+	firstReq := runners.ApprovalRequestMsg{Command: first, ResponseChan: make(chan bool, 1)}
+	secondReq := runners.ApprovalRequestMsg{Command: second, ResponseChan: make(chan bool, 1)}
+	modelAny, _ := model.handleCustomMessages(firstReq)
+	m1 := modelAny.(TUIModel)
+	model = &m1
+	modelAny, _ = model.handleCustomMessages(secondReq)
+	m2 := modelAny.(TUIModel)
+	model = &m2
+	require.Len(t, model.pendingHostApprovals, 2, "both approvals must be queued")
+
+	// Answer the first; the second is promoted to a fresh YESNO prompt.
+	newModel, _ := model.handleCustomMessages(yesNoResponseMsg{answer: true})
+	nm := newModel.(TUIModel)
+	model = &nm
+
+	question := model.commandLine.yesNoQuestion
+	require.NotEmpty(t, question, "the queued command must be promoted into a prompt")
+	assert.Contains(t, question, "--grace-period=0",
+		"the promoted consent prompt must keep the dangerous tail visible, not slice the head")
+	assert.Contains(t, question, "…", "the truncated middle must be marked")
+}
+
+// TestCtrlCCancelledShellCommandRendersAsCancellation pins blocking 3 end to
+// end: the TUI's cancel cause must survive to the result handler and render a
+// plain "Command cancelled", not "bash: Error executing command: ...".
+func TestCtrlCCancelledShellCommandRendersAsCancellation(t *testing.T) {
+	model := newTestModel(t)
+
+	cancelled := make(chan struct{})
+	model.court = &mockCourtClient{
+		runShellFn: func(ctx context.Context, in runners.Input) (runners.Output, error) {
+			<-ctx.Done()
+			close(cancelled)
+			// A runner reports plain context.Canceled, losing the cause.
+			return runners.Output{Output: "bash: Error executing command: context canceled", ExitCode: "-1"}, context.Canceled
+		},
+	}
+
+	newModel, cmd := model.handleShellCommand("!sleep 5")
+	m := newModel.(TUIModel)
+	model = &m
+	require.NotNil(t, cmd)
+
+	resultCh := make(chan tea.Msg, 2)
+	go func() {
+		for _, leaf := range collectBatchMsgs(cmd()) {
+			resultCh <- leaf
+		}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	newModel, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = newModel.(TUIModel)
+	model = &m
+
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CTRL-C never reached the runner")
+	}
+
+	var result shellCommandResultMsg
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case msg := <-resultCh:
+			r, ok := msg.(shellCommandResultMsg)
+			if !ok {
+				continue // the batch's other leaf is the status-bar timer
+			}
+			result = r
+		case <-deadline:
+			t.Fatal("the cancelled command never returned a result")
+		}
+		break
+	}
+
+	// The result handler is where the cause is classified.
+	newModel, _ = model.handleCustomMessages(result)
+	m = newModel.(TUIModel)
+	model = &m
+
+	view := model.tabs.Content().Chat.Viewport.View()
+	assert.Contains(t, view, "Command cancelled",
+		"a ruler CTRL-C must render as a cancellation")
+	assert.NotContains(t, view, "bash: Error executing command",
+		"a ruler CTRL-C must not be echoed as a runner error")
+}
+
 func TestIntentApprovalZhengming_TUIRoutingScrollingAndConcurrency(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
@@ -12451,4 +12886,51 @@ func TestZhengmingDialogKeepsEveryQuestionsBody(t *testing.T) {
 			"Questions[0], claimed the prompt shows the gate whole, and suppressed the tab copy that " +
 			"would have carried every question's text")
 	}
+}
+
+// TestCommandProgressRoutesByChannel pins the tab-routing fix (e1158): live
+// shell-command output must appear in the tab that issued the command, never
+// in whichever tab happens to be active — a background judge session's
+// tool output must not paint onto the ruler's secretary chat tab.
+func TestCommandProgressRoutesByChannel(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.Add("Ritual:e1158", "ritual", "chan-e1158")
+	model.tabs.SwitchTo(0) // the added tab is background; a different tab is active
+	background := model.tabs.ChatByTab("chan-e1158")
+	active := model.tabs.Content().Chat
+	require.NotSame(t, background, active, "test setup: background tab must not be active")
+
+	// A stale channel (tab closed mid-command) is dropped entirely.
+	_, _ = model.handleCustomMessages(runners.CommandProgressMsg{
+		Command: "go test ./...", Chunk: "STALE\n", ChannelID: "chan-gone",
+	})
+	assert.NotContains(t, active.Viewport.View(), "STALE",
+		"progress for a dead channel must not land on the active tab")
+	assert.NotContains(t, background.Viewport.View(), "STALE")
+
+	// Progress for the background channel lands on that tab, even while
+	// another tab is active.
+	_, _ = model.handleCustomMessages(runners.CommandProgressMsg{
+		Command: "just test", Chunk: "ok ... 19.514s\n", ChannelID: "chan-e1158",
+	})
+	assert.Contains(t, background.Viewport.View(), "ok ... 19.514s",
+		"progress must render in the originating tab")
+	assert.NotContains(t, active.Viewport.View(), "ok ... 19.514s",
+		"progress from a background channel must not leak into the active tab")
+}
+
+// TestCommandProgressEmptyChannelRendersInActiveTab pins the `:!` path:
+// user-typed shell commands bypass the scheduler and emit progress with an
+// empty ChannelID; it must continue to render in the active tab (no silent
+// regression of e1112).
+func TestCommandProgressEmptyChannelRendersInActiveTab(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.Add("Ritual:e1158", "ritual", "chan-e1158") // some other tab exists
+
+	_, _ = model.handleCustomMessages(runners.CommandProgressMsg{
+		Command: "nproc", Chunk: "12\n",
+	})
+
+	assert.Contains(t, model.tabs.Content().Chat.Viewport.View(), "12",
+		"`:!` progress (empty channel) must render in the active tab")
 }

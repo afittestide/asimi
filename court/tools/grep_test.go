@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestGrepToolWithDotPath(t *testing.T) {
@@ -164,5 +165,24 @@ func TestGrepTool_WorktreeContext(t *testing.T) {
 	}
 	if tool.ProjectRoot != mainRoot {
 		t.Errorf("registered ProjectRoot mutated: %q", tool.ProjectRoot)
+	}
+}
+
+func TestGrepTool_SanitizesInvalidUTF8(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "bad.bin"), []byte("junk\xff\xfeneedle\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tool := GrepTool{ProjectRoot: tmpDir}
+	result, err := tool.Call(context.Background(), `{"pattern": "needle", "path": "."}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !utf8.ValidString(result) {
+		t.Errorf("result is not valid UTF-8: %q", result)
+	}
+	if !strings.Contains(result, "needle") {
+		t.Errorf("expected match, got %q", result)
 	}
 }

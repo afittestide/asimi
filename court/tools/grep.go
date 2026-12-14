@@ -88,7 +88,7 @@ func (t GrepTool) Call(ctx context.Context, input string) (string, error) {
 			return nil // Skip files we can't read
 		}
 
-		lines := strings.Split(string(content), "\n")
+		lines := strings.Split(utils.SanitizeUTF8(string(content)), "\n")
 		for lineNum, line := range lines {
 			if re.MatchString(line) {
 				results = append(results, fmt.Sprintf("%s:%d:%s", path, lineNum+1, line))

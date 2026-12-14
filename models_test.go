@@ -746,7 +746,7 @@ func TestFetchAllModels_LoginRequiredEntryContents(t *testing.T) {
 
 	models, _ := fetchAllModels(config, nil, true)
 
-	// login_required entries are now handled by :login, not :models, so the
+	// login_required entries are now handled by :login, not :model, so the
 	// only row is the pinned manual-entry escape hatch.
 	for _, m := range models {
 		assert.NotEqual(t, "login_required", m.Status, "login_required entries should not be in fetchAllModels")

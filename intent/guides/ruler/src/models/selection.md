@@ -8,8 +8,8 @@ about choosing one — and about how Asimi learns each model's true size.
 ## The model picker
 
 ```
-:models          Open the live model picker (alias :model)
-:models refresh  Force a live refetch, bypassing the session cache
+:model           Open the live model picker
+:model refresh   Force a live refetch, bypassing the session cache
 ```
 
 The picker enumerates models **live** from each configured provider, shows
@@ -49,7 +49,7 @@ Navigation:
 
 The catalog is fetched once and cached **in memory for the session**, so
 reopening the picker is instant and makes no network calls. Use
-`:models refresh` after a provider adds models, or after a provider that was
+`:model refresh` after a provider adds models, or after a provider that was
 briefly unreachable recovers.
 
 ## How the context window is learned
@@ -72,7 +72,7 @@ provider = "openai"
 ## Troubleshooting
 
 - **No models available** — check `:login` or your API keys, and network access.
-- **Model not found** — use `:models` to see what is actually available; check
+- **Model not found** — use `:model` to see what is actually available; check
   the provider's naming; confirm your key has access to that model.
 
 Next: configuration.

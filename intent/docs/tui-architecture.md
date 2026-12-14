@@ -2,6 +2,11 @@
 
 This document describes the architecture of the Terminal User Interface (TUI) for **Asimi**, focusing on the component boundaries, message-passing patterns, and the multi-tab structure that mirrors the Court's minister system.
 
+It is the *implementation* document for the Bubbletea frontend, not the
+definition of the Court's frontend surface. That definition — the actors,
+actions, states, and events any client must speak — lives in
+[`client-contract.md`](client-contract.md).
+
 ## Table of Contents
 
 1. [Overview](#overview)
@@ -683,7 +688,13 @@ return m, m.tabs.Content().ShowHelp(msg.topic)  // Returns ChangeModeMsg
 
 ## Streaming AI Responses
 
-The TUI handles streaming responses from the AI through the Court's message types. Streaming chunks are routed to the correct tab based on `ChannelID` (see the Channel↔Tab contract in `rpc-protocol.md`).
+The TUI handles streaming responses from the AI through the Court's message types. Streaming chunks are routed to the correct tab based on `ChannelID` (see the client contract, §1.3, "The daemon owns channels; the client owns tabs").
+
+> **This document describes the Bubbletea client.** For the frontend-agnostic
+> definition of actors, actions, states, and events — the contract a Neovim or
+> VS Code client is written against — see
+> [`client-contract.md`](client-contract.md). Where this document and the
+> contract overlap, the contract is normative.
 
 ### Message Types
 
@@ -752,7 +763,8 @@ On the TUI side:
 - **Per-channel live tracking & safe routing:** `TUIModel.streamingLings` tracks
   which lings are live per channel, so one ling's completion does not stop the
   tab while its siblings still stream, and the last one still stops it and runs
-  the completion callback. Every handler resolves its tab with `TabByTarget`,
+  the completion callback (client contract §1.5, "Attribution is not routing").
+  Every handler resolves its tab with `TabByTarget`,
   never `ChatByTab`: a terminal event for a closed channel must not fall back to
   the active tab.
 
@@ -772,7 +784,7 @@ AI starts response
        → If msg.Text != "": chat.AddAIChunkOwned(text, LingID, MinisterID)
        → Update stream rate on status component
        → Mark chat as contentDirty
-       → Schedule 50ms debounce tick if not already pending
+       → Schedule 100ms debounce tick if not already pending
        ↓
    chatRenderTickMsg (debounce)
        → FlushDirtyChats() — calls UpdateContent on every dirty tab
@@ -789,7 +801,7 @@ AI starts response
 
 Chat content is not re-rendered on every chunk. Instead:
 1. Each chunk sets `chat.contentDirty = true`
-2. A 50ms debounce tick is scheduled (only one at a time, guarded by `renderTickPending`)
+2. A 100ms debounce tick is scheduled (only one at a time, guarded by `renderTickPending`); `ui.tick_interval` configures it
 3. When the tick fires, `FlushDirtyChats()` calls `UpdateContent()` on every dirty chat across all tabs
 
 This prevents UI stalls when the AI streams content rapidly and ensures non-active tabs get flushed too.

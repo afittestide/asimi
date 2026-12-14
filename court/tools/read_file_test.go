@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestReadFileTool_BasicRead(t *testing.T) {
@@ -559,5 +560,38 @@ func TestReadFileTool_WorktreeContext(t *testing.T) {
 	}
 	if result != "main tree" {
 		t.Errorf("read %q, want main tree content", result)
+	}
+}
+
+func TestReadFileTool_SanitizesInvalidUTF8(t *testing.T) {
+	tmpDir := t.TempDir()
+	// \xff\xfe\xfd are invalid UTF-8; valid non-ASCII must survive untouched.
+	if err := os.WriteFile(filepath.Join(tmpDir, "bad.bin"), []byte("before\xff\xfe\xfdafter"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	valid := "─ → 中書令 🏛"
+	if err := os.WriteFile(filepath.Join(tmpDir, "valid.txt"), []byte(valid), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tool := NewReadFileTool(tmpDir)
+
+	result, err := tool.Call(context.Background(), `{"path": "bad.bin"}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !utf8.ValidString(result) {
+		t.Errorf("result is not valid UTF-8: %q", result)
+	}
+	if !strings.Contains(result, "\uFFFD") {
+		t.Errorf("expected U+FFFD replacement in %q", result)
+	}
+
+	result, err = tool.Call(context.Background(), `{"path": "valid.txt"}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result != valid {
+		t.Errorf("valid non-ASCII mutated: got %q, want %q", result, valid)
 	}
 }

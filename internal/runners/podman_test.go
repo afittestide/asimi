@@ -2768,6 +2768,320 @@ func TestMandateRebindIsRaceFree(t *testing.T) {
 	wg.Wait()
 }
 
+// newRunAttachedRunner builds a PodmanRunner wired to a mock podman server
+// with a live container and a ready connection, so Run()'s exec path is the
+// only thing under test.
+func newRunAttachedRunner(t *testing.T, mock *mockPodmanServer) *PodmanRunner {
+	t.Helper()
+	host := mock.start(t)
+	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{ProjectRoot: t.TempDir(), Slug: "test/lifecycle"}, "0", nil)
+	runner.establishConn = func(_ context.Context) (context.Context, error) {
+		return bindings.NewConnection(context.Background(), "tcp://"+host)
+	}
+	conn, err := runner.establishConn(context.Background())
+	require.NoError(t, err)
+	runner.mu.Lock()
+	runner.conn = conn
+	runner.containerStarted = true
+	runner.mu.Unlock()
+	return runner
+}
+
+// wrapExecStart replaces the mock server's exec-start handling: every
+// /exec/{id}/start request goes to custom (which decides, per call, whether
+// to delegate to the original handler or take over). Used to make the
+// command's exec attach hang until its context ends. Must be called before
+// mock.start (i.e. before newRunAttachedRunner).
+func wrapExecStart(t *testing.T, mock *mockPodmanServer, custom func(w http.ResponseWriter, r *http.Request, original http.Handler)) {
+	mock.mu.Lock()
+	original := mock.server.Handler
+	mock.mu.Unlock()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if isExecStart(r) {
+			custom(w, r, original)
+			return
+		}
+		original.ServeHTTP(w, r)
+	})
+	mock.mu.Lock()
+	mock.server = &http.Server{Handler: mux}
+	mock.mu.Unlock()
+}
+
+func isExecStart(r *http.Request) bool {
+	return r.Method == http.MethodPost && execStartPath(r.URL.Path)
+}
+
+func execStartPath(path string) bool {
+	// /vX.Y.Z/libpod/exec/{id}/start — find the "/exec/" segment, then a
+	// following "/start".
+	i := indexStr(path, "/exec/")
+	if i < 0 {
+		return false
+	}
+	return strings.HasSuffix(path[i+len("/exec/"):], "/start")
+}
+
+func indexStr(s, sub string) int { return strings.Index(s, sub) }
+
+// hijackHold upgrades the exec-start request and holds the hijacked socket
+// open (no frames) for the given duration, then closes it — an exec attach
+// that ends only on its own timer, ignoring the runner's ctx cancellation
+// (the podman client's demux loop fails only on socket errors).
+func hijackHold(w http.ResponseWriter, r *http.Request, hold time.Duration) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "not a hijacker", http.StatusInternalServerError)
+		return
+	}
+	_ = r
+	w.Header().Set("Connection", "Upgrade")
+	w.Header().Set("Upgrade", "tcp")
+	w.WriteHeader(http.StatusSwitchingProtocols)
+	conn, _, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	go func() {
+		time.Sleep(hold)
+		conn.Close()
+	}()
+}
+
+// TestPodmanRunnerDeadlineWinsOverParentCancellation pins the issue #170
+// race: when the exec attach fails after cancellation, the deadline must
+// win over a concurrently-cancelled parent — the tool returns exit 124 with
+// the timeout message at cap time, not "Command cancelled". The command's
+// exec attach is held open (no frames) until its request context ends, then
+// lingers briefly while the parent is also cancelled — the interleaving
+// that used to report the parent's cancellation instead.
+func TestPodmanRunnerDeadlineWinsOverParentCancellation(t *testing.T) {
+	mock := newMockPodmanServer(mockInspectJSON(true), http.StatusOK)
+	defer mock.close()
+
+	// Exec starts: #0 = the healthcheck probe (must succeed or Run's
+	// initialize() recreates the container), #1 = the Run command — held
+	// open (no frames) for 2s, past the 500ms cap, so the attach returns
+	// only after the held socket closes: the exact #170 case where the
+	// child outlives its timeout. The tool must still report the cap.
+	var probes atomic.Int32
+	wrapExecStart(t, mock, func(w http.ResponseWriter, r *http.Request, original http.Handler) {
+		if probes.Add(1) > 1 {
+			hijackHold(w, r, 2*time.Second)
+			return
+		}
+		original.ServeHTTP(w, r)
+	})
+
+	runner := newRunAttachedRunner(t, mock)
+	// The tool cap is emulated by a short parent deadline (Run derives
+	// execCtx from the config timeout, so the parent deadline is what
+	// cancels the attach here).
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer parentCancel()
+
+	out, err := runner.Run(parentCtx, Input{Command: "sleep 30", BypassApproval: true})
+
+	// The cap must be reported even though the attach only returned after
+	// the child's socket closed: exit 124 with the timeout message.
+	require.NoError(t, err, "deadline is a result, not an error")
+	assert.Equal(t, "124", out.ExitCode, "the deadline must be enforced at cap time even while the child lives (issue #170)")
+	assert.Contains(t, out.Output, "Command timed out after")
+	// The message must name the cap that actually fired (the scheduler's
+	// 500ms), not the configuration's 10m default: a 500ms cap reported as
+	// "10m" would misstate how long the command was allowed to run.
+	assert.NotContains(t, out.Output, "10m",
+		"the message must name the caller's shorter cap, not the 10m configuration default")
+}
+
+// TestPodmanRunnerStreamsProgressToMsgChan verifies the ruler-visibility
+// requirement: exec output reaches the runner message channel as
+// CommandProgressMsg values while the command runs.
+func TestPodmanRunnerStreamsProgressToMsgChan(t *testing.T) {
+	mock := newMockPodmanServer(mockInspectJSON(true), http.StatusOK)
+	defer mock.close()
+
+	runner := newRunAttachedRunner(t, mock)
+
+	msgChan := make(chan Msg, 10)
+	runner.SetMessageChannel(msgChan)
+	// Build the production progress bridge (what Run does) as a local.
+	progress := runner.newProgressThrottleFor(msgChan, "echo hi", "chan-e1158")
+
+	// execCommand needs a conn-derived ctx (the podman client travels in
+	// it), exactly like Run and healthcheck derive theirs.
+	runner.mu.Lock()
+	conn := runner.conn
+	runner.mu.Unlock()
+	execCtx, cancel := context.WithTimeout(conn, 5*time.Second)
+	defer cancel()
+
+	_, exitCode, err := runner.execCommand(execCtx, "echo hi", progress)
+	require.NoError(t, err)
+	assert.Zero(t, exitCode)
+
+	select {
+	case msg := <-msgChan:
+		progress, ok := msg.(CommandProgressMsg)
+		require.True(t, ok, "expected CommandProgressMsg, got %T", msg)
+		assert.Contains(t, progress.Chunk, "__ASIMI_HEALTHY",
+			"exec output must be streamed to the message channel")
+		assert.Equal(t, "chan-e1158", progress.ChannelID,
+			"progress must carry the originating channel")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for command progress message")
+	}
+}
+
+// TestPodmanRunnerProgressDropsWhenChannelFull pins the non-blocking
+// contract: a full message channel drops the chunk instead of stalling the
+// running command.
+func TestPodmanRunnerProgressDropsWhenChannelFull(t *testing.T) {
+	msgChan := make(chan Msg, 1)      // capacity one
+	msgChan <- ContainerLaunchedMsg{} // already full
+
+	done := make(chan struct{})
+	go func() {
+		fn := func(chunk string) {
+			select {
+			case msgChan <- CommandProgressMsg{Chunk: chunk}:
+			default:
+			}
+		}
+		th := newProgressThrottle(fn, 0)
+		th.Add("first")
+		th.Add("second") // must drop, not block
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// Success: the drop path did not block.
+	case <-time.After(2 * time.Second):
+		t.Fatal("progress delivery blocked on a full channel")
+	}
+}
+
+// TestProgressThrottleForNoChannelIsNil verifies nil-safety: without a bound
+// message channel there is no throttle, so a command streams nothing.
+func TestProgressThrottleForNoChannelIsNil(t *testing.T) {
+	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{Slug: "test/nil"}, "0", nil)
+	assert.NotPanics(t, func() {
+		assert.Nil(t, runner.newProgressThrottleFor(nil, "echo hi", ""),
+			"no channel bound must mean no throttle")
+	})
+}
+
+// TestPodmanRunnerConcurrentRunsDoNotShareThrottle pins the concurrency fix:
+// CoreToolScheduler dispatches several tool calls at once and they all share
+// one PodmanRunner, so a throttle stored on the runner would be written by
+// every Run and read by every concurrent execCommand. Each Run must own its
+// throttle, and each command's chunks must carry its own command string.
+//
+// Run under -race: with a runner-level field this reports a data race and
+// mis-attributes output.
+func TestPodmanRunnerConcurrentRunsDoNotShareThrottle(t *testing.T) {
+	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{Slug: "test/concurrent"}, "0", nil)
+	msgChan := make(chan Msg, 1024)
+
+	// Two independent throttles, as two concurrent Runs would build.
+	first := runner.newProgressThrottleFor(msgChan, "cmd-A", "chan-A")
+	second := runner.newProgressThrottleFor(msgChan, "cmd-B", "chan-B")
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	assert.NotSame(t, first, second,
+		"each Run must own its throttle; sharing one is the data race")
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			first.Add("a")
+		}
+		first.Flush()
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			second.Add("b")
+		}
+		second.Flush()
+	}()
+	wg.Wait()
+
+	var sawA, sawB bool
+	for {
+		select {
+		case msg := <-msgChan:
+			p, ok := msg.(CommandProgressMsg)
+			if !ok {
+				continue
+			}
+			switch p.Command {
+			case "cmd-A":
+				sawA = true
+				assert.NotContains(t, p.Chunk, "b",
+					"cmd-A's throttle must never carry cmd-B's output")
+			case "cmd-B":
+				sawB = true
+				assert.NotContains(t, p.Chunk, "a",
+					"cmd-B's throttle must never carry cmd-A's output")
+			}
+			if sawA && sawB {
+				return
+			}
+		default:
+			require.True(t, sawA && sawB,
+				"both commands must stream under their own command string (A=%v B=%v)", sawA, sawB)
+			return
+		}
+	}
+}
+
+// TestPodmanRunnerCancellationReports130 pins the cross-runner contract for a
+// ruler CTRL-C on the sandbox path: cancelling the caller's context must
+// answer "Command cancelled" with 130 — never 124 with a fabricated
+// "Command timed out after 10m". The deadline sentinel and the cancellation
+// branch are distinct, and a cancellation resolves before any deadline, so
+// checking the sentinel first misclassifies the keystroke.
+//
+// The user's cancel arrives while the exec attach is still held open, which
+// is what makes the misclassification reachable: the attach returns its own
+// error only once the socket closes, so the cancellation is observed first.
+func TestPodmanRunnerCancellationReports130(t *testing.T) {
+	mock := newMockPodmanServer(mockInspectJSON(true), http.StatusOK)
+	defer mock.close()
+
+	// Exec #0 is the healthcheck; #1 is the Run command, held open past the
+	// cancel so the cancellation is what ends the wait.
+	var probes atomic.Int32
+	wrapExecStart(t, mock, func(w http.ResponseWriter, r *http.Request, original http.Handler) {
+		if probes.Add(1) > 1 {
+			hijackHold(w, r, 1500*time.Millisecond)
+			return
+		}
+		original.ServeHTTP(w, r)
+	})
+
+	runner := newRunAttachedRunner(t, mock)
+
+	parentCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+	}()
+
+	out, err := runner.Run(parentCtx, Input{Command: "sleep 30", BypassApproval: true})
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, "130", out.ExitCode,
+		"a CTLR-C on the sandbox path must report 130, not the 124 timeout sentinel")
+	assert.Equal(t, "Command cancelled", out.Output,
+		"a cancellation must not be rendered as a 10-minute timeout")
+}
+
 // TestPodmanRunnerConcurrentExecAndJanitorIsRaceFree verifies Edict 1119:
 // concurrent execCommand/Run calls (which trigger upstream podman's
 // newUpgradeRequest in-place mutation of conn.Client.Transport) must not race
@@ -2918,4 +3232,3 @@ func TestPodmanRunnerBlockingExecDoesNotBlockConcurrentCalls(t *testing.T) {
 	unlock()
 	require.NoError(t, <-firstDone)
 }
-

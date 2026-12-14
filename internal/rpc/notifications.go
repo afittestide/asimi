@@ -38,6 +38,7 @@ const (
 	NotifyToolCallSuccess            = "toolcall.success"
 	NotifyToolCallError              = "toolcall.error"
 	NotifyToolCallAborted            = "toolcall.aborted"
+	NotifyCommandProgress            = "runner.command_progress"
 )
 
 // typeToMethod maps a Go notification type to its wire method name.
@@ -70,6 +71,7 @@ var (
 		reflect.TypeOf(runners.ToolCallSuccessMsg{}):            NotifyToolCallSuccess,
 		reflect.TypeOf(runners.ToolCallErrorMsg{}):              NotifyToolCallError,
 		reflect.TypeOf(runners.ToolCallAbortedMsg{}):            NotifyToolCallAborted,
+		reflect.TypeOf(runners.CommandProgressMsg{}):            NotifyCommandProgress,
 	}
 )
 
@@ -144,6 +146,7 @@ var (
 		NotifyToolCallSuccess:            decode[runners.ToolCallSuccessMsg],
 		NotifyToolCallError:              decode[runners.ToolCallErrorMsg],
 		NotifyToolCallAborted:            decode[runners.ToolCallAbortedMsg],
+		NotifyCommandProgress:            decode[runners.CommandProgressMsg],
 	}
 )
 

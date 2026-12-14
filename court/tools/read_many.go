@@ -76,7 +76,7 @@ func (t ReadManyFilesTool) Call(ctx context.Context, input string) (string, erro
 			continue
 		}
 		contentBuilder.WriteString(fmt.Sprintf("---\t%s---\n", path))
-		contentBuilder.Write(content)
+		contentBuilder.WriteString(utils.SanitizeUTF8(string(content)))
 		contentBuilder.WriteString("\n")
 	}
 

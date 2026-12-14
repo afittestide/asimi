@@ -278,21 +278,21 @@ func TestQuitCommandAliasesDispatch(t *testing.T) {
 	require.NotNil(t, quitAllCmd.Handler)
 }
 
-// TestModelCommandAlias verifies that both :models and its :model alias are
-// registered and resolve to the same picker handler.
+// TestModelCommandAlias verifies that :model is registered as the model picker
+// command and that the old :models spelling is gone.
 func TestModelCommandAlias(t *testing.T) {
 	registry := NewCommandRegistry()
 
-	modelsCmd, ok := registry.GetCommand("models")
-	require.True(t, ok, ":models must be registered")
 	modelCmd, ok := registry.GetCommand("model")
-	require.True(t, ok, ":model alias must be registered")
+	require.True(t, ok, ":model must be registered")
 
-	require.Equal(t, "model", modelCmd.Name)
+	assert.Equal(t, "model", modelCmd.Name)
 	assert.Contains(t, modelCmd.Description, "refresh")
-	assert.Equal(t, "Select AI model (alias; :model refresh for a live refetch)", modelCmd.Description)
+	assert.Equal(t, "Select AI model (:model refresh for a live refetch)", modelCmd.Description)
 	require.NotNil(t, modelCmd.Handler)
-	require.NotNil(t, modelsCmd.Handler)
+
+	_, ok = registry.GetCommand("models")
+	require.False(t, ok, ":models must not be registered")
 }
 
 func TestHandleInitCommand(t *testing.T) {

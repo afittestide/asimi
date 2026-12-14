@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -100,6 +101,11 @@ type TUIModel struct {
 
 	ctrlCLastPress  time.Time // Time of last Ctrl-C press for double-press detection
 	oscFilterActive time.Time // Tracks when we last filtered an OSC/CSI response
+
+	// In-flight `:!` shell command tracking (issues #169/#170): a live
+	// command owns a cancellable context so CTRL-C can kill it. At most
+	// one interactive `:!` command runs at a time.
+	shellCmdCancel context.CancelCauseFunc
 
 	// Host command approval state (FIFO queue of commands awaiting approval)
 	pendingHostApprovals []*runners.ApprovalRequestMsg
@@ -955,6 +961,15 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Always handle Ctrl+C first
 	var cmd tea.Cmd
 
+	// ...except while an authorization prompt is up. YESNO mode owns the
+	// keyboard: CTRL-C must exit the prompt and answer it (issue #138), not
+	// fall through to handleCtrlC, which would do nothing on the first press
+	// and quit the whole application on the second (the double-press branch).
+	if keyStr == "ctrl+c" && m.commandLine.IsInYesNoMode() {
+		handledCmd, _ := m.commandLine.HandleKey(msg)
+		return m, handledCmd
+	}
+
 	if keyStr == "ctrl+c" {
 		return m.handleCtrlC()
 	}
@@ -1519,6 +1534,25 @@ func (m TUIModel) handleCtrlZ() (tea.Model, tea.Cmd) {
 	)
 }
 
+// cancelShellCommand kills the in-flight `:!` command (issue #169): cancels
+// its context (the runner sends the interrupt to the running command) and
+// records the abort so the eventual result renders as cancelled.
+func (m *TUIModel) cancelShellCommand() {
+	if m.shellCmdCancel == nil {
+		return
+	}
+	cancel := m.shellCmdCancel
+	m.shellCmdCancel = nil
+	cancel(errShellCommandCancelled)
+}
+
+// errShellCommandCancelled labels a CTRL-C'd `:!` command. cancelShellCommand
+// passes it as the cancel cause; handleShellCommand's run closure re-attaches
+// it via context.Cause because the runner collapses it to context.Canceled;
+// the shellCommandResultMsg handler branches on it to render the interrupt as
+// a cancellation rather than a runner error.
+var errShellCommandCancelled = errors.New("shell command cancelled by ruler")
+
 // handleCtrlC implements the "quiet period" detection for CTRL-C handling.
 // iOS and some terminals send multiple CTRL-C events for a single keypress.
 // This state machine waits for a quiet period to determine when a "burst" of
@@ -1558,6 +1592,16 @@ func (m TUIModel) handleCtrlC() (tea.Model, tea.Cmd) {
 	// The daemon emits the ABORTED chat line on StreamInterruptedMsg once
 	// the session actually stops; the toast below confirms the keystroke.
 	m.ctrlCLastPress = now
+
+	// A running `:!` shell command is the foreground command: kill it
+	// first (issue #169) — CTRL-C during `sleep 5` must not wait out the
+	// command, and the abort paths below would leave it orphaned.
+	if m.shellCmdCancel != nil {
+		m.cancelShellCommand()
+		m.commandLine.AddToast("Command cancelled", "warning", windowTime)
+		return m, nil
+	}
+
 	activeTab := m.tabs.ActiveTab()
 	if activeTab.Streaming {
 		// On a ritual tab, pause instead of killing the ritual goroutine.
@@ -2392,7 +2436,7 @@ func (m TUIModel) handleEnterKey() (tea.Model, tea.Cmd) {
 			courtCmd := m.submitToCourt(ctx, content, contextFiles)
 			cmds = append(cmds, courtCmd)
 		} else {
-			m.commandLine.AddToast("No model configured, use :models to configure a model", "error", time.Second*5)
+			m.commandLine.AddToast("No model configured, use :model to configure a model", "error", time.Second*5)
 			m.prompt().SetValue("")
 		}
 		m.sessionPromptHistory = append(m.sessionPromptHistory, promptHistoryEntry{
@@ -2452,6 +2496,14 @@ func (m TUIModel) handleShellCommand(command string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// One interactive command at a time: a second `:!` while one runs would
+	// orphan the first command's cancel func and confuse the progress view.
+	if m.status.commandRunning {
+		m.commandLine.AddToast("A shell command is already running — CTRL-C to cancel it", "warning", 3*time.Second)
+		m.prompt().Focus()
+		return m, nil
+	}
+
 	m.tabs.Content().Chat.AddToRawHistory("SHELL_COMMAND", shellCmd)
 
 	// Make session active so chat is visible (not welcome screen)
@@ -2464,10 +2516,14 @@ func (m TUIModel) handleShellCommand(command string) (tea.Model, tea.Cmd) {
 	m.status.StartCommand()
 	timerTick := m.commandTimerCmd()
 
-	// Execute the shell command using the current shell runner (sandbox or host)
-	return m, tea.Batch(timerTick, func() tea.Msg {
-		ctx := context.Background()
+	// The command runs under a cancellable context so CTRL-C kills the
+	// running command immediately (issue #169).
+	cmdCtx, cancel := context.WithCancelCause(context.Background())
+	m.shellCmdCancel = cancel
 
+	court := m.court
+	// Execute the shell command using the current shell runner (sandbox or host)
+	run := func() tea.Msg {
 		// User-initiated commands never need approval
 		params := runners.Input{
 			Command:        shellCmd,
@@ -2475,24 +2531,26 @@ func (m TUIModel) handleShellCommand(command string) (tea.Model, tea.Cmd) {
 			BypassApproval: true, // User explicitly requested this command
 		}
 
-		output, err := m.court.RunShellCommand(ctx, params)
+		output, err := court.RunShellCommand(cmdCtx, params)
 
-		if err != nil {
-			return shellCommandResultMsg{
-				command:  shellCmd,
-				output:   "",
-				exitCode: "-1",
-				err:      err,
-			}
+		// The runner reports a plain context.Canceled, which cannot tell a
+		// ruler interrupt from any other cancellation. The TUI owned the
+		// cancel cause, so it re-attaches it here and the result handler can
+		// then render a CTRL-C as "Command cancelled" instead of a runner
+		// error.
+		if cause := context.Cause(cmdCtx); cause != nil {
+			err = cause
 		}
 
 		return shellCommandResultMsg{
 			command:  shellCmd,
 			output:   output.Output,
 			exitCode: output.ExitCode,
-			err:      nil,
+			err:      err,
 		}
-	})
+	}
+
+	return m, tea.Batch(timerTick, run)
 }
 
 // commandTimerCmd schedules the next stopwatch refresh while a shell command
@@ -2611,7 +2669,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			courtCmd := m.submitToCourt(ctx, content, contextFiles)
 			cmds = append(cmds, courtCmd)
 		} else {
-			m.commandLine.AddToast("No model configured. Use :models to select a model", "error", time.Second*5)
+			m.commandLine.AddToast("No model configured. Use :model to select a model", "error", time.Second*5)
 		}
 		m.sessionPromptHistory = append(m.sessionPromptHistory, promptHistoryEntry{
 			Prompt:          content,
@@ -3575,7 +3633,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if onboardingState(m.config) == onboardingNeedsLogin {
 				fmt.Fprintln(os.Stderr, "Asimi needs a provider to function. Run `asimi` again and use :login, or edit ~/.config/asimi/asimi.conf manually.")
 			} else {
-				fmt.Fprintln(os.Stderr, "Asimi needs a model to function. Run `asimi` again and use :models, or edit ~/.config/asimi/asimi.conf manually.")
+				fmt.Fprintln(os.Stderr, "Asimi needs a model to function. Run `asimi` again and use :model, or edit ~/.config/asimi/asimi.conf manually.")
 			}
 			return m, tea.Quit
 		}
@@ -3655,12 +3713,11 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			// Promote the next queued command to the active prompt
 			if next := m.peekPendingHostApproval(); next != nil {
-				displayCmd := next.Command
-				maxLen := 50
-				// TODO: truncate the middle
-				if len(displayCmd) > maxLen {
-					displayCmd = displayCmd[:maxLen] + "..."
-				}
+				// Truncate the MIDDLE, not the head: `--force --grace-period=0`
+				// at the end of a long command must stay visible, or the ruler
+				// would answer yes to a command they cannot see. TruncateMiddle
+				// is rune-safe, so it never splits a multi-byte character.
+				displayCmd := utils.TruncateMiddle(next.Command, 50)
 				return m, m.enterYesNoOrAuto(fmt.Sprintf("Allow `%s` to run?", displayCmd), true)
 			}
 			return m, nil
@@ -3746,12 +3803,10 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.commandLine.AddToast(fmt.Sprintf("%d more command(s) awaiting approval", len(m.pendingHostApprovals)-1), "info", 3000)
 			return m, nil
 		}
-		displayCmd := msg.Command
-		maxLen := 50
-		// TODO: truncate the middle
-		if len(displayCmd) > maxLen {
-			displayCmd = displayCmd[:maxLen] + "..."
-		}
+		// Truncate the MIDDLE, not the head (see the sibling site): a consent
+		// prompt must show the dangerous end of the command, and TruncateMiddle
+		// is rune-safe.
+		displayCmd := utils.TruncateMiddle(msg.Command, 50)
 		return m, m.enterYesNoOrAuto(fmt.Sprintf("Allow `%s` to run?", displayCmd), true)
 
 	case updateCompleteMsg:
@@ -4314,9 +4369,37 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case shellCommandResultMsg:
 		// Shell command execution completed
 		m.status.StopCommand()
+		m.shellCmdCancel = nil
+		if errors.Is(msg.err, errShellCommandCancelled) {
+			// A ruler CTRL-C is not a failure: say so plainly instead of
+			// echoing "bash: Error executing command: context canceled".
+			msg.err = nil
+			msg.exitCode = "130"
+			msg.output = "Command cancelled"
+		}
 		m.tabs.Content().Chat.AddShellCommandResult(msg)
 		m.repoInfo.RefreshDiff()
 		m.prompt().Focus()
+		return m, nil
+
+	case runners.CommandProgressMsg:
+		// Live output for a running shell command — a `:!` command and an
+		// agent tool call both stream it over the runner channel, so the
+		// ruler sees progress instead of silent waiting.
+		//
+		// Route by channel. An empty ChannelID is a user-typed `:!`
+		// command (it never traverses the scheduler, and only one may run
+		// at a time), so it renders in the active tab. A non-empty channel
+		// with no matching tab is stale — the tab closed mid-command — and
+		// is dropped rather than painted onto whichever tab is active.
+		if msg.ChannelID == "" {
+			m.tabs.Content().Chat.AppendShellProgress(msg.Command, msg.Chunk)
+			return m, nil
+		}
+		if m.tabs.TabByTarget(msg.ChannelID) == nil {
+			return m, nil
+		}
+		m.tabs.ChatByTab(msg.ChannelID).AppendShellProgress(msg.Command, msg.Chunk)
 		return m, nil
 
 	case commandTimerTickMsg:

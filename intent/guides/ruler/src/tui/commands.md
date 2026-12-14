@@ -58,11 +58,11 @@ It is refused while a tab is streaming, and resets tabs to their defaults.
 | Command | Action |
 |---------|--------|
 | `:init [clean]` | Initialize the project: creates `AGENTS.md`, `Justfile`, `.agents/sandbox/` |
-| `:models` | Select an AI model (alias `:model`) |
+| `:model` | Select an AI model |
 | `:login` | Authenticate with an AI provider |
 | `:update` | Check for and install updates |
 
-> **`:models` is not `:login`.** `:models` opens the model picker; `:login`
+> **`:model` is not `:login`.** `:model` opens the model picker; `:login`
 > authenticates a provider. Older material may conflate the two — it is wrong.
 > See [Providers & Login](../models/providers.md).
 

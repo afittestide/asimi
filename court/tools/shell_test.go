@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -516,4 +517,68 @@ func TestRunShellCommandRefusesHostWithoutGrant(t *testing.T) {
 	assert.Equal(t, "", result, "no command output may be produced for a refused command")
 	assert.Zero(t, sandboxCalls,
 		"the refusal must be decided before the sandbox runs, so no fallback can catch it")
+}
+
+// TestRunShellCommandBackgroundedReturnsPromptly pins issue #170 through the
+// full tool path: a backgrounded `nohup ... &` call must return in seconds
+// (the wrapper exits; WaitDelay bounds the pipe drain) with the job
+// surviving and still writing its log.
+func TestRunShellCommandBackgroundedReturnsPromptly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash job control; not applicable on windows")
+	}
+	dir := t.TempDir()
+	log := filepath.Join(dir, "job.log")
+	hostChecker := func(cmd string) (bool, bool, error) { return true, false, nil }
+	tool := NewRunShellCommand(hostChecker, nil, nil, dir)
+
+	start := time.Now()
+	result, err := tool.Call(context.Background(), fmt.Sprintf(
+		`{"command":%q,"description":"backgrounded job"}`,
+		"nohup sh -c 'sleep 2; echo done > "+log+"' >/dev/null 2>&1 &"))
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	var output runners.Output
+	require.NoError(t, json.Unmarshal([]byte(result), &output))
+	assert.Equal(t, "0", output.ExitCode, "the wrapper exits 0 once the job is backgrounded")
+	assert.Less(t, elapsed, 10*time.Second,
+		"a backgrounded tool call must return promptly, not hang on the descended job (issue #170)")
+
+	// The job survives and still writes its log.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, statErr := os.Stat(log); statErr == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("backgrounded job did not write its log before the deadline")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestRunShellCommandCancelledContextKillsCommand pins issue #169 through
+// the tool: cancelling the caller's context (the TUI's CTRL-C path) must
+// return control promptly, not wait out the command.
+func TestRunShellCommandCancelledContextKillsCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signal semantics; not applicable on windows")
+	}
+	hostChecker := func(cmd string) (bool, bool, error) { return true, false, nil }
+	tool := NewRunShellCommand(hostChecker, nil, nil, t.TempDir())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err := tool.Call(ctx, `{"command":"sleep 10","description":"cancellable"}`)
+	elapsed := time.Since(start)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, elapsed, 5*time.Second,
+		"CTRL-C must kill the running command immediately (issue #169)")
 }

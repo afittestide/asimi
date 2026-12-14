@@ -135,6 +135,9 @@ func (t *RunShellCommand) Call(ctx context.Context, input string) (string, error
 		Command:        params.Command,
 		Description:    params.Description,
 		BypassApproval: params.BypassApproval,
+		// Attribute live progress to the invoking session's tab (empty for
+		// `:!` commands, which never traverse the scheduler).
+		ChannelID: ChannelIDFromContext(ctx),
 	}
 
 	// Check if command should run on host based on config patterns. A non-nil

@@ -82,7 +82,7 @@ func (t ReadFileTool) Call(ctx context.Context, input string) (string, error) {
 		return "", err
 	}
 
-	contentStr := string(content)
+	contentStr := utils.SanitizeUTF8(string(content))
 	lines := strings.Split(contentStr, "\n")
 	totalLines := len(lines)
 

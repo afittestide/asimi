@@ -98,6 +98,9 @@ MCP terminal emulator, parallel lings, and aligned court from v0.18.0 and v0.19.
 pre-configures it) and as a reusable plugin for a user's own nvim. The Bubbletea
 TUI still ships.
 
+- [x] The client contract — actors, actions, states, events, and the
+  client-local gaps a plugin must close, stated in prose so nvim and VS Code can
+  be written to one definition (`intent/docs/client-contract.md`)
 - `asimi.nvim` core — msgpack-RPC client against the daemon
 - `lazy-asimi` start config (install + preconfigure `asimi.nvim`, `~/.config/nvim`)
 

@@ -135,7 +135,11 @@ Every method name is a Go constant in
 | `SubmitPrompt`             | `{target_id, message, edict_key, channel_id, context_files}` | —                      |
 | `RestoreMinisterSession`   | `{tab_type, messages []ChatMessage, channel_id?}`   | —                               |
 | `HandleZhengmingResponse`  | `{request_id, answer}`                              | —                               |
+| `DismissZhengming`         | `{request_id, reason}`                              | —                               |
+| `GetZhengming`             | `{request_id}`                                      | `{request *Zhengming}`          |
 | `CancelZhengming`          | `{request_id}`                                      | —                               |
+| `ListModels`               | `{provider}`                                        | `{response *BifrostListModelsResponse}` |
+| `ApproximateContextSize`   | `{provider, model}`                                 | `{size int}`                    |
 | `AllowRunnerFallback`      | `{allow bool}`                                      | —                               |
 | `RunShellCommand`          | `{input runners.Input}`                             | `{output runners.Output}`       |
 | `SessionState`             | `{tab_target}`                                      | `{state SessionState}`          |
@@ -147,10 +151,13 @@ Every method name is a Go constant in
 | `GetSessionExport`         | `{tab_target}`                                      | `{export *SessionExport}`       |
 | `TakeSnapshot`             | —                                                   | `{snapshot Snapshot}`           |
 | `CancelTab`                | `{channel_id}`                                      | —                               |
+| `PauseRitual`              | `{channel_id}`                                      | `{paused bool}`                 |
+| `ResumeRitual`             | `{channel_id}`                                      | `{resumed bool}`                |
+| `EnsureEdictWorktree`      | `{edict_id uint}`                                   | `{worktree_rel string}`         |
 | `SessionSeams`             | —                                                   | `{seams []config.Seam}`         |
 | `ApplyMandate`             | `{selections config.Selections}`                    | —                               |
 | `MCPStatus`                | —                                                   | `{servers []court.MCPServerStatus}` |
-| `SetContext`               | `{project, username, project_root, worktree_path, branch, api_keys?, auth_token?, refresh_token?}` | — |
+| `SetContext`               | `{project, username, project_root, worktree_path, branch, api_keys?, codex_account_id?, isolated_host, atif_agent_name?, model?, provider?, reasoning_effort?}` | — |
 
 The `court.Prompt` type has a `context.Context` field that doesn't
 cross the wire. `SubmitPromptParams` carries the same fields minus
@@ -177,10 +184,16 @@ execution).
 `"openai"`, `"google"`). It is optional (`omitempty`); when omitted or
 empty the daemon falls back to environment variables or its own
 credential store. Each call **replaces** the entire key set — callers
-must send the full map on every invocation, not a delta. The
-`auth_token` and `refresh_token` fields carry OAuth credentials for
-providers that use browser-based auth; they follow the same
-replace semantics.
+must send the full map on every invocation, not a delta.
+
+The remaining fields follow the same replace semantics and are all
+re-read on every call: `codex_account_id` (provider account pinning),
+`isolated_host` (the host-execution flag, which is **not** a seam and can
+never be granted by a mandate), `atif_agent_name` (non-empty enables ATIF
+trajectory recording), and `model` / `provider` / `reasoning_effort` (the
+live LLM selection). There is no OAuth `auth_token` / `refresh_token`
+field on the wire; provider login material travels in `api_keys` or the
+daemon's own credential store.
 
 ## 5. Notification catalog — daemon → TUI
 
@@ -191,20 +204,21 @@ in `internal/rpc/notifications.go`.
 | --------------------------- | -------------------------------------------------------------------------------- |
 | `stream.start`              | `{channel_id, edict_id}`                                                         |
 | `stream.chunk`              | `{channel_id, text, reasoning?, percent_context_used?, ling_id?, minister_id?}`  |
-| `stream.reasoning`          | `{channel_id, text}`                                                             |
 | `stream.complete`           | `{channel_id, ling_id?}`                                                         |
 | `stream.done`               | `{channel_id}`                                                                   |
-| `stream.interrupted`        | `{channel_id, partial_content, ling_id?}`                                        |
-| `stream.max_tokens`         | `{channel_id, content, ling_id?}`                                                |
-| `stream.context_overflow`   | `{channel_id, window, ling_id?}`                                                 |
-| `stream.error`              | `{channel_id, err string, ling_id?}` — `error` value is serialised as a string   |
+| `stream.interrupted`        | `{channel_id, partial_content?, ling_id?}`                                       |
+| `stream.max_tokens`         | `{channel_id, content?, ling_id?}`                                               |
+| `stream.context_overflow`   | `{channel_id, window?, ling_id?}`                                                |
+| `stream.retry_warn`         | `{channel_id, attempt, max, backoff_ms, err string?, ling_id?}` — **not terminal**: the session retries with backoff and the tab keeps streaming |
+| `stream.error`              | `{channel_id, err string, partial_content?, ling_id?}` — `error` value is serialised as a string |
 | `events.drained`            | `{channel_id, events []DrainedEvent}` — crash-recovery replay                    |
 | `minister.invoking`         | `{channel_id, minister_id, edict_key, task}`                                     |
 | `minister.completed`        | `{channel_id, minister_id, edict_key, output, sealed, err string}`               |
 | `event`                     | `{channel_id, event_type, edict_key, message, payload}`                          |
-| `zhengming.pending`         | `{request_id, edict_key, minister_id, questions, priority}` (used for clarifications, edict suggestions, and general `propose` gates including `mcp_classification` with `edict_key.id = 0` and `minister_id = "rites"`) |
-| `zhengming.answered`        | `{request_id, answer}`                                                           |
-| `ritual.step`                    | `{channel_id, ritual_name, execution_id, edict_id, step_name, step_index, total_steps, status, message}` |
+| `zhengming.pending`         | `{request_id, edict_key, minister_id, channel_id?, questions, kind?, priority?}` (used for clarifications, intent approvals, edict suggestions/replacements, and general `propose` gates including `mcp_classification` with `edict_key.id = 0` and `minister_id = "rites"`) |
+| `zhengming.answered`        | `{request_id, answer?}`                                                          |
+| `zhengming.triage`          | `{retired, ascended, cancelled, superseded, awaiting, text}` — one summary of a reconnect triage pass |
+| `ritual.step`                    | `{channel_id, ritual_name, execution_id, edict_id?, step_name?, minister_id?, step_index, total_steps, fork_item?, status?, message?, queue_len?, wait_on?}` |
 | `runner.container_launched`      | `{message, container_id}`                                                        |
 | `toolcall.scheduled`             | `{channel_id, call_id, tool_name, input, status, formatted?, ling_id?, minister_id?}` |
 | `toolcall.executing`             | `{channel_id, call_id, tool_name, input, status, formatted?, ling_id?, minister_id?}` |
@@ -227,10 +241,18 @@ working and unattributed rendering unchanged. `stream.chunk` and all six
 the TUI can emit its one-line `[L1] <minister> · <shortID> — <description>`
 banner without an extra DB lookup.
 
+`ling_id` is an **attribution** key, never a routing key: it never opens a tab
+and never selects a stream's destination. Routing is `channel_id`, always.
+
 **Delivery guarantees**: in arrival order per connection (notifications
 run on a single dispatcher goroutine). Drop on slow consumer: if the
 outbound chan is full, the writer logs `notification queue full,
 dropping` and discards the frame. No replay on reconnect in v1.
+
+**This document is the transport contract only.** For the actors, actions,
+states, and the client-side obligations that sit on top of these methods — what
+a non-TUI frontend must do to be conforming — see
+[`client-contract.md`](client-contract.md).
 
 ## 6. Channel↔Tab contract
 

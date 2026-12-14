@@ -1,7 +1,7 @@
 # Provider Authentication
 
 Use the :login command to authenticate with an AI provider. This is separate
-from :models, which only shows models you can already access.
+from :model, which only shows models you can already access.
 
 ## Using :login
 
@@ -68,9 +68,9 @@ Use :logout to clear stored credentials for the current provider:
 
 ## After Login
 
-Once authenticated, use :models to select and switch between available models:
+Once authenticated, use :model to select and switch between available models:
 
-  :models
+  :model
 
 ## Troubleshooting
 

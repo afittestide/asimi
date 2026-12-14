@@ -46,7 +46,7 @@
   :quit / :q     - Close current tab (quit app if last tab)
   :qa / :quitall - Quit the application (all tabs)
   :update          - Check for updates
-  :models          - Login and select the model 
+  :model           - Login and select the model
   :login           - Authenticate with a provider
   :context         - Show context info
   :export          - Export conversation

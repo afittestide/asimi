@@ -494,7 +494,9 @@ func (cl *CommandLineComponent) HandleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 		case "backspace", "ctrl+h":
 			cl.yesNoInput = ""
 			return nil, true
-		case "esc":
+		case "esc", "ctrl+c":
+			// CTRL-C must behave like esc in YESNO mode (issue #138):
+			// exit the prompt and clear the line.
 			exitCmd := cl.ExitYesNoMode()
 			return tea.Batch(
 				exitCmd,

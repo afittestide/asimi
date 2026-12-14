@@ -70,6 +70,7 @@ func TestNotificationPipeline(t *testing.T) {
 		runners.ToolCallSuccessMsg{ChannelID: "ruling", CallID: "tc1", ToolName: "read_file", Input: "test.go", Status: "success", Result: "ok", Formatted: "read_file: ok"},
 		runners.ToolCallErrorMsg{ChannelID: "ruling", CallID: "tc2", ToolName: "bad_tool", Input: "x", Status: "error", Error: "boom", Formatted: "bad_tool: boom"},
 		runners.ToolCallAbortedMsg{ChannelID: "ruling", CallID: "tc3", ToolName: "slow_tool", Input: "y", Status: "aborted", Reason: "restart", Formatted: "slow_tool: restart"},
+		runners.CommandProgressMsg{Command: "go test ./...", Chunk: "ok  internal/runners 1.2s", ChannelID: "ruling"},
 	}
 
 	for _, m := range want {
@@ -203,6 +204,9 @@ func comparableEqual(a, b any) bool {
 		return ok && at == bt
 	case runners.ToolCallAbortedMsg:
 		bt, ok := b.(runners.ToolCallAbortedMsg)
+		return ok && at == bt
+	case runners.CommandProgressMsg:
+		bt, ok := b.(runners.CommandProgressMsg)
 		return ok && at == bt
 	}
 	return false

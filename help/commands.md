@@ -32,7 +32,7 @@ COMMAND-LINE mode, then type the command and press Enter.
 
 ## Configuration
 
-  :models           - Select AI model
+  :model            - Select AI model
   :login            - Authenticate with an AI provider
 
   :init [clean]     - Initialize project with infrastructure files

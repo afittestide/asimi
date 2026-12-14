@@ -979,7 +979,7 @@ func selectModelDirect(model *TUIModel, args []string) tea.Cmd {
 	}
 	if !knownProvider(provider) {
 		return func() tea.Msg {
-			return showToast(fmt.Sprintf("Unknown provider %q — use :models to pick one", provider), "error", 3*time.Second)
+			return showToast(fmt.Sprintf("Unknown provider %q — use :model to pick one", provider), "error", 3*time.Second)
 		}
 	}
 	return func() tea.Msg {
@@ -989,7 +989,7 @@ func selectModelDirect(model *TUIModel, args []string) tea.Cmd {
 
 // Command handler - now works with all providers
 func handleModelsCommand(model *TUIModel, args []string) tea.Cmd {
-	// Refresh form: :model refresh / :models refresh forces a live refetch.
+	// Refresh form: :model refresh forces a live refetch.
 	forceRefresh := len(args) == 1 && args[0] == "refresh"
 	if forceRefresh {
 		args = nil

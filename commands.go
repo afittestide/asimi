@@ -72,8 +72,7 @@ func NewCommandRegistry() CommandRegistry {
 	registry.RegisterCommand("q", "Close current tab, or quit if last tab", handleQuitCommand)
 	registry.RegisterCommand("qa", "Quit the application (all tabs)", handleQuitAllCommand)
 	registry.RegisterCommand("quitall", "Quit the application (all tabs)", handleQuitAllCommand)
-	registry.RegisterCommand("models", "Select AI model (use :models refresh for a live refetch)", handleModelsCommand)
-	registry.RegisterCommand("model", "Select AI model (alias; :model refresh for a live refetch)", handleModelsCommand)
+	registry.RegisterCommand("model", "Select AI model (:model refresh for a live refetch)", handleModelsCommand)
 	registry.RegisterCommand("context", "Show context usage details", handleContextCommand)
 	registry.RegisterCommand("resume", "Resume a previous session", handleResumeCommand)
 	registry.RegisterCommand("export", "Export conversation to file and open in $EDITOR (usage: :export [full|conversation])", handleExportCommand)
@@ -245,7 +244,7 @@ func handleContextCommand(model *TUIModel, args []string) tea.Cmd {
 	return func() tea.Msg {
 		state, ok := model.currentSessionState()
 		if !ok {
-			return showSystemMsg("No active session. Use :models to configure a model and start chatting.")
+			return showSystemMsg("No active session. Use :model to configure a model and start chatting.")
 		}
 		ci := state.ContextInfo
 		info := ContextInfo{

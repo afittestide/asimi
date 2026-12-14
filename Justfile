@@ -124,6 +124,11 @@ test:
     echo ">>> storing test output to $outfile"
     go test -v -tags containers_image_openpgp -timeout 5m ./... 2>&1 | tee $outfile
     [ -n "${CI:-}" ] && just test-race
+    # The shell runners' shared state is driven from several goroutines, and
+    # test-race's ./court/ default never reaches that package. Run its scoped
+    # race gate every time; it is a few seconds and it caught the progress
+    # throttle race that no other gate could see.
+    just test-race-runners
     echo "<<< test output stored to $outfile"
 
 # Diagnose a hang: run the suite serially (-p 1, no test cache) and, on
@@ -170,6 +175,18 @@ test-race *packages="./court/":
     #!/usr/bin/env bash
     set -o pipefail
     go test -race -parallel 1 -tags containers_image_openpgp -timeout 10m {{packages}} | tee "heaven/tests/test-race-{{now}}.out"
+
+# Race-check the shell runners. Shared output throttles and shared worker
+# state are driven from several goroutines here, and test-race's ./court/
+# default never enters this package. Scoped to the host wrapper and progress
+# streaming: the podman mock server has pre-existing net/http races of its
+# own (present before e1112) that would drown this signal.
+test-race-runners:
+    #!/usr/bin/env bash
+    set -o pipefail
+    go test -race -parallel 1 -tags containers_image_openpgp -timeout 10m \
+        -run 'TestProgress|TestHostRunner' ./internal/runners/ \
+        | tee "heaven/tests/test-race-runners-{{now}}.out"
 
 # Run performance benchmarks and guardrail tests
 test-performance:
