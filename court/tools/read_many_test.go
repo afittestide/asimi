@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestReadManyFilesTool_RelativePatternWithProjectRoot(t *testing.T) {
@@ -139,5 +140,31 @@ func TestReadManyFilesTool_WorktreeContext(t *testing.T) {
 	}
 	if tool.ProjectRoot != mainRoot {
 		t.Errorf("registered ProjectRoot mutated: %q", tool.ProjectRoot)
+	}
+}
+
+func TestReadManyFilesTool_SanitizesInvalidUTF8(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "bad.bin"), []byte("x\xff\xfey"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	valid := "│ ─ → 中書令 🏛"
+	if err := os.WriteFile(filepath.Join(tmpDir, "valid.txt"), []byte(valid), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tool := ReadManyFilesTool{ProjectRoot: tmpDir}
+	result, err := tool.Call(context.Background(), `{"paths": ["*"]}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !utf8.ValidString(result) {
+		t.Errorf("result is not valid UTF-8: %q", result)
+	}
+	if !strings.Contains(result, "\uFFFD") {
+		t.Errorf("expected U+FFFD replacement in %q", result)
+	}
+	if !strings.Contains(result, valid) {
+		t.Errorf("valid non-ASCII mutated, want substring %q in %q", valid, result)
 	}
 }

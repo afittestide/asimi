@@ -82,7 +82,12 @@ func (s *SessionStore) SaveSession(session *SessionData, host, org, project, bra
 		return fmt.Errorf("failed to save session: %w", err)
 	}
 
-	// Serialize messages to JSON (json.RawMessage.Marshal returns itself)
+	// Serialize messages to JSON. Marshalling a json.RawMessage only returns
+	// its own bytes (compacted): it validates JSON syntax, not UTF-8, so
+	// invalid bytes pass through here verbatim. The coercion to U+FFFD happens
+	// in the per-message json.Marshal(msgData) below — that re-marshal is the
+	// storage layer's incidental Marshaling Firewall and must not be collapsed
+	// into a raw write.
 	messagesJSON, err := json.Marshal(session.Messages)
 	if err != nil {
 		return fmt.Errorf("failed to marshal messages: %w", err)

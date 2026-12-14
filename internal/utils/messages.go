@@ -95,6 +95,17 @@ func (b *MsgBlockBuilder) String() string {
 	return result.String()
 }
 
+// SanitizeUTF8 replaces each run of invalid UTF-8 bytes in s with U+FFFD so
+// the result is always valid UTF-8. Providers (Bedrock in particular) reject
+// request bodies carrying invalid UTF-8 with a 400, and the JSON marshaler
+// they use (sonic's sortedAPI, built without ValidateString) will not repair
+// it for us. Replacement is lossy but preserves layout and surrounding text,
+// and valid multi-byte text (CJK, box drawing, emoji) passes through
+// byte-for-byte untouched.
+func SanitizeUTF8(s string) string {
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
 // TruncateMiddle truncates a string by keeping the beginning and end portions
 // and replacing the middle with an ellipsis. The maxWidth parameter specifies
 // the maximum total width of the result. The beginning portion takes 1/3 of

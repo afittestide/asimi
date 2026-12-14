@@ -3,6 +3,7 @@ package utils
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestMsgBlockBuilder_NewMsgBlockBuilder(t *testing.T) {
@@ -169,5 +170,52 @@ func TestTreePrefixConstants(t *testing.T) {
 	}
 	if TreeFinalPrefix == TreeMidPrefix {
 		t.Error("TreeFinalPrefix and TreeMidPrefix should be different")
+	}
+}
+
+// TestSanitizeUTF8 pins the contract Bedrock imposes on every tool result:
+// the output is always valid UTF-8, invalid runs collapse to a single U+FFFD
+// (per-run, per the Ruler's ruling), and valid multi-byte text survives
+// byte-for-byte.
+func TestSanitizeUTF8(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", ""},
+		{"ascii untouched", "plain text", "plain text"},
+		{"valid multi-byte untouched", "─ → 中書令 🏛", "─ → 中書令 🏛"},
+		{"single invalid byte", "a\xffb", "a\uFFFDb"},
+		{"invalid run collapses to one replacement", "a\xff\xfe\xfdb", "a\uFFFDb"},
+		{"truncated multi-byte sequence", "ok\xe4\xb8", "ok\uFFFD"},
+		{"lone invalid byte", "\xff", "\uFFFD"},
+		{"boundaries preserved around a newline", "a\xff\nb", "a\uFFFD\nb"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeUTF8(tc.in)
+			if !utf8.ValidString(got) {
+				t.Fatalf("SanitizeUTF8(%q) = %q is not valid UTF-8", tc.in, got)
+			}
+			if got != tc.want {
+				t.Errorf("SanitizeUTF8(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSanitizeUTF8_ValidInputIsByteIdentical guards the cost of the fix: no
+// valid string is ever rewritten, so the repair cannot silently corrupt CJK,
+// box-drawing or emoji output that the court reads every day.
+func TestSanitizeUTF8_ValidInputIsByteIdentical(t *testing.T) {
+	for _, s := range []string{"", "ascii", "─ → 中書令 🏛", "日本語のテキスト", "émoji 🏛 ✓"} {
+		if !utf8.ValidString(s) {
+			t.Fatalf("test setup: fixture %q must be valid", s)
+		}
+		if got := SanitizeUTF8(s); got != s {
+			t.Errorf("valid string mutated: got %q, want %q", got, s)
+		}
 	}
 }

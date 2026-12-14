@@ -24,6 +24,7 @@ import (
 	internalconfig "github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/internal/runners"
+	"github.com/afittestide/asimi/internal/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -2639,7 +2640,7 @@ func (s *Session) executeToolCall(ctx context.Context, tool Tool, toolCallID, to
 	if callErr != nil {
 		return schemas.ChatMessage{
 			Role:            schemas.ChatMessageRoleTool,
-			Content:         textContent(fmt.Sprintf("Error: %v", callErr)),
+			Content:         textContent(utils.SanitizeUTF8(fmt.Sprintf("Error: %v", callErr))),
 			ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: strPtr(toolCallID)},
 		}
 	}
@@ -2649,13 +2650,21 @@ func (s *Session) executeToolCall(ctx context.Context, tool Tool, toolCallID, to
 	if s.config != nil && s.config.MaxToolOutput > 0 {
 		maxOutput = s.config.MaxToolOutput
 	}
-	out = TruncateOutput(out, maxOutput)
+	out = finalizeToolOutput(out, maxOutput)
 
 	return schemas.ChatMessage{
 		Role:            schemas.ChatMessageRoleTool,
 		Content:         textContent(out),
 		ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: strPtr(toolCallID)},
 	}
+}
+
+// finalizeToolOutput is the single boundary where raw tool bytes become a
+// message sent to the provider. Sanitizing must come before the length
+// decision: replacement runs may be wider than the invalid bytes they replace,
+// so a later size cap has to see the sanitized string.
+func finalizeToolOutput(out string, maxOutput int) string {
+	return TruncateOutput(utils.SanitizeUTF8(out), maxOutput)
 }
 
 // processToolCalls handles executing tool calls and building response messages.
