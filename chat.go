@@ -29,15 +29,16 @@ func (c *ChatComponent) FlushDirty() {
 }
 
 const (
-	MessageTypeSystem    MessageType = iota // System messages (tool calls, status, etc.)
-	MessageTypeUser                         // User input
-	MessageTypeAI                           // AI response (streaming, not finalized)
-	MessageTypeAISuccess                    // AI response completed successfully
-	MessageTypeAIFailure                    // AI response completed with failure
-	MessageTypeThinking                     // AI thinking/reasoning content
-	MessageTypeShell                        // Shell command input/output
-	MessageTypeGreeting                     // Welcome/onboarding messages
-	MessageTypeMarkdown                     // expression/step replies rendered through the shared markdown path
+	MessageTypeSystem      MessageType = iota // System messages (tool calls, status, etc.)
+	MessageTypeUser                           // User input
+	MessageTypeAI                             // AI response (streaming, not finalized)
+	MessageTypeAISuccess                      // AI response completed successfully
+	MessageTypeAIFailure                      // AI response completed with failure
+	MessageTypeThinking                       // AI thinking/reasoning content
+	MessageTypeShell                          // The `$ command` prompt line
+	MessageTypeShellOutput                    // Streamed output of a running shell command
+	MessageTypeGreeting                       // Welcome/onboarding messages
+	MessageTypeMarkdown                       // expression/step replies rendered through the shared markdown path
 )
 
 // ChatMessage represents a single message with its indent level
@@ -109,6 +110,15 @@ type ChatComponent struct {
 	// Debounced rendering: content mutations set contentDirty=true. The
 	// TUI's chatRenderTickMsg handler flushes dirty chats via UpdateContent.
 	contentDirty bool
+
+	// Live streamed-output block for the one foreground `:!` command: the
+	// index into Messages holding its output, the command it belongs to, and
+	// whether such a block exists. Progress chunks append here (rendered as
+	// output lines, never glued to the `$ command` line), and the result
+	// replaces the block with the authoritative capture so bytes never double.
+	shellStreamIdx int    // valid only when hasShellStream
+	shellStreamCmd string // command the live block belongs to
+	hasShellStream bool
 }
 
 const (
@@ -682,10 +692,42 @@ func (c *ChatComponent) AddShellCommandInput(command string) {
 	*/
 }
 
+// AppendShellProgress appends a live output chunk for a running shell command
+// so the ruler sees progress instead of silent waiting. Output goes into its
+// own MessageTypeShellOutput block — never glued onto the `$ command` line —
+// and successive chunks of the same command share one block.
+func (c *ChatComponent) AppendShellProgress(command, chunk string) {
+	if chunk == "" {
+		return
+	}
+	if c.hasShellStream && c.shellStreamIdx >= 0 && c.shellStreamIdx < len(c.Messages) {
+		if m := &c.Messages[c.shellStreamIdx]; m.Type == MessageTypeShellOutput && c.shellStreamCmd == command {
+			m.Content += chunk
+			c.UpdateContent()
+			return
+		}
+	}
+	c.Messages = append(c.Messages, ChatMessage{
+		Content: chunk,
+		Indent:  c.Indent,
+		Type:    MessageTypeShellOutput,
+	})
+	c.shellStreamIdx = len(c.Messages) - 1
+	c.shellStreamCmd = command
+	c.hasShellStream = true
+	c.UpdateContent()
+}
+
 // AddShellCommandResult formats and displays the result of an inline shell command
 func (c *ChatComponent) AddShellCommandResult(msg shellCommandResultMsg) {
 	c.AddToRawHistory("SHELL_RESULT", fmt.Sprintf("Command: %s\nExit Code: %s\nOutput: %s\n",
 		msg.command, msg.exitCode, msg.output))
+
+	// A live-progress block for this command already showed (part of) its
+	// output. The authoritative capture below supersedes it, so drop the live
+	// block first: the ruler sees the output once, never glued and never
+	// doubled. A block for a different command is left untouched.
+	c.dropShellStream(msg.command)
 
 	if msg.err != nil {
 		c.AddMessage(renderShellLines([]string{fmt.Sprintf("bash: Error executing command: %v", msg.err)}))
@@ -706,6 +748,25 @@ func (c *ChatComponent) AddShellCommandResult(msg shellCommandResultMsg) {
 	}
 
 	c.AddMessage(renderShellLines(lines))
+}
+
+// dropShellStream removes the live-output block belonging to command, if one
+// exists, and clears the tracking. It reports whether a block was removed.
+func (c *ChatComponent) dropShellStream(command string) bool {
+	if !c.hasShellStream {
+		return false
+	}
+	idx := c.shellStreamIdx
+	removed := false
+	if c.shellStreamCmd == command && idx >= 0 && idx < len(c.Messages) &&
+		c.Messages[idx].Type == MessageTypeShellOutput {
+		c.Messages = append(c.Messages[:idx], c.Messages[idx+1:]...)
+		removed = true
+	}
+	c.hasShellStream = false
+	c.shellStreamCmd = ""
+	c.shellStreamIdx = 0
+	return removed
 }
 
 func splitShellLines(text string) []string {
@@ -947,6 +1008,11 @@ func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType,
 		messageStyle := lipgloss.NewStyle().
 			Foreground(globalTheme.PromptBorder)
 		return messageStyle.Render(fmt.Sprintf("$ %s", message))
+
+	case MessageTypeShellOutput:
+		// Streamed output of a running shell command: indented output lines
+		// under the `$ command` prompt, never glued onto it.
+		return renderShellLines(splitShellLines(message))
 
 	case MessageTypeThinking:
 		// Thinking/reasoning content styling

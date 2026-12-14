@@ -89,6 +89,14 @@ type SandboxUnhealthyMsg struct {
 	ContainerName string `msgpack:"container_name,omitempty"`
 }
 
+// Live-output notification for a running shell command. Emitted through
+// the runner message channel so the TUI can show command progress instead
+// of silently waiting.
+type CommandProgressMsg struct {
+	Command string `msgpack:"command"`
+	Chunk   string `msgpack:"chunk"`
+}
+
 // CommandDeniedError is returned when a user denies a host command approval request
 type CommandDeniedError struct {
 	Command string

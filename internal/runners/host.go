@@ -3,11 +3,14 @@ package runners
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +25,16 @@ const (
 	// DefaultApprovalTimeout bounds how long a host command waits for a
 	// user approval decision before failing.
 	DefaultApprovalTimeout = 2 * time.Minute
+	// killGrace bounds the wait for a TERM'd child to exit before it is
+	// killed outright.
+	killGrace = 2 * time.Second
+	// progressInterval coalesces live-output notifications so a chatty
+	// command cannot flood the UI.
+	progressInterval = 500 * time.Millisecond
+	// waitDelayNote is appended to the output when WaitDelay force-closed
+	// inherited output descriptors: the capture may be incomplete, and the
+	// agent must not mistake it for the command's whole result.
+	waitDelayNote = "\n[note: inherited output descriptors were closed after the pipe-drain grace period; output may be truncated]"
 )
 
 // HostRunner runs commands directly on the host system
@@ -61,6 +74,19 @@ func (r *HostRunner) SetMessageChannel(msgChan chan<- Msg) {
 	r.msgChan = msgChan
 }
 
+// channelProgress returns a callback forwarding command output to the
+// runner's message channel as CommandProgressMsg values, so an agent-side
+// host command streams to the TUI like a sandboxed one. Delivery never
+// blocks the command: a full channel drops the chunk.
+func (r *HostRunner) channelProgress(command string) ProgressFunc {
+	return func(chunk string) {
+		select {
+		case r.msgChan <- CommandProgressMsg{Command: command, Chunk: chunk}:
+		default:
+		}
+	}
+}
+
 // SetRepoInfo re-targets the runner at a different working root (e.g. the
 // edict's worktree) so host shell commands execute inside the worktree.
 // cacheRoot stays anchored on the main project root so GOCACHE remains shared.
@@ -97,6 +123,19 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 	runCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
+	// Report the bound that actually fires, exactly as PodmanRunner does:
+	// when the caller hands down a shorter deadline, that is the tool's cap,
+	// and naming r.timeout would misstate a 500ms cap as the 10m default.
+	// Two runners with one job must not disagree about the answer they give
+	// the agent, so the classification below uses effectiveTimeout, not
+	// r.timeout.
+	effectiveTimeout := r.timeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 && remaining < effectiveTimeout {
+			effectiveTimeout = remaining
+		}
+	}
+
 	// Retarget the effective working root before building the child env:
 	// the working directory is the (possibly worktree) root, but GOCACHE is
 	// pinned to the main project root so all worktrees share one cache.
@@ -111,6 +150,42 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 	} else {
 		cmd = exec.CommandContext(runCtx, "bash", "-c", input.Command)
 	}
+	// TERM -> KILL escalation and a hard reap deadline: a hung child must
+	// never outlive its timeout (issue #170). WaitDelay bounds both the
+	// kill wait and the pipe drain — a backgrounded child holding the
+	// pipes cannot stall the tool call past the deadline either.
+	//
+	// Cancelling signals the direct child and its descendants by explicit
+	// PID. A process group is never signalled: an agent wrapper may share
+	// the daemon's PGID, so `kill -- -PGID` would kill the Court.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		// Snapshot the tree before signalling: once the direct child dies
+		// its children are reparented and become unfindable. Empty on
+		// Windows, where a recycled PID cannot be verified safe to signal.
+		descendants := descendantPIDs(cmd.Process.Pid)
+		if err := terminate(cmd.Process); err != nil {
+			// Already dead or gone: not ours to report.
+			return os.ErrProcessDone
+		}
+		for _, pid := range descendants {
+			signalPID(pid)
+		}
+		go func() {
+			<-time.After(killGrace)
+			_ = cmd.Process.Kill()
+			for _, pid := range descendants {
+				if processAlive(pid) {
+					killPID(pid)
+				}
+			}
+		}()
+		return nil
+	}
+	cmd.WaitDelay = killGrace
+
 	// Children must never emit interactive credential prompts; see
 	// NonInteractiveGitEnv for why. GOCACHE is pinned to the project root so
 	// every edict worktree reuses one shared build cache (see GoCacheEnv);
@@ -120,14 +195,24 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 	cmd.Env = append(cmd.Env, GoCacheEnv(goCacheRoot)...)
 
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// Live progress: tee both capture pipes through one throttle (nil-safe,
+	// and safe to share: os/exec copies each stream in its own goroutine)
+	// so the ruler sees a command's progress instead of silent waiting. The
+	// bound message channel is the transport; no channel means no streaming.
+	var progress ProgressFunc
+	if r.msgChan != nil {
+		progress = r.channelProgress(input.Command)
+	}
+	throttle := newProgressThrottle(progress, progressInterval)
+	cmd.Stdout = newTeeWriter(&stdout, throttle)
+	cmd.Stderr = newTeeWriter(&stderr, throttle)
 
 	if projectRoot != "" {
 		cmd.Dir = projectRoot
 	}
 
 	runErr := cmd.Run()
+	throttle.Flush()
 	output.Output = stdout.String() + "\n" + stderr.String()
 
 	if runErr != nil {
@@ -135,14 +220,35 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 		// timeout message and can adapt (exit code 124, like timeout(1)).
 		if runCtx.Err() == context.DeadlineExceeded {
 			slog.Warn("host command timed out",
-				"command", input.Command, "timeout", r.timeout)
-			output.Output = fmt.Sprintf("Command timed out after %v", r.timeout)
+				"command", input.Command, "timeout", effectiveTimeout)
+			// Append, never replace: the partial capture is exactly the
+			// diagnostic a hung pipeline's `... | tail -80` was for.
+			note := fmt.Sprintf("Command timed out after %v", effectiveTimeout)
+			if strings.TrimSpace(output.Output) != "" {
+				output.Output += note
+			} else {
+				output.Output = note
+			}
 			output.ExitCode = "124"
 			return output, nil
 		}
 		if ctx.Err() != nil {
-			output.ExitCode = "-1"
+			// Same contract as the podman runner: a cancellation is 130
+			// (SIGINT), so the agent sees one answer per keystroke.
+			output.Output = "Command cancelled"
+			output.ExitCode = "130"
 			return output, ctx.Err()
+		}
+		// The child exited on its own; only its inherited output
+		// descriptors outlived it, and WaitDelay closed them. The child's
+		// own status is the answer — never -1, never 124 — with a note
+		// that the capture may be truncated. This must be classified
+		// before the *exec.ExitError branch, which reports a child that
+		// actually failed.
+		if errors.Is(runErr, exec.ErrWaitDelay) && cmd.ProcessState != nil {
+			output.Output += waitDelayNote
+			output.ExitCode = fmt.Sprintf("%d", cmd.ProcessState.ExitCode())
+			return output, nil
 		}
 		if exitErr, ok := runErr.(*exec.ExitError); ok {
 			output.ExitCode = fmt.Sprintf("%d", exitErr.ExitCode())
@@ -225,4 +331,25 @@ func (r *HostRunner) requestApproval(ctx context.Context, command string) (bool,
 			"command", command, "timeout", r.approvalTimeout)
 		return false, fmt.Errorf("approval timed out after %v for command: %s", r.approvalTimeout, command)
 	}
+}
+
+// teeWriter copies every write to a primary writer and appends the text to
+// a progress throttle. The throttle is nil-safe: a nil receiver ignores
+// writes, so callers never branch on whether progress is installed. One
+// throttle is shared by the stdout and stderr writers, which os/exec drives
+// from two goroutines — progressThrottle serializes its own state.
+type teeWriter struct {
+	primary  io.Writer
+	throttle *progressThrottle
+}
+
+func newTeeWriter(primary io.Writer, throttle *progressThrottle) *teeWriter {
+	return &teeWriter{primary: primary, throttle: throttle}
+}
+
+func (w *teeWriter) Write(p []byte) (int, error) {
+	if w.throttle != nil {
+		w.throttle.Add(string(p))
+	}
+	return w.primary.Write(p)
 }
