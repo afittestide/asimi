@@ -281,22 +281,16 @@ github.com/aymanbagabas/go-udiff/lcs
 ## explicit
 github.com/aymerick/douceur/css
 github.com/aymerick/douceur/parser
-# github.com/bahlo/generic-list-go v0.2.0
-## explicit; go 1.18
-github.com/bahlo/generic-list-go
 # github.com/blang/semver v3.5.1+incompatible
 ## explicit
 github.com/blang/semver
 # github.com/blang/semver/v4 v4.0.0
 ## explicit; go 1.14
 github.com/blang/semver/v4
-# github.com/buger/jsonparser v1.1.2
-## explicit; go 1.13
-github.com/buger/jsonparser
 # github.com/bytedance/gopkg v0.1.3
 ## explicit; go 1.18
 github.com/bytedance/gopkg/lang/dirtmake
-# github.com/bytedance/sonic v1.15.1
+# github.com/bytedance/sonic v1.15.3-0.20260730064818-2a36d6da63e2
 ## explicit; go 1.18
 github.com/bytedance/sonic
 github.com/bytedance/sonic/ast
@@ -331,13 +325,23 @@ github.com/bytedance/sonic/internal/utils
 github.com/bytedance/sonic/option
 github.com/bytedance/sonic/unquote
 github.com/bytedance/sonic/utf8
-# github.com/bytedance/sonic/loader v0.5.1
+# github.com/bytedance/sonic/loader v0.5.2
 ## explicit; go 1.16
 github.com/bytedance/sonic/loader
 github.com/bytedance/sonic/loader/internal/abi
 github.com/bytedance/sonic/loader/internal/iasm/expr
 github.com/bytedance/sonic/loader/internal/iasm/x86_64
 github.com/bytedance/sonic/loader/internal/rt
+# github.com/canonical/starlark v0.0.0-20260428155828-9a81051fac39
+## explicit; go 1.18
+github.com/canonical/starlark/internal/compile
+github.com/canonical/starlark/internal/spell
+github.com/canonical/starlark/lib/json
+github.com/canonical/starlark/lib/math
+github.com/canonical/starlark/resolve
+github.com/canonical/starlark/starlark
+github.com/canonical/starlark/starlarkstruct
+github.com/canonical/starlark/syntax
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
@@ -516,10 +520,15 @@ github.com/disiqueira/gotree/v3
 # github.com/distribution/reference v0.6.0
 ## explicit; go 1.20
 github.com/distribution/reference
-# github.com/dlclark/regexp2 v1.11.0
+# github.com/dlclark/regexp2 v1.11.4
 ## explicit; go 1.13
 github.com/dlclark/regexp2
 github.com/dlclark/regexp2/syntax
+# github.com/dlclark/regexp2/v2 v2.5.1
+## explicit; go 1.25
+github.com/dlclark/regexp2/v2
+github.com/dlclark/regexp2/v2/helpers
+github.com/dlclark/regexp2/v2/syntax
 # github.com/docker/distribution v2.8.3+incompatible
 ## explicit
 github.com/docker/distribution/registry/api/errcode
@@ -549,6 +558,9 @@ github.com/emirpasic/gods/utils
 # github.com/erikgeiser/coninput v0.0.0-20211004153227-1c3628e74d0f
 ## explicit; go 1.16
 github.com/erikgeiser/coninput
+# github.com/fasthttp/websocket v1.5.12
+## explicit; go 1.21
+github.com/fasthttp/websocket
 # github.com/felixge/httpsnoop v1.0.4
 ## explicit; go 1.13
 github.com/felixge/httpsnoop
@@ -655,6 +667,9 @@ github.com/google/go-containerregistry/pkg/v1/types
 # github.com/google/go-intervals v0.0.2
 ## explicit; go 1.12
 github.com/google/go-intervals/intervalset
+# github.com/google/jsonschema-go v0.4.3
+## explicit; go 1.23.0
+github.com/google/jsonschema-go/jsonschema
 # github.com/google/uuid v1.6.0
 ## explicit
 github.com/google/uuid
@@ -685,9 +700,6 @@ github.com/hashicorp/golang-lru/simplelru
 # github.com/inconshreveable/mousetrap v1.1.0
 ## explicit; go 1.18
 github.com/inconshreveable/mousetrap
-# github.com/invopop/jsonschema v0.13.0
-## explicit; go 1.18
-github.com/invopop/jsonschema
 # github.com/jbenet/go-context v0.0.0-20150711004518-d14ea06fba99
 ## explicit
 github.com/jbenet/go-context/io
@@ -748,27 +760,23 @@ github.com/kylelemons/godebug/pretty
 # github.com/lucasb-eyer/go-colorful v1.2.0
 ## explicit; go 1.12
 github.com/lucasb-eyer/go-colorful
-# github.com/mailru/easyjson v0.9.1
-## explicit; go 1.20
-github.com/mailru/easyjson/buffer
-github.com/mailru/easyjson/jwriter
 # github.com/manifoldco/promptui v0.9.0
 ## explicit; go 1.12
 github.com/manifoldco/promptui
 github.com/manifoldco/promptui/list
 github.com/manifoldco/promptui/screenbuf
-# github.com/mark3labs/mcp-go v0.43.2
-## explicit; go 1.23.0
+# github.com/mark3labs/mcp-go v1.5.0 => github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289
+## explicit; go 1.25.5
 github.com/mark3labs/mcp-go/client
 github.com/mark3labs/mcp-go/client/transport
 github.com/mark3labs/mcp-go/mcp
 github.com/mark3labs/mcp-go/server
-github.com/mark3labs/mcp-go/util
+github.com/mark3labs/mcp-go/tracing
 # github.com/mattn/go-colorable v0.1.14
 ## explicit; go 1.18
 github.com/mattn/go-colorable
-# github.com/mattn/go-isatty v0.0.20
-## explicit; go 1.15
+# github.com/mattn/go-isatty v0.0.24
+## explicit; go 1.20
 github.com/mattn/go-isatty
 # github.com/mattn/go-localereader v0.0.1
 ## explicit
@@ -779,9 +787,10 @@ github.com/mattn/go-runewidth
 # github.com/mattn/go-sqlite3 v1.14.49
 ## explicit; go 1.21
 github.com/mattn/go-sqlite3
-# github.com/maximhq/bifrost/core v1.5.17
-## explicit; go 1.26.4
+# github.com/maximhq/bifrost/core v1.20.0
+## explicit; go 1.27.4
 github.com/maximhq/bifrost/core
+github.com/maximhq/bifrost/core/internal/mcpvouch
 github.com/maximhq/bifrost/core/keyselectors
 github.com/maximhq/bifrost/core/mcp
 github.com/maximhq/bifrost/core/mcp/codemode/starlark
@@ -790,29 +799,50 @@ github.com/maximhq/bifrost/core/mcp/utils
 github.com/maximhq/bifrost/core/network
 github.com/maximhq/bifrost/core/providers/anthropic
 github.com/maximhq/bifrost/core/providers/azure
+github.com/maximhq/bifrost/core/providers/baseten
 github.com/maximhq/bifrost/core/providers/bedrock
+github.com/maximhq/bifrost/core/providers/bedrockmantle
+github.com/maximhq/bifrost/core/providers/byteplus
 github.com/maximhq/bifrost/core/providers/cerebras
+github.com/maximhq/bifrost/core/providers/cloudflare
 github.com/maximhq/bifrost/core/providers/cohere
+github.com/maximhq/bifrost/core/providers/databricks
+github.com/maximhq/bifrost/core/providers/deepseek
 github.com/maximhq/bifrost/core/providers/elevenlabs
 github.com/maximhq/bifrost/core/providers/fireworks
 github.com/maximhq/bifrost/core/providers/gemini
+github.com/maximhq/bifrost/core/providers/githubcopilot
 github.com/maximhq/bifrost/core/providers/groq
 github.com/maximhq/bifrost/core/providers/huggingface
+github.com/maximhq/bifrost/core/providers/kimchi
+github.com/maximhq/bifrost/core/providers/machgen
+github.com/maximhq/bifrost/core/providers/minimax
 github.com/maximhq/bifrost/core/providers/mistral
 github.com/maximhq/bifrost/core/providers/nebius
 github.com/maximhq/bifrost/core/providers/ollama
 github.com/maximhq/bifrost/core/providers/openai
+github.com/maximhq/bifrost/core/providers/opencode
 github.com/maximhq/bifrost/core/providers/openrouter
 github.com/maximhq/bifrost/core/providers/parasail
 github.com/maximhq/bifrost/core/providers/perplexity
 github.com/maximhq/bifrost/core/providers/replicate
+github.com/maximhq/bifrost/core/providers/runware
 github.com/maximhq/bifrost/core/providers/runway
+github.com/maximhq/bifrost/core/providers/sagemaker
+github.com/maximhq/bifrost/core/providers/sarvam
 github.com/maximhq/bifrost/core/providers/sgl
+github.com/maximhq/bifrost/core/providers/soniox
+github.com/maximhq/bifrost/core/providers/typesafe
 github.com/maximhq/bifrost/core/providers/utils
+github.com/maximhq/bifrost/core/providers/utils/awsauth
+github.com/maximhq/bifrost/core/providers/utils/tokencache
 github.com/maximhq/bifrost/core/providers/vertex
 github.com/maximhq/bifrost/core/providers/vllm
+github.com/maximhq/bifrost/core/providers/wafer
 github.com/maximhq/bifrost/core/providers/xai
 github.com/maximhq/bifrost/core/schemas
+github.com/maximhq/bifrost/core/streamusage
+github.com/maximhq/bifrost/core/toolsearch
 # github.com/microcosm-cc/bluemonday v1.0.27
 ## explicit; go 1.19
 github.com/microcosm-cc/bluemonday
@@ -902,6 +932,11 @@ github.com/modern-go/concurrent
 # github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee
 ## explicit; go 1.12
 github.com/modern-go/reflect2
+# github.com/molecule-man/go-brrr v1.0.1
+## explicit; go 1.22.0
+github.com/molecule-man/go-brrr
+github.com/molecule-man/go-brrr/internal/core
+github.com/molecule-man/go-brrr/internal/encoder
 # github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6
 ## explicit; go 1.17
 github.com/muesli/ansi
@@ -1006,6 +1041,13 @@ github.com/rs/zerolog
 github.com/rs/zerolog/internal/cbor
 github.com/rs/zerolog/internal/json
 github.com/rs/zerolog/log
+# github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
+## explicit; go 1.21
+github.com/santhosh-tekuri/jsonschema/v6
+github.com/santhosh-tekuri/jsonschema/v6/kind
+# github.com/savsgio/gotils v0.0.0-20250408102913-196191ec6287
+## explicit; go 1.20
+github.com/savsgio/gotils/strconv
 # github.com/secure-systems-lab/go-securesystemslib v0.11.0
 ## explicit; go 1.25.0
 github.com/secure-systems-lab/go-securesystemslib/encrypted
@@ -1066,12 +1108,16 @@ github.com/tidwall/gjson
 # github.com/tidwall/match v1.1.1
 ## explicit; go 1.15
 github.com/tidwall/match
-# github.com/tidwall/pretty v1.2.0
+# github.com/tidwall/pretty v1.2.1
 ## explicit; go 1.16
 github.com/tidwall/pretty
 # github.com/tidwall/sjson v1.2.5
 ## explicit; go 1.14
 github.com/tidwall/sjson
+# github.com/tiktoken-go/tokenizer v0.10.0
+## explicit; go 1.26
+github.com/tiktoken-go/tokenizer
+github.com/tiktoken-go/tokenizer/codec
 # github.com/twitchyliquid64/golang-asm v0.15.1
 ## explicit; go 1.13
 github.com/twitchyliquid64/golang-asm/asm/arch
@@ -1100,10 +1146,9 @@ github.com/ulikunitz/xz/lzma
 # github.com/valyala/bytebufferpool v1.0.0
 ## explicit
 github.com/valyala/bytebufferpool
-# github.com/valyala/fasthttp v1.71.0
-## explicit; go 1.24.0
+# github.com/valyala/fasthttp v1.74.0
+## explicit; go 1.25.0
 github.com/valyala/fasthttp
-github.com/valyala/fasthttp/fasthttpproxy
 github.com/valyala/fasthttp/fasthttputil
 github.com/valyala/fasthttp/stackless
 # github.com/vbatts/tar-split v0.12.3
@@ -1135,9 +1180,6 @@ github.com/vmihailenco/msgpack/v5/msgpcode
 github.com/vmihailenco/tagparser/v2
 github.com/vmihailenco/tagparser/v2/internal
 github.com/vmihailenco/tagparser/v2/internal/parser
-# github.com/wk8/go-ordered-map/v2 v2.1.8
-## explicit; go 1.18
-github.com/wk8/go-ordered-map/v2
 # github.com/xanzy/ssh-agent v0.3.3
 ## explicit; go 1.16
 github.com/xanzy/ssh-agent
@@ -1410,14 +1452,6 @@ go.podman.io/storage/pkg/tarlog
 go.podman.io/storage/pkg/truncindex
 go.podman.io/storage/pkg/unshare
 go.podman.io/storage/types
-# go.starlark.net v0.0.0-20260102030733-3fee463870c9
-## explicit; go 1.19
-go.starlark.net/internal/compile
-go.starlark.net/internal/spell
-go.starlark.net/resolve
-go.starlark.net/starlark
-go.starlark.net/starlarkstruct
-go.starlark.net/syntax
 # go.uber.org/dig v1.19.0
 ## explicit; go 1.20
 go.uber.org/dig
@@ -1457,7 +1491,7 @@ go.yaml.in/yaml/v3
 # golang.org/x/arch v0.23.0
 ## explicit; go 1.24.0
 golang.org/x/arch/x86/x86asm
-# golang.org/x/crypto v0.57.0
+# golang.org/x/crypto v0.58.1-0.20261009181718-2f1f834330b2
 ## explicit; go 1.26.0
 golang.org/x/crypto/argon2
 golang.org/x/crypto/blake2b
@@ -1484,7 +1518,7 @@ golang.org/x/crypto/ssh/knownhosts
 # golang.org/x/exp v0.0.0-20260603202125-055de637280b
 ## explicit; go 1.25.0
 golang.org/x/exp/constraints
-# golang.org/x/net v0.60.0
+# golang.org/x/net v0.62.0
 ## explicit; go 1.26.0
 golang.org/x/net/context
 golang.org/x/net/html
@@ -1504,6 +1538,7 @@ golang.org/x/net/trace
 ## explicit; go 1.25.0
 golang.org/x/oauth2
 golang.org/x/oauth2/authhandler
+golang.org/x/oauth2/clientcredentials
 golang.org/x/oauth2/google
 golang.org/x/oauth2/google/externalaccount
 golang.org/x/oauth2/google/internal/externalaccountauthorizeduser
@@ -1512,11 +1547,11 @@ golang.org/x/oauth2/google/internal/stsexchange
 golang.org/x/oauth2/internal
 golang.org/x/oauth2/jws
 golang.org/x/oauth2/jwt
-# golang.org/x/sync v0.23.0
+# golang.org/x/sync v0.24.0
 ## explicit; go 1.26.0
 golang.org/x/sync/errgroup
 golang.org/x/sync/semaphore
-# golang.org/x/sys v0.48.0
+# golang.org/x/sys v0.49.0
 ## explicit; go 1.26.0
 golang.org/x/sys/cpu
 golang.org/x/sys/execabs
@@ -1524,27 +1559,34 @@ golang.org/x/sys/plan9
 golang.org/x/sys/unix
 golang.org/x/sys/windows
 golang.org/x/sys/windows/registry
-# golang.org/x/term v0.46.0
+# golang.org/x/term v0.47.0
 ## explicit; go 1.26.0
 golang.org/x/term
-# golang.org/x/text v0.42.0
+# golang.org/x/text v0.43.0
 ## explicit; go 1.26.0
 golang.org/x/text/cases
+golang.org/x/text/feature/plural
 golang.org/x/text/internal
+golang.org/x/text/internal/catmsg
+golang.org/x/text/internal/format
 golang.org/x/text/internal/language
 golang.org/x/text/internal/language/compact
+golang.org/x/text/internal/number
+golang.org/x/text/internal/stringset
 golang.org/x/text/internal/tag
 golang.org/x/text/language
+golang.org/x/text/message
+golang.org/x/text/message/catalog
 golang.org/x/text/secure/bidirule
 golang.org/x/text/transform
 golang.org/x/text/unicode/bidi
 golang.org/x/text/unicode/norm
-# google.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa
-## explicit; go 1.25.0
+# google.golang.org/genproto/googleapis/api v0.0.0-20260928230214-8a89bd6388cc
+## explicit; go 1.26.0
 google.golang.org/genproto/googleapis/api
 google.golang.org/genproto/googleapis/api/annotations
-# google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa
-## explicit; go 1.25.0
+# google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc
+## explicit; go 1.26.0
 google.golang.org/genproto/googleapis/rpc/status
 # google.golang.org/grpc v1.83.2
 ## explicit; go 1.25.0
@@ -1612,7 +1654,7 @@ google.golang.org/grpc/serviceconfig
 google.golang.org/grpc/stats
 google.golang.org/grpc/status
 google.golang.org/grpc/tap
-# google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af
+# google.golang.org/protobuf v1.36.12
 ## explicit; go 1.23
 google.golang.org/protobuf/encoding/protojson
 google.golang.org/protobuf/encoding/prototext
@@ -1718,3 +1760,4 @@ sigs.k8s.io/yaml
 # tags.cncf.io/container-device-interface v1.1.0
 ## explicit; go 1.21
 tags.cncf.io/container-device-interface/pkg/parser
+# github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289

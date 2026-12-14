@@ -3982,9 +3982,9 @@ func TestSession_UsagePlumbing_SurfacesCacheCostReasoning(t *testing.T) {
 	cacheWrite := 10
 	reasoning := 5
 	cost := &schemas.BifrostCost{
-		InputTokensCost:  0.00001,
-		OutputTokensCost: 0.00002,
-		TotalCost:        0.00003,
+		InputCost:  0.00001,
+		OutputCost: 0.00002,
+		TotalCost:  0.00003,
 	}
 	mockLLM := mocks.NewLLMProviderWithChunks([]mocks.StreamingChunk{
 		{Content: "hello", FinishReason: "stop", Usage: &schemas.BifrostLLMUsage{
@@ -4024,6 +4024,67 @@ func TestSession_UsagePlumbing_SurfacesCacheCostReasoning(t *testing.T) {
 	assert.InDelta(t, 0.00001, rec.lastTurnEnded.Usage.Cost.Input, 0.0000001)
 	assert.InDelta(t, 0.00002, rec.lastTurnEnded.Usage.Cost.Output, 0.0000001)
 	assert.InDelta(t, 0.00003, rec.lastTurnEnded.Usage.Cost.Total, 0.0000001)
+}
+
+// TestSession_NonStreamingCostPlumbing verifies the non-streaming branch of
+// doGenerateLLMResponse reads the right BifrostCost fields (bifrost v1.20.0
+// renamed InputTokensCost->InputCost and OutputTokensCost->OutputCost, e1156).
+//
+// The streaming branch is covered by
+// TestSession_UsagePlumbing_SurfacesCacheCostReasoning; the non-streaming
+// branch is a separate copy of the same three usageCost(...) calls, reached
+// only by the compaction summarizer. Without this test, swapping InputCost and
+// OutputCost on that branch passes the whole suite while silently reporting
+// input cost as output cost.
+func TestSession_NonStreamingCostPlumbing(t *testing.T) {
+	const (
+		inCost  = 0.00011
+		outCost = 0.00022
+		totCost = 0.00033
+	)
+	mockLLM := mocks.NewLLMProvider()
+	mockLLM.SetStaticResponse(&schemas.BifrostChatResponse{
+		ID: "mock-chatcmpl-123",
+		Choices: []schemas.BifrostResponseChoice{
+			{
+				Index: 0,
+				ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+					Delta: &schemas.ChatStreamResponseChoiceDelta{
+						Content: strPtr("done"),
+					},
+				},
+				FinishReason: strPtr("stop"),
+			},
+		},
+		Usage: &schemas.BifrostLLMUsage{
+			PromptTokens:     11,
+			CompletionTokens: 22,
+			TotalTokens:      33,
+			Cost: &schemas.BifrostCost{
+				InputCost:  inCost,
+				OutputCost: outCost,
+				TotalCost:  totCost,
+			},
+		},
+	})
+
+	sess, err := NewSession(mockLLM,
+		&SessionConfig{LLM: internalconfig.LLMConfig{Provider: "test", Model: "test-model"}},
+		nil, nil, func(any) {}, "", "ch")
+	require.NoError(t, err)
+	sess.Provider = "test"
+	sess.Model = "test-model"
+
+	choice, err := sess.generateLLMResponse(context.Background(), false)
+	require.NoError(t, err)
+	require.NotNil(t, choice)
+
+	assert.InDelta(t, inCost, choice.InputCost, 1e-9,
+		"InputCost must come from BifrostCost.InputCost, not OutputCost")
+	assert.InDelta(t, outCost, choice.OutputCost, 1e-9,
+		"OutputCost must come from BifrostCost.OutputCost, not InputCost")
+	assert.InDelta(t, totCost, choice.TotalCost, 1e-9,
+		"TotalCost must come from BifrostCost.TotalCost")
 }
 
 // TestSession_AskWithStreaming_MaxTokensEndsTurn verifies that the max-tokens

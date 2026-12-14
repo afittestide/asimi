@@ -123,7 +123,7 @@ func (b *Bridge) Reconcile(ctx context.Context) {
 	for clientName, chatTools := range toolsByClient {
 		serverID := b.serverIDForClientName(clientName)
 		if _, ok := clientStates[serverID]; !ok {
-			clientStates[serverID] = schemas.MCPConnectionStateConnected
+			clientStates[serverID] = MCPConnectionStateConnected
 		}
 		srvCfg := b.serversByID[serverID]
 
@@ -332,16 +332,20 @@ func (b *Bridge) Reconcile(ctx context.Context) {
 	b.discovered = newDiscovered
 
 	for serverID, st := range b.servers {
-		if state, ok := clientStates[serverID]; ok && state != "" {
-			st.State = string(state)
+		if state, ok := clientStates[serverID]; ok {
+			if wire := wireState(state); wire != "" {
+				st.State = wire
+			}
 		}
 		st.Tools = desiredToolsByServer[serverID]
 	}
 	for serverID, statuses := range desiredToolsByServer {
 		if _, exists := b.servers[serverID]; !exists {
-			state := string(schemas.MCPConnectionStateConnected)
-			if cs, ok := clientStates[serverID]; ok && cs != "" {
-				state = string(cs)
+			state := string(MCPConnectionStateConnected)
+			if cs, ok := clientStates[serverID]; ok {
+				if wire := wireState(cs); wire != "" {
+					state = wire
+				}
 			}
 			b.servers[serverID] = &ServerStatus{
 				ID:    serverID,

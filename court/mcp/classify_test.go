@@ -58,7 +58,7 @@ func TestClassify_PreclassificationBypass(t *testing.T) {
 			{
 				Name:            "my_term",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "my-term", Name: "my_term"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -232,7 +232,7 @@ func TestClassify_SchemaHashReuseCurrentAndCrossProject(t *testing.T) {
 			{
 				Name:            "lsp",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "lsp", Name: "lsp"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -320,7 +320,7 @@ func TestClassify_WithholdUntilSealed_ApproveAdjustReject(t *testing.T) {
 			{
 				Name:            "term",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -485,7 +485,7 @@ func TestClassify_SchemaChangeUnregistersAndNarrowsWithoutUnioning(t *testing.T)
 			{
 				Name:            "fs",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "fs", Name: "fs"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -615,7 +615,7 @@ func TestClassify_DirectNarrowingReplacesNotUnions(t *testing.T) {
 
 	mgr := &fakeMCPManager{
 		clients: []schemas.MCPClientState{
-			{Name: "fs", ExecutionConfig: &schemas.MCPClientConfig{ID: "fs", Name: "fs"}, State: schemas.MCPConnectionStateConnected},
+			{Name: "fs", ExecutionConfig: &schemas.MCPClientConfig{ID: "fs", Name: "fs"}, State: MCPConnectionStateConnected},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{"fs": {tool}},
 	}
@@ -680,7 +680,7 @@ func TestClassify_RemovedToolUnregistration(t *testing.T) {
 
 	mgr := &fakeMCPManager{
 		clients: []schemas.MCPClientState{
-			{Name: "term", ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"}, State: schemas.MCPConnectionStateConnected},
+			{Name: "term", ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"}, State: MCPConnectionStateConnected},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
 			"term": {t1, t2},
@@ -739,7 +739,7 @@ func TestClassify_PeriodicSyncDeduplication(t *testing.T) {
 
 	mgr := &fakeMCPManager{
 		clients: []schemas.MCPClientState{
-			{Name: "term", ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"}, State: schemas.MCPConnectionStateConnected},
+			{Name: "term", ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"}, State: MCPConnectionStateConnected},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
 			"term": {makeChatTool("term-run", "Run command", `{"type":"object","properties":{}}`)},
@@ -826,7 +826,7 @@ func TestClassify_RetryPendingClassificationsAndRejectedWithholding(t *testing.T
 
 	mgr := &fakeMCPManager{
 		clients: []schemas.MCPClientState{
-			{Name: "srv", ExecutionConfig: &schemas.MCPClientConfig{ID: "srv", Name: "srv"}, State: schemas.MCPConnectionStateConnected},
+			{Name: "srv", ExecutionConfig: &schemas.MCPClientConfig{ID: "srv", Name: "srv"}, State: MCPConnectionStateConnected},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
 			"srv": {
@@ -948,7 +948,7 @@ func TestClassify_InvalidPermissionsFromGateRejectedStrictly(t *testing.T) {
 
 	mgr := &fakeMCPManager{
 		clients: []schemas.MCPClientState{
-			{Name: "srv", ExecutionConfig: &schemas.MCPClientConfig{ID: "srv", Name: "srv"}, State: schemas.MCPConnectionStateConnected},
+			{Name: "srv", ExecutionConfig: &schemas.MCPClientConfig{ID: "srv", Name: "srv"}, State: MCPConnectionStateConnected},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
 			"srv": {
@@ -1110,7 +1110,7 @@ func TestClassificationProposalHandler_EndToEnd(t *testing.T) {
 			{
 				Name:            "term",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -1239,7 +1239,7 @@ func TestBridge_AllDiscoveredHandled_RecognizesRejected(t *testing.T) {
 
 	mgr := &fakeMCPManager{
 		clients: []schemas.MCPClientState{
-			{Name: "term", ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"}, State: schemas.MCPConnectionStateConnected},
+			{Name: "term", ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"}, State: MCPConnectionStateConnected},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
 			"term": {t1, t2},
@@ -1305,6 +1305,74 @@ func TestBridge_AllDiscoveredHandled_RecognizesRejected(t *testing.T) {
 	}
 	assert.False(t, bridge.AllDiscoveredHandled("term", mixed),
 		"one unhandled tool in the batch means the batch is not handled")
+}
+
+// TestReconcile_PublishesWireVocabularyNotBifrostVocabulary covers the
+// state-application arms of Reconcile (e1156). Reconcile copies the manager's
+// state onto ServerStatus.State, and bifrost v1.20.0 reports success as
+// "healthy" — but the RPC surface promises "connected". This pins both arms:
+//   - an existing server entry (the `for serverID, st := range b.servers` loop)
+//     must publish "connected", not the provider word "healthy";
+//   - a server discovered only through toolsByClient, with no config entry and
+//     no client-state entry, defaults to MCPConnectionStateConnected rather than
+//     a zero value or an error state.
+//
+// Without this, an inverted or dropped wireState call in either arm passes the
+// whole suite: only TestDaemonMCPStatusOverRPC observes the mapping, and it
+// covers the real manager path alone.
+func TestReconcile_PublishesWireVocabularyNotBifrostVocabulary(t *testing.T) {
+	reg := tools.NewToolRegistry()
+
+	tool := makeChatTool("fs-scan", "Scan workspace", `{"type":"object","properties":{}}`)
+
+	// "fs" is a configured server, reported healthy by the manager.
+	// "unconf" is NOT configured but the manager reports it healthy: it is
+	// created fresh in the second Reconcile loop, so its state must also go
+	// through wireState.
+	// "ghost" is neither configured nor reported by the manager: it appears
+	// only via toolsByClient, which is the default-connected arm.
+	mgr := &fakeMCPManager{
+		clients: []schemas.MCPClientState{
+			{Name: "fs", ExecutionConfig: &schemas.MCPClientConfig{ID: "fs", Name: "fs"}, State: schemas.MCPConnectionStateHealthy},
+			{Name: "unconf", ExecutionConfig: &schemas.MCPClientConfig{ID: "unconf", Name: "unconf"}, State: schemas.MCPConnectionStateHealthy},
+		},
+		toolsByClient: map[string][]schemas.ChatTool{
+			"fs":     {tool},
+			"unconf": {makeChatTool("unconf-ping", "Ping", `{"type":"object","properties":{}}`)},
+			"ghost":  {makeChatTool("ghost-ping", "Ping", `{"type":"object","properties":{}}`)},
+		},
+	}
+
+	bridge, err := NewBridge(BridgeOpts{
+		Config: config.MCPConfig{
+			Servers: []config.MCPServerConfig{{
+				ID:                 "fs",
+				Command:            []string{"/usr/bin/fs-mcp"},
+				DefaultPermissions: "r--------",
+			}},
+		},
+		Registry:     reg,
+		SyncInterval: time.Hour,
+		ManagerFactory: func(context.Context, schemas.MCPConfig) (MCPClientManager, error) {
+			return mgr, nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, bridge.Start(context.Background()))
+	defer func() { require.NoError(t, bridge.Stop()) }()
+
+	states := make(map[string]string)
+	for _, st := range bridge.Status() {
+		states[st.ID] = st.State
+	}
+
+	assert.Equal(t, "connected", states["fs"],
+		"a healthy client must be published as 'connected' — 'healthy' is bifrost's word, not asimi's wire format")
+	assert.Equal(t, "connected", states["unconf"],
+		"a healthy client with no config entry must still be published as 'connected', not 'healthy'")
+	assert.Equal(t, "connected", states["ghost"],
+		"a server discovered only through its tools, with no client state, must default to 'connected'")
+	assert.NotContains(t, states, "", "no unnamed server entry may be created")
 }
 
 type fakeBuiltInTool struct{ name string }

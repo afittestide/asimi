@@ -220,7 +220,7 @@ ASIMI_LOOPBACK=1 just run
 
 ### Prerequisites
 
-- Go 1.25 or higher
+- Go 1.27.4 or higher
 - `just bootstrap`
 
 ### Common Tasks

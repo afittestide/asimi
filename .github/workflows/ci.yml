@@ -20,7 +20,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.10'
+          go-version: '1.27.4'
       - name: Install dependencies
         uses: ./.github/actions/install-dependencies
       - name: Start the podman socket
@@ -57,7 +57,7 @@ jobs:
           # the lane end to end with the very image the integration tests use;
           # only then export CONTAINER_HOST. A half-working lane must degrade to
           # a loud skip, not five hard failures.
-          if podman run --rm docker.io/library/golang:1.26.10-bookworm true >/tmp/podman-smoke.log 2>&1; then
+          if podman run --rm docker.io/library/golang:1.27.4-bookworm true >/tmp/podman-smoke.log 2>&1; then
             echo "CONTAINER_HOST=$CONTAINER_HOST" >> "$GITHUB_ENV"
             echo "podman lane is up; integration tests will run"
           else
@@ -122,7 +122,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.10'
+          go-version: '1.27.4'
 
       - name: Install dependencies
         uses: ./.github/actions/install-dependencies

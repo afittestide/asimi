@@ -7865,7 +7865,7 @@ func TestCourt_SetMCPConfigAndMCPStatus(t *testing.T) {
 			{
 				Name:            "envoy_one",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "envoy-one", Name: "envoy_one"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           courtmcp.MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -7877,7 +7877,7 @@ func TestCourt_SetMCPConfigAndMCPStatus(t *testing.T) {
 			{
 				Name:            "envoy_two",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "envoy-two", Name: "envoy_two"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           courtmcp.MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -7926,7 +7926,7 @@ func TestCourt_SetMCPConfigAndMCPStatus(t *testing.T) {
 	require.Eventually(t, func() bool {
 		st, stErr := s.MCPStatus()
 		return stErr == nil && len(st) == 1 && st[0].ID == "envoy-one" &&
-			st[0].State == string(schemas.MCPConnectionStateConnected) && len(st[0].Tools) == 1 && st[0].Tools[0].Registered
+			st[0].State == string(courtmcp.MCPConnectionStateConnected) && len(st[0].Tools) == 1 && st[0].Tools[0].Registered
 	}, 2*time.Second, 10*time.Millisecond)
 
 	status, err = s.MCPStatus()
@@ -7996,7 +7996,7 @@ func TestCourt_TakeSnapshot_MCPStatus(t *testing.T) {
 			{
 				Name:            "term_envoy",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "term-envoy", Name: "term_envoy"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           courtmcp.MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -8051,7 +8051,7 @@ func TestCourt_Stop_MCPTeardown(t *testing.T) {
 			{
 				Name:            "stop_envoy",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "stop-envoy", Name: "stop_envoy"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           courtmcp.MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -8136,7 +8136,7 @@ func TestCourt_LiveSessionToolRefreshAndPermissions(t *testing.T) {
 			{
 				Name:            "live_srv",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "live-srv", Name: "live_srv"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           courtmcp.MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -8216,7 +8216,7 @@ func TestCourt_MCPClassification_RetryOnConfigureModel(t *testing.T) {
 			{
 				Name:            "classify_srv",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "classify-srv", Name: "classify_srv"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           courtmcp.MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{
@@ -8718,7 +8718,7 @@ func TestCourt_AllDiscoveredProposed_RecognizesRejected(t *testing.T) {
 			{
 				Name:            "ht",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "ht", Name: "ht"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           courtmcp.MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{

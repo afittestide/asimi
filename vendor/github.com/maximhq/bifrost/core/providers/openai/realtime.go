@@ -21,21 +21,27 @@ func (provider *OpenAIProvider) SupportsRealtimeAPI() bool {
 }
 
 // RealtimeWebSocketURL returns the WSS URL for the OpenAI Realtime API.
-// Format: wss://api.openai.com/v1/realtime?model=<model>
-func (provider *OpenAIProvider) RealtimeWebSocketURL(key schemas.Key, model string) string {
+func (provider *OpenAIProvider) RealtimeWebSocketURL(_ *schemas.BifrostContext, _ schemas.Key, model, intent string) (string, *schemas.BifrostError) {
 	base := provider.networkConfig.BaseURL
 	base = strings.Replace(base, "https://", "wss://", 1)
 	base = strings.Replace(base, "http://", "ws://", 1)
-	return base + "/v1/realtime?model=" + url.QueryEscape(model)
+	if intent != "" {
+		return base + "/v1/realtime?intent=" + url.QueryEscape(intent), nil
+	}
+	return base + "/v1/realtime?model=" + url.QueryEscape(model), nil
 }
 
 // RealtimeHeaders returns the headers required for the OpenAI Realtime WebSocket connection.
-func (provider *OpenAIProvider) RealtimeHeaders(_ *schemas.BifrostContext, key schemas.Key) (map[string]string, *schemas.BifrostError) {
+func (provider *OpenAIProvider) RealtimeHeaders(ctx *schemas.BifrostContext, key schemas.Key) (map[string]string, *schemas.BifrostError) {
+	key, keyErr := provider.resolveKey(ctx, key)
+	if keyErr != nil {
+		return nil, keyErr
+	}
 	headers := map[string]string{
 		"Authorization": "Bearer " + key.Value.GetValue(),
 	}
 	for k, v := range provider.networkConfig.ExtraHeaders {
-		headers[k] = v
+		headers[k] = v.GetValue()
 	}
 	return headers, nil
 }
@@ -53,6 +59,10 @@ func (provider *OpenAIProvider) ExchangeRealtimeWebRTCSDP(
 	sdp string,
 	session json.RawMessage,
 ) (string, *schemas.BifrostError) {
+	key, keyErr := provider.resolveKey(ctx, key)
+	if keyErr != nil {
+		return "", keyErr
+	}
 	path := "/v1/realtime/calls"
 	if session == nil && strings.TrimSpace(model) != "" {
 		path += "?model=" + url.QueryEscape(model)
@@ -69,6 +79,10 @@ func (provider *OpenAIProvider) ExchangeLegacyRealtimeWebRTCSDP(
 	session json.RawMessage,
 	model string,
 ) (string, *schemas.BifrostError) {
+	key, keyErr := provider.resolveKey(ctx, key)
+	if keyErr != nil {
+		return "", keyErr
+	}
 	return provider.exchangeWebRTCSDP(ctx, key, "/v1/realtime?model="+url.QueryEscape(model), sdp, session)
 }
 
@@ -105,7 +119,7 @@ func (provider *OpenAIProvider) exchangeWebRTCSDP(
 	req.Header.SetContentType(writer.FormDataContentType())
 	req.Header.Set("Authorization", "Bearer "+key.Value.GetValue())
 	for k, v := range provider.networkConfig.ExtraHeaders {
-		req.Header.Set(k, v)
+		req.Header.Set(k, v.GetValue())
 	}
 	if headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string); headers != nil {
 		if agentsSDK := headers["x-openai-agents-sdk"]; agentsSDK != "" {
@@ -114,7 +128,7 @@ func (provider *OpenAIProvider) exchangeWebRTCSDP(
 	}
 	req.SetBody(bodyBuf.Bytes())
 
-	_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
+	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
 	if bifrostErr != nil {
 		return "", bifrostErr
@@ -122,31 +136,24 @@ func (provider *OpenAIProvider) exchangeWebRTCSDP(
 
 	answerBody := resp.Body()
 	if resp.StatusCode() < fasthttp.StatusOK || resp.StatusCode() >= fasthttp.StatusMultipleChoices {
-		return "", provider.realtimeWebRTCUpstreamError(ctx, resp.StatusCode(), answerBody)
+		return "", providerUtils.SetErrorLatency(provider.realtimeWebRTCUpstreamError(ctx, resp), latency)
 	}
 
 	return string(answerBody), nil
 }
 
-func (provider *OpenAIProvider) realtimeWebRTCUpstreamError(ctx *schemas.BifrostContext, statusCode int, body []byte) *schemas.BifrostError {
-	bifrostErr := &schemas.BifrostError{
-		IsBifrostError: false,
-		StatusCode:     schemas.Ptr(fasthttp.StatusBadGateway),
-		Error: &schemas.ErrorField{
-			Type:    schemas.Ptr("upstream_connection_error"),
-			Message: fmt.Sprintf("upstream realtime WebRTC handshake failed for %s", provider.GetProviderKey()),
-		},
-		ExtraFields: schemas.BifrostErrorExtraFields{
-			RequestType: schemas.RealtimeRequest,
-			Provider:    provider.GetProviderKey(),
-		},
+func (provider *OpenAIProvider) realtimeWebRTCUpstreamError(ctx *schemas.BifrostContext, resp *fasthttp.Response) *schemas.BifrostError {
+	bifrostErr := ParseOpenAIError(resp)
+	bifrostErr.ExtraFields.RequestType = schemas.RealtimeRequest
+	// The WebRTC SDP exchange bypasses the core orchestrator, so nothing later
+	// populates RoutingInfo on this error. Set the supported field here and keep
+	// the deprecated Provider in sync per its backward-compatibility contract.
+	bifrostErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
+	bifrostErr.ExtraFields.Provider = provider.GetProviderKey()
+	if !providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
+		bifrostErr.ExtraFields.RawResponse = nil
 	}
-	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
-		bifrostErr.ExtraFields.RawResponse = map[string]any{
-			"status": statusCode,
-			"body":   string(body),
-		}
-	}
+	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
 	return bifrostErr
 }
 
@@ -165,12 +172,14 @@ func newRealtimeWebRTCSDPError(status int, errorType, message string, err error)
 	return bifrostErr
 }
 
+// ShouldStartRealtimeTurn distinguishes response creation from an audio commit acknowledgment.
+// Transcription-only transports start their input units separately on committed audio.
 func (provider *OpenAIProvider) ShouldStartRealtimeTurn(event *schemas.BifrostRealtimeEvent) bool {
 	if event == nil {
 		return false
 	}
 	switch event.Type {
-	case schemas.RTEventResponseCreate, schemas.RTEventInputAudioBufferCommitted:
+	case schemas.RTEventResponseCreate, schemas.RTEventResponseCreated:
 		return true
 	default:
 		return false
@@ -210,14 +219,17 @@ func (provider *OpenAIProvider) ShouldAccumulateRealtimeOutput(eventType schemas
 func (provider *OpenAIProvider) CreateRealtimeClientSecret(
 	ctx *schemas.BifrostContext,
 	key schemas.Key,
-	endpointType schemas.RealtimeSessionEndpointType,
 	rawRequest json.RawMessage,
 ) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
 	if err := providerUtils.CheckOperationAllowed(schemas.OpenAI, provider.customProviderConfig, schemas.RealtimeRequest); err != nil {
 		return nil, err
 	}
+	key, keyErr := provider.resolveKey(ctx, key)
+	if keyErr != nil {
+		return nil, keyErr
+	}
 
-	normalizedBody, _, bifrostErr := NormalizeRealtimeClientSecretRequest(rawRequest, provider.GetProviderKey(), endpointType)
+	normalizedBody, _, bifrostErr := NormalizeRealtimeClientSecretRequest(rawRequest, provider.GetProviderKey())
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
@@ -226,11 +238,11 @@ func (provider *OpenAIProvider) CreateRealtimeClientSecret(
 	defer fasthttp.ReleaseRequest(req)
 	defer fasthttp.ReleaseResponse(resp)
 
-	upstreamURL := provider.buildRequestURL(ctx, realtimeSessionUpstreamPath(endpointType), schemas.RealtimeRequest)
+	upstreamURL := provider.buildRequestURL(ctx, "/v1/realtime/client_secrets", schemas.RealtimeRequest)
 	req.SetRequestURI(upstreamURL)
 	req.Header.SetMethod(http.MethodPost)
 	req.Header.SetContentType("application/json")
-	for k, v := range provider.realtimeSessionHeaders(key, endpointType) {
+	for k, v := range provider.realtimeSessionHeaders(key) {
 		req.Header.Set(k, v)
 	}
 	req.SetBody(normalizedBody)
@@ -245,7 +257,7 @@ func (provider *OpenAIProvider) CreateRealtimeClientSecret(
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, headers)
 
 	if resp.StatusCode() < fasthttp.StatusOK || resp.StatusCode() >= fasthttp.StatusMultipleChoices {
-		return nil, ParseOpenAIError(resp)
+		return nil, providerUtils.SetErrorLatency(ParseOpenAIError(resp), latency)
 	}
 
 	body, err := providerUtils.CheckAndDecodeBody(resp)
@@ -276,7 +288,6 @@ func (provider *OpenAIProvider) CreateRealtimeClientSecret(
 func NormalizeRealtimeClientSecretRequest(
 	rawRequest json.RawMessage,
 	defaultProvider schemas.ModelProvider,
-	endpointType schemas.RealtimeSessionEndpointType,
 ) ([]byte, string, *schemas.BifrostError) {
 	root, bifrostErr := schemas.ParseRealtimeClientSecretBody(rawRequest)
 	if bifrostErr != nil {
@@ -298,10 +309,6 @@ func NormalizeRealtimeClientSecretRequest(
 		return nil, "", newRealtimeClientSecretError(fasthttp.StatusBadRequest, "invalid_request_error", "unable to determine provider from model", nil)
 	}
 
-	if endpointType == schemas.RealtimeSessionEndpointSessions {
-		return normalizeRealtimeSessionsRequest(root, normalizedModel)
-	}
-
 	return normalizeRealtimeClientSecretsRequest(root, normalizedModel)
 }
 
@@ -320,14 +327,38 @@ func normalizeRealtimeClientSecretsRequest(
 	if marshalErr != nil {
 		return nil, "", newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode normalized model", marshalErr)
 	}
-	session["model"] = modelJSON
-	StripNestedModelPrefixes(session)
-	if _, ok := session["type"]; !ok {
-		typeJSON, marshalErr := json.Marshal("realtime")
-		if marshalErr != nil {
-			return nil, "", newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode realtime session type", marshalErr)
+
+	if schemas.IsGATranscriptionSessionBody(root) {
+		// RealtimeTranscriptionSessionCreateRequestGA has no top-level session.model
+		// field at all — the model lives only at session.audio.input.transcription.model.
+		// Writing a bogus top-level session.model here would send OpenAI a field its
+		// transcription-session schema doesn't define. Also strip any stray
+		// session.model a permissive client sent alongside the transcription
+		// shape — IsGATranscriptionSessionBody's classification (checked
+		// against root, not session, before we ever get here) guarantees
+		// session.model was absent when the shape was decided, but delete it
+		// defensively in case a caller constructs the map directly.
+		delete(session, "model")
+		if bifrostErr := writeGASessionTranscriptionModel(session, modelJSON); bifrostErr != nil {
+			return nil, "", bifrostErr
 		}
-		session["type"] = typeJSON
+		if _, ok := session["type"]; !ok {
+			typeJSON, marshalErr := json.Marshal("transcription")
+			if marshalErr != nil {
+				return nil, "", newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode transcription session type", marshalErr)
+			}
+			session["type"] = typeJSON
+		}
+	} else {
+		session["model"] = modelJSON
+		StripNestedModelPrefixes(session)
+		if _, ok := session["type"]; !ok {
+			typeJSON, marshalErr := json.Marshal("realtime")
+			if marshalErr != nil {
+				return nil, "", newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode realtime session type", marshalErr)
+			}
+			session["type"] = typeJSON
+		}
 	}
 	delete(root, "model")
 
@@ -345,36 +376,49 @@ func normalizeRealtimeClientSecretsRequest(
 	return normalizedBody, normalizedModel, nil
 }
 
-func normalizeRealtimeSessionsRequest(
-	root map[string]json.RawMessage,
-	normalizedModel string,
-) ([]byte, string, *schemas.BifrostError) {
-	if existingSession, ok := root["session"]; ok && len(existingSession) > 0 && !bytes.Equal(existingSession, []byte("null")) {
-		session := map[string]json.RawMessage{}
-		if err := json.Unmarshal(existingSession, &session); err != nil {
-			return nil, "", newRealtimeClientSecretError(fasthttp.StatusBadRequest, "invalid_request_error", "session must be an object", err)
+// writeGASessionTranscriptionModel sets session.audio.input.transcription.model
+// to the already-bare, already-resolved model, creating the object if the
+// client's transcription config was otherwise empty.
+func writeGASessionTranscriptionModel(session map[string]json.RawMessage, modelJSON json.RawMessage) *schemas.BifrostError {
+	audioJSON, ok := session["audio"]
+	if !ok {
+		return newRealtimeClientSecretError(fasthttp.StatusBadRequest, "invalid_request_error", "session.audio is required for transcription sessions", nil)
+	}
+	var audio map[string]json.RawMessage
+	if err := json.Unmarshal(audioJSON, &audio); err != nil {
+		return newRealtimeClientSecretError(fasthttp.StatusBadRequest, "invalid_request_error", "session.audio must be an object", err)
+	}
+	inputJSON, ok := audio["input"]
+	if !ok {
+		return newRealtimeClientSecretError(fasthttp.StatusBadRequest, "invalid_request_error", "session.audio.input is required for transcription sessions", nil)
+	}
+	var input map[string]json.RawMessage
+	if err := json.Unmarshal(inputJSON, &input); err != nil {
+		return newRealtimeClientSecretError(fasthttp.StatusBadRequest, "invalid_request_error", "session.audio.input must be an object", err)
+	}
+	transcription := map[string]json.RawMessage{}
+	if transJSON, ok := input["transcription"]; ok && len(transJSON) > 0 && !bytes.Equal(transJSON, []byte("null")) {
+		if err := json.Unmarshal(transJSON, &transcription); err != nil {
+			return newRealtimeClientSecretError(fasthttp.StatusBadRequest, "invalid_request_error", "session.audio.input.transcription must be an object", err)
 		}
-		for key, value := range session {
-			if _, exists := root[key]; !exists {
-				root[key] = value
-			}
-		}
 	}
-
-	modelJSON, marshalErr := json.Marshal(normalizedModel)
-	if marshalErr != nil {
-		return nil, "", newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode normalized model", marshalErr)
+	transcription["model"] = modelJSON
+	transcriptionJSON, err := json.Marshal(transcription)
+	if err != nil {
+		return newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode session.audio.input.transcription", err)
 	}
-	root["model"] = modelJSON
-	delete(root, "session")
-	StripNestedModelPrefixes(root)
-
-	normalizedBody, marshalErr := json.Marshal(root)
-	if marshalErr != nil {
-		return nil, "", newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode realtime request", marshalErr)
+	input["transcription"] = transcriptionJSON
+	inputJSON, err = json.Marshal(input)
+	if err != nil {
+		return newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode session.audio.input", err)
 	}
-
-	return normalizedBody, normalizedModel, nil
+	audio["input"] = inputJSON
+	audioJSON, err = json.Marshal(audio)
+	if err != nil {
+		return newRealtimeClientSecretError(fasthttp.StatusInternalServerError, "server_error", "failed to encode session.audio", err)
+	}
+	session["audio"] = audioJSON
+	return nil
 }
 
 // StripNestedModelPrefixes removes provider prefixes (e.g. "openai/whisper-1" → "whisper-1")
@@ -439,27 +483,14 @@ func stripModelInNestedObject(parent map[string]json.RawMessage, key string) boo
 	return false
 }
 
-func (provider *OpenAIProvider) realtimeSessionHeaders(
-	key schemas.Key,
-	endpointType schemas.RealtimeSessionEndpointType,
-) map[string]string {
+func (provider *OpenAIProvider) realtimeSessionHeaders(key schemas.Key) map[string]string {
 	headers := map[string]string{
 		"Authorization": "Bearer " + key.Value.GetValue(),
 	}
-	if endpointType == schemas.RealtimeSessionEndpointSessions {
-		headers["OpenAI-Beta"] = "realtime=v1"
-	}
 	for k, v := range provider.networkConfig.ExtraHeaders {
-		headers[k] = v
+		headers[k] = v.GetValue()
 	}
 	return headers
-}
-
-func realtimeSessionUpstreamPath(endpointType schemas.RealtimeSessionEndpointType) string {
-	if endpointType == schemas.RealtimeSessionEndpointSessions {
-		return "/v1/realtime/sessions"
-	}
-	return "/v1/realtime/client_secrets"
 }
 
 func newRealtimeClientSecretError(status int, errorType, message string, err error) *schemas.BifrostError {
@@ -503,17 +534,17 @@ type openAIRealtimeEvent struct {
 
 // openAIRealtimeSession is the session object within an OpenAI Realtime event.
 type openAIRealtimeSession struct {
-	ID               string          `json:"id,omitempty"`
-	Model            string          `json:"model,omitempty"`
-	Modalities       []string        `json:"modalities,omitempty"`
-	Instructions     string          `json:"instructions,omitempty"`
-	Voice            string          `json:"voice,omitempty"`
-	Temperature      *float64        `json:"temperature,omitempty"`
-	MaxOutputTokens  json.RawMessage `json:"max_output_tokens,omitempty"`
-	TurnDetection    json.RawMessage `json:"turn_detection,omitempty"`
-	InputAudioFormat string          `json:"input_audio_format,omitempty"`
-	OutputAudioType  string          `json:"output_audio_type,omitempty"`
-	Tools            json.RawMessage `json:"tools,omitempty"`
+	ID               string                 `json:"id,omitempty"`
+	Model            string                 `json:"model,omitempty"`
+	Modalities       []string               `json:"modalities,omitempty"`
+	Instructions     string                 `json:"instructions,omitempty"`
+	Voice            *schemas.RealtimeVoice `json:"voice,omitempty"`
+	Temperature      *float64               `json:"temperature,omitempty"`
+	MaxOutputTokens  json.RawMessage        `json:"max_output_tokens,omitempty"`
+	TurnDetection    json.RawMessage        `json:"turn_detection,omitempty"`
+	InputAudioFormat string                 `json:"input_audio_format,omitempty"`
+	OutputAudioType  string                 `json:"output_audio_type,omitempty"`
+	Tools            json.RawMessage        `json:"tools,omitempty"`
 }
 
 // openAIRealtimeItem is the item object within an OpenAI Realtime event.
@@ -660,7 +691,7 @@ func (provider *OpenAIProvider) ToProviderRealtimeEvent(bifrostEvent *schemas.Bi
 		if bifrostEvent.Session.Instructions != "" {
 			sess["instructions"] = bifrostEvent.Session.Instructions
 		}
-		if bifrostEvent.Session.Voice != "" {
+		if bifrostEvent.Session.Voice != nil {
 			sess["voice"] = bifrostEvent.Session.Voice
 		}
 		if bifrostEvent.Session.Temperature != nil {
@@ -788,39 +819,52 @@ func (provider *OpenAIProvider) ExtractRealtimeTurnUsage(terminalEventRaw []byte
 	}
 
 	var parsed openAIRealtimeResponseDoneEnvelope
-	if err := json.Unmarshal(terminalEventRaw, &parsed); err != nil || parsed.Response.Usage == nil {
+	if err := json.Unmarshal(terminalEventRaw, &parsed); err != nil {
 		return nil
 	}
-
-	usage := &schemas.BifrostLLMUsage{
-		PromptTokens:     parsed.Response.Usage.InputTokens,
-		CompletionTokens: parsed.Response.Usage.OutputTokens,
-		TotalTokens:      parsed.Response.Usage.TotalTokens,
+	usage := parsed.Response.Usage
+	if usage == nil {
+		usage = parsed.Usage
+	}
+	if usage == nil {
+		return nil
+	}
+	if usage.Type == "duration" {
+		if usage.Seconds <= 0 {
+			return nil
+		}
+		return &schemas.BifrostLLMUsage{AudioSeconds: &usage.Seconds}
 	}
 
-	if parsed.Response.Usage.InputTokenDetails != nil {
-		usage.PromptTokensDetails = &schemas.ChatPromptTokensDetails{
-			TextTokens:       parsed.Response.Usage.InputTokenDetails.TextTokens,
-			AudioTokens:      parsed.Response.Usage.InputTokenDetails.AudioTokens,
-			ImageTokens:      parsed.Response.Usage.InputTokenDetails.ImageTokens,
-			CachedReadTokens: parsed.Response.Usage.InputTokenDetails.CachedTokens,
+	result := &schemas.BifrostLLMUsage{
+		PromptTokens:     usage.InputTokens,
+		CompletionTokens: usage.OutputTokens,
+		TotalTokens:      usage.TotalTokens,
+	}
+
+	if usage.InputTokenDetails != nil {
+		result.PromptTokensDetails = &schemas.ChatPromptTokensDetails{
+			TextTokens:       usage.InputTokenDetails.TextTokens,
+			AudioTokens:      usage.InputTokenDetails.AudioTokens,
+			ImageTokens:      usage.InputTokenDetails.ImageTokens,
+			CachedReadTokens: usage.InputTokenDetails.CachedTokens,
 		}
 	}
 
-	if parsed.Response.Usage.OutputTokenDetails != nil {
-		usage.CompletionTokensDetails = &schemas.ChatCompletionTokensDetails{
-			TextTokens:               parsed.Response.Usage.OutputTokenDetails.TextTokens,
-			AudioTokens:              parsed.Response.Usage.OutputTokenDetails.AudioTokens,
-			ReasoningTokens:          parsed.Response.Usage.OutputTokenDetails.ReasoningTokens,
-			ImageTokens:              parsed.Response.Usage.OutputTokenDetails.ImageTokens,
-			CitationTokens:           parsed.Response.Usage.OutputTokenDetails.CitationTokens,
-			NumSearchQueries:         parsed.Response.Usage.OutputTokenDetails.NumSearchQueries,
-			AcceptedPredictionTokens: parsed.Response.Usage.OutputTokenDetails.AcceptedPredictionTokens,
-			RejectedPredictionTokens: parsed.Response.Usage.OutputTokenDetails.RejectedPredictionTokens,
+	if usage.OutputTokenDetails != nil {
+		result.CompletionTokensDetails = &schemas.ChatCompletionTokensDetails{
+			TextTokens:               usage.OutputTokenDetails.TextTokens,
+			AudioTokens:              usage.OutputTokenDetails.AudioTokens,
+			ReasoningTokens:          usage.OutputTokenDetails.ReasoningTokens,
+			ImageTokens:              usage.OutputTokenDetails.ImageTokens,
+			CitationTokens:           usage.OutputTokenDetails.CitationTokens,
+			NumSearchQueries:         usage.OutputTokenDetails.NumSearchQueries,
+			AcceptedPredictionTokens: usage.OutputTokenDetails.AcceptedPredictionTokens,
+			RejectedPredictionTokens: usage.OutputTokenDetails.RejectedPredictionTokens,
 		}
 	}
 
-	return usage
+	return result
 }
 
 func (provider *OpenAIProvider) ExtractRealtimeTurnOutput(terminalEventRaw []byte) *schemas.ChatMessage {
@@ -855,6 +899,7 @@ type openAIRealtimeResponseDoneEnvelope struct {
 		Output []openAIRealtimeResponseDoneOutput `json:"output"`
 		Usage  *openAIRealtimeResponseDoneUsage   `json:"usage"`
 	} `json:"response"`
+	Usage *openAIRealtimeResponseDoneUsage `json:"usage"`
 }
 
 type openAIRealtimeResponseDoneOutput struct {
@@ -873,6 +918,8 @@ type openAIRealtimeResponseDoneBlock struct {
 }
 
 type openAIRealtimeResponseDoneUsage struct {
+	Type               string                                      `json:"type"`
+	Seconds            float64                                     `json:"seconds"`
 	TotalTokens        int                                         `json:"total_tokens"`
 	InputTokens        int                                         `json:"input_tokens"`
 	OutputTokens       int                                         `json:"output_tokens"`
@@ -1035,15 +1082,28 @@ func isRealtimeDeltaEvent(eventType string) bool {
 	return false
 }
 
-// ExtractNestedVoice digs into the new session.audio.output.voice path.
+// ExtractNestedVoice digs into the new session.audio.output.voice path, a name or a custom {"id"}.
 func ExtractNestedVoice(audioRaw json.RawMessage) string {
 	var audio struct {
 		Output struct {
-			Voice string `json:"voice"`
+			Voice schemas.RealtimeVoice `json:"voice"`
 		} `json:"output"`
 	}
-	if err := json.Unmarshal(audioRaw, &audio); err == nil && audio.Output.Voice != "" {
-		return audio.Output.Voice
+	if err := json.Unmarshal(audioRaw, &audio); err == nil {
+		return audio.Output.Voice.GetName()
+	}
+	return ""
+}
+
+// ExtractNestedVoiceType returns the type of the session.audio.output.voice object, or empty.
+func ExtractNestedVoiceType(audioRaw json.RawMessage) string {
+	var audio struct {
+		Output struct {
+			Voice schemas.RealtimeVoice `json:"voice"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(audioRaw, &audio); err == nil {
+		return audio.Output.Voice.GetType()
 	}
 	return ""
 }

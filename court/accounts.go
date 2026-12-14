@@ -209,12 +209,12 @@ func (a *Account) GetKeysForProvider(ctx context.Context, provider schemas.Model
 					Weight:  1.0,
 					Enabled: &enabled,
 					BedrockKeyConfig: &schemas.BedrockKeyConfig{
-						AccessKey: schemas.EnvVar{Val: accessKey},
-						SecretKey: schemas.EnvVar{Val: secretKey},
+						AccessKey: schemas.SecretVar{Val: accessKey},
+						SecretKey: schemas.SecretVar{Val: secretKey},
 					},
 				}
 				if sessionToken := a.apiKeys["AWS_SESSION_TOKEN"]; sessionToken != "" {
-					key.BedrockKeyConfig.SessionToken = &schemas.EnvVar{Val: sessionToken}
+					key.BedrockKeyConfig.SessionToken = &schemas.SecretVar{Val: sessionToken}
 				}
 				return []schemas.Key{key}, nil
 			}
@@ -225,7 +225,7 @@ func (a *Account) GetKeysForProvider(ctx context.Context, provider schemas.Model
 		if apiKey, ok := a.apiKeys[providerStr]; ok && apiKey != "" {
 			enabled := true
 			return []schemas.Key{
-				{ID: providerStr + "_apikey", Name: providerStr + " API Key", Value: schemas.EnvVar{Val: apiKey}, Models: []string{"*"}, Weight: 1.0, Enabled: &enabled},
+				{ID: providerStr + "_apikey", Name: providerStr + " API Key", Value: schemas.SecretVar{Val: apiKey}, Models: []string{"*"}, Weight: 1.0, Enabled: &enabled},
 			}, nil
 		}
 		// Provider is in the map but empty — skip keyring fallback; the
@@ -253,7 +253,7 @@ func (a *Account) GetKeysForProvider(ctx context.Context, provider schemas.Model
 		if err == nil && apiKey != "" {
 			enabled := true
 			return []schemas.Key{
-				{ID: providerStr + "_apikey", Name: providerStr + " API Key", Value: schemas.EnvVar{Val: apiKey}, Models: []string{"*"}, Weight: 1.0, Enabled: &enabled},
+				{ID: providerStr + "_apikey", Name: providerStr + " API Key", Value: schemas.SecretVar{Val: apiKey}, Models: []string{"*"}, Weight: 1.0, Enabled: &enabled},
 			}, nil
 		}
 		return []schemas.Key{}, nil
@@ -270,7 +270,7 @@ func (a *Account) GetKeysForProvider(ctx context.Context, provider schemas.Model
 	if err == nil && apiKey != "" {
 		enabled := true
 		return []schemas.Key{
-			{ID: providerStr + "_apikey", Name: providerStr + " API Key", Value: schemas.EnvVar{Val: apiKey}, Models: []string{"*"}, Weight: 1.0, Enabled: &enabled},
+			{ID: providerStr + "_apikey", Name: providerStr + " API Key", Value: schemas.SecretVar{Val: apiKey}, Models: []string{"*"}, Weight: 1.0, Enabled: &enabled},
 		}, nil
 	}
 
@@ -300,12 +300,12 @@ func (a *Account) vertexKeys() []schemas.Key {
 		Weight:  1.0,
 		Enabled: &enabled,
 		VertexKeyConfig: &schemas.VertexKeyConfig{
-			ProjectID: schemas.EnvVar{Val: project},
-			Region:    schemas.EnvVar{Val: region},
+			ProjectID: schemas.SecretVar{Val: project},
+			Region:    schemas.SecretVar{Val: region},
 			// Empty AuthCredentials relies on google.FindDefaultCredentials
 			// (gcloud ADC). Only populated when GOOGLE_APPLICATION_CREDENTIALS
 			// carries service-account JSON or a readable file path.
-			AuthCredentials: schemas.EnvVar{Val: a.readVertexCredentials()},
+			AuthCredentials: schemas.SecretVar{Val: a.readVertexCredentials()},
 		},
 	}
 	return []schemas.Key{key}
@@ -387,20 +387,23 @@ func (a *Account) GetConfigForProvider(provider schemas.ModelProvider) (*schemas
 
 	// Identify asimi to every provider. Bifrost's SetExtraHeaders only sets
 	// a header when it's absent, so these can't clobber Authorization etc.
-	headers := map[string]string{
-		"User-Agent": "asimi/" + utils.AsimiVersion,
-		"originator": "asimi",
+	// bifrost v1.20.0 types header values as SecretVar; these are literal
+	// values, so the Val field is set directly rather than via NewSecretVar,
+	// which would resolve an "env."/"vault." prefix.
+	headers := map[string]schemas.SecretVar{
+		"User-Agent": {Val: "asimi/" + utils.AsimiVersion},
+		"originator": {Val: "asimi"},
 	}
 	// Codex OAuth: set the chatgpt-account-id header so the backend routes
 	// requests to the correct organization.
 	if provider == schemas.OpenAI && a.codexAccountID != "" {
-		headers["chatgpt-account-id"] = a.codexAccountID
+		headers["chatgpt-account-id"] = schemas.SecretVar{Val: a.codexAccountID}
 	}
 	// OpenRouter app attribution: HTTP-Referer + X-Title surface asimi on
 	// openrouter.ai/rankings and in users' dashboards.
 	if provider == schemas.OpenRouter {
-		headers["HTTP-Referer"] = "https://github.com/afittestide/asimi"
-		headers["X-Title"] = "Asimi"
+		headers["HTTP-Referer"] = schemas.SecretVar{Val: "https://github.com/afittestide/asimi"}
+		headers["X-Title"] = schemas.SecretVar{Val: "Asimi"}
 	}
 	networkConfig.ExtraHeaders = headers
 

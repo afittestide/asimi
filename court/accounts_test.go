@@ -750,10 +750,10 @@ func TestGetConfigForProvider_AttributionHeaders(t *testing.T) {
 	require.NotNil(t, cfg)
 
 	headers := cfg.NetworkConfig.ExtraHeaders
-	assert.Equal(t, "asimi/"+utils.AsimiVersion, headers["User-Agent"])
-	assert.Equal(t, "https://github.com/afittestide/asimi", headers["HTTP-Referer"])
-	assert.Equal(t, "Asimi", headers["X-Title"])
-	assert.Equal(t, "asimi", headers["originator"])
+	assert.Equal(t, "asimi/"+utils.AsimiVersion, headers["User-Agent"].Val)
+	assert.Equal(t, "https://github.com/afittestide/asimi", headers["HTTP-Referer"].Val)
+	assert.Equal(t, "Asimi", headers["X-Title"].Val)
+	assert.Equal(t, "asimi", headers["originator"].Val)
 }
 
 // TestGetConfigForProvider tests the config provider
@@ -814,11 +814,11 @@ func TestGetConfigForProvider_CodexAccountIDHeader(t *testing.T) {
 	}
 
 	headers := cfg.NetworkConfig.ExtraHeaders
-	if headers["chatgpt-account-id"] != "org-codex-123" {
-		t.Errorf("expected chatgpt-account-id header 'org-codex-123', got %q", headers["chatgpt-account-id"])
+	if headers["chatgpt-account-id"].Val != "org-codex-123" {
+		t.Errorf("expected chatgpt-account-id header 'org-codex-123', got %q", headers["chatgpt-account-id"].Val)
 	}
-	if headers["originator"] != "asimi" {
-		t.Errorf("expected originator header 'asimi', got %q", headers["originator"])
+	if headers["originator"].Val != "asimi" {
+		t.Errorf("expected originator header 'asimi', got %q", headers["originator"].Val)
 	}
 	if cfg.NetworkConfig.BaseURL != "https://chatgpt.com/backend-api" {
 		t.Errorf("expected base URL 'https://chatgpt.com/backend-api', got %q", cfg.NetworkConfig.BaseURL)
@@ -840,8 +840,8 @@ func TestGetConfigForProvider_NoCodexAccountID(t *testing.T) {
 		t.Error("expected no chatgpt-account-id header when codexAccountID is empty")
 	}
 	// originator should still be present for all providers
-	if headers["originator"] != "asimi" {
-		t.Errorf("expected originator header 'asimi', got %q", headers["originator"])
+	if headers["originator"].Val != "asimi" {
+		t.Errorf("expected originator header 'asimi', got %q", headers["originator"].Val)
 	}
 }
 

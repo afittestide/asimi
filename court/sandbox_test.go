@@ -633,7 +633,14 @@ func TestRitualAndDocInvocationsNameExistingRecipes(t *testing.T) {
 	assert.Contains(t, strings.Join(readiness.Given, "\n"), "!just get-vuln",
 		"verify-release-readiness must invoke the real `just get-vuln` gate (edict 1032)")
 
-	for _, doc := range []string{"intent/docs/release-management.md", "intent/docs/security.md"} {
+	for _, doc := range []string{
+		"intent/docs/release-management.md",
+		"intent/docs/security.md",
+		// The allowlist header names the gate recipe too; it was stale
+		// ("just get-threats") long after the rename, unseen because this
+		// guard did not read it (e1156).
+		"security/vuln-allowlist.txt",
+	} {
 		for _, name := range recipeInvocations(readRootFile(t, doc)) {
 			assert.True(t, recipes[name],
 				"%s names `just %s`, which no Justfile recipe defines", doc, name)

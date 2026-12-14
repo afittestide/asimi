@@ -1,14 +1,21 @@
 # Accepted govulncheck findings — see intent/docs/security.md for the justification.
-# One vulnerability ID per line. The `just get-threats` gate fails on any finding
+# One vulnerability ID per line. The `just get-vuln` gate fails on any finding
 # NOT listed here; it also notes (does not block) any entry here that no longer
 # matches a finding, since a stale entry needs re-review.
 #
-# GO-2026-6911: mark3labs/mcp-go has no fixed release (Fixed in: N/A). The
-# vulnerable transport.StreamableHTTP symbols are pulled in transitively by
-# bifrost, but InitBifrost leaves schemas.BifrostConfig.MCPConfig nil and
-# court/mcp constructs Bifrost's MCPManager strictly for stdio transport
-# (MCPConnectionTypeSTDIO). HTTP, SSE, Streamable-HTTP, and URL-based MCP
-# configs are rejected fail-closed at config load and bridge initialization, so
-# the vulnerable StreamableHTTP code path is never exercised. Re-review when
-# bifrost bumps mcp-go or before enabling any remote MCP transport.
+# GO-2026-6911: still unfixed in the mcp-go that bifrost v1.20.0 builds
+# against. Bifrost's go.mod replaces github.com/mark3labs/mcp-go with the fork
+# github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289 (upstream v1.5.0
+# content). That fork predates the fix (upstream v1.5.1-0.20261109144041) and
+# still ships transports with no redirect/origin policy. Note that govulncheck
+# no longer reports this ID: the advisory is keyed to the mark3labs module path,
+# which the replace renames out of the scan. The entry is kept deliberately —
+# the code is vulnerable, only the scanner's view changed — so `just get-vuln`
+# will list it as a stale entry. Do not remove it until bifrost's replace moves
+# to a fixed mcp-go. The acceptance itself is unchanged: InitBifrost leaves
+# schemas.BifrostConfig.MCPConfig nil and court/mcp constructs Bifrost's
+# MCPManager strictly for stdio transport (MCPConnectionTypeSTDIO). HTTP, SSE,
+# Streamable-HTTP, and URL-based MCP configs are rejected fail-closed at config
+# load and bridge initialization, so the vulnerable transport code paths are
+# never exercised. See intent/docs/security.md.
 GO-2026-6911

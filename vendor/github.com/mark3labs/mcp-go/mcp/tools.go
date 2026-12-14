@@ -1,14 +1,18 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"net/http"
+	"os"
 	"reflect"
+	"slices"
 	"strconv"
-
-	"github.com/invopop/jsonschema"
+	"strings"
 )
 
 var errToolSchemaConflict = errors.New("provide either InputSchema or RawInputSchema, not both")
@@ -39,11 +43,15 @@ type ListToolsResult struct {
 // should be reported as an MCP error response.
 type CallToolResult struct {
 	Result
+	MultiRoundTripResult
 	Content []Content `json:"content"` // Can be TextContent, ImageContent, AudioContent, or EmbeddedResource
 	// Structured content returned as a JSON object in the structuredContent field of a result.
 	// For backwards compatibility, a tool that returns structured content SHOULD also return
 	// functionally equivalent unstructured content.
 	StructuredContent any `json:"structuredContent,omitempty"`
+	// RawStructuredContent preserves the original JSON bytes for structuredContent when
+	// unmarshaled from a wire message.
+	RawStructuredContent json.RawMessage `json:"-"`
 	// Whether the tool call ended in an error.
 	//
 	// If not set, this is assumed to be false (the call was successful).
@@ -58,9 +66,14 @@ type CallToolRequest struct {
 }
 
 type CallToolParams struct {
-	Name      string `json:"name"`
-	Arguments any    `json:"arguments,omitempty"`
-	Meta      *Meta  `json:"_meta,omitempty"`
+	Name      string      `json:"name"`
+	Arguments any         `json:"arguments,omitempty"`
+	Meta      *Meta       `json:"_meta,omitempty"`
+	Task      *TaskParams `json:"task,omitempty"`
+	MultiRoundTripParams
+	// RawArguments preserves the original JSON bytes for arguments when unmarshaled
+	// from a wire message. This avoids precision loss for integers above 2^53.
+	RawArguments json.RawMessage `json:"-"`
 }
 
 // GetArguments returns the Arguments as map[string]any for backward compatibility
@@ -72,17 +85,24 @@ func (r CallToolRequest) GetArguments() map[string]any {
 	return nil
 }
 
-// GetRawArguments returns the Arguments as-is without type conversion
-// This allows users to access the raw arguments in any format
+// GetRawArguments returns the original arguments payload when available.
+// For JSON-RPC requests this is json.RawMessage; otherwise it falls back to Arguments.
 func (r CallToolRequest) GetRawArguments() any {
+	if len(r.Params.RawArguments) > 0 {
+		return r.Params.RawArguments
+	}
 	return r.Params.Arguments
 }
 
 // BindArguments unmarshals the Arguments into the provided struct
 // This is useful for working with strongly-typed arguments
 func (r CallToolRequest) BindArguments(target any) error {
-	if target == nil || reflect.ValueOf(target).Kind() != reflect.Ptr {
+	if target == nil || reflect.ValueOf(target).Kind() != reflect.Pointer {
 		return fmt.Errorf("target must be a non-nil pointer")
+	}
+
+	if len(r.Params.RawArguments) > 0 {
+		return json.Unmarshal(r.Params.RawArguments, target)
 	}
 
 	// Fast-path: already raw JSON
@@ -109,6 +129,59 @@ func (r CallToolRequest) GetString(key string, defaultValue string) string {
 	return defaultValue
 }
 
+// UnmarshalJSON preserves the original arguments JSON while also populating Arguments.
+func (p *CallToolParams) UnmarshalJSON(data []byte) error {
+	type params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Meta      *Meta           `json:"_meta,omitempty"`
+		Task      *TaskParams     `json:"task,omitempty"`
+		MultiRoundTripParams
+	}
+
+	var raw params
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	p.Name = raw.Name
+	p.Meta = raw.Meta
+	p.Task = raw.Task
+	p.MultiRoundTripParams = raw.MultiRoundTripParams
+	p.Arguments = nil
+	p.RawArguments = nil
+
+	if len(raw.Arguments) == 0 {
+		return nil
+	}
+
+	p.RawArguments = raw.Arguments
+	return json.Unmarshal(raw.Arguments, &p.Arguments)
+}
+
+// MarshalJSON re-emits preserved raw arguments when available.
+func (p CallToolParams) MarshalJSON() ([]byte, error) {
+	if len(p.RawArguments) > 0 {
+		type params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments,omitempty"`
+			Meta      *Meta           `json:"_meta,omitempty"`
+			Task      *TaskParams     `json:"task,omitempty"`
+			MultiRoundTripParams
+		}
+		return json.Marshal(params{
+			Name:                 p.Name,
+			Arguments:            p.RawArguments,
+			Meta:                 p.Meta,
+			Task:                 p.Task,
+			MultiRoundTripParams: p.MultiRoundTripParams,
+		})
+	}
+
+	type alias CallToolParams
+	return json.Marshal(alias(p))
+}
+
 // RequireString returns a string argument by key, or an error if not found or not a string
 func (r CallToolRequest) RequireString(key string) (string, error) {
 	args := r.GetArguments()
@@ -121,6 +194,41 @@ func (r CallToolRequest) RequireString(key string) (string, error) {
 	return "", fmt.Errorf("required argument %q not found", key)
 }
 
+// rawIntArgument parses an exact int argument from RawArguments when present.
+func (r CallToolRequest) rawIntArgument(key string) (int, bool) {
+	if len(r.Params.RawArguments) == 0 {
+		return 0, false
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(r.Params.RawArguments, &rawMap); err != nil {
+		return 0, false
+	}
+	rawVal, ok := rawMap[key]
+	if !ok {
+		return 0, false
+	}
+	s := strings.TrimSpace(string(rawVal))
+	if i, err := strconv.Atoi(s); err == nil {
+		return i, true
+	}
+	if len(s) > 64 || !strings.ContainsAny(s, ".eE") {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || (f > -1 && f < 1) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
+		return 0, false
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok || !rat.IsInt() {
+		return 0, false
+	}
+	i, err := strconv.Atoi(rat.Num().String())
+	if err != nil {
+		return 0, false
+	}
+	return i, true
+}
+
 // GetInt returns an int argument by key, or the default value if not found
 func (r CallToolRequest) GetInt(key string, defaultValue int) int {
 	args := r.GetArguments()
@@ -129,6 +237,9 @@ func (r CallToolRequest) GetInt(key string, defaultValue int) int {
 		case int:
 			return v
 		case float64:
+			if i, ok := r.rawIntArgument(key); ok {
+				return i
+			}
 			return int(v)
 		case string:
 			if i, err := strconv.Atoi(v); err == nil {
@@ -147,6 +258,9 @@ func (r CallToolRequest) RequireInt(key string) (int, error) {
 		case int:
 			return v, nil
 		case float64:
+			if i, ok := r.rawIntArgument(key); ok {
+				return i, nil
+			}
 			return int(v), nil
 		case string:
 			if i, err := strconv.Atoi(v); err == nil {
@@ -329,8 +443,8 @@ func (r CallToolRequest) RequireIntSlice(key string) ([]int, error) {
 				case float64:
 					result = append(result, int(num))
 				case string:
-					if i, err := strconv.Atoi(num); err == nil {
-						result = append(result, i)
+					if n, err := strconv.Atoi(num); err == nil {
+						result = append(result, n)
 					} else {
 						return nil, fmt.Errorf("item %d in argument %q cannot be converted to int", i, key)
 					}
@@ -479,6 +593,12 @@ func (r CallToolResult) MarshalJSON() ([]byte, error) {
 		m["_meta"] = r.Meta
 	}
 
+	// resultType is required from protocol version 2026-07-28 onward, and
+	// omitted when replying to a client using an earlier version.
+	if r.ResultType != "" {
+		m["resultType"] = r.ResultType
+	}
+
 	// Marshal Content array
 	content := make([]any, len(r.Content))
 	for i, c := range r.Content {
@@ -487,7 +607,9 @@ func (r CallToolResult) MarshalJSON() ([]byte, error) {
 	m["content"] = content
 
 	// Marshal StructuredContent if present
-	if r.StructuredContent != nil {
+	if trimmed := bytes.TrimSpace(r.RawStructuredContent); len(trimmed) > 0 && (r.StructuredContent == nil || !bytes.Equal(trimmed, []byte("null"))) {
+		m["structuredContent"] = json.RawMessage(r.RawStructuredContent)
+	} else if r.StructuredContent != nil {
 		m["structuredContent"] = r.StructuredContent
 	}
 
@@ -496,50 +618,59 @@ func (r CallToolResult) MarshalJSON() ([]byte, error) {
 		m["isError"] = r.IsError
 	}
 
+	// Multi round-trip fields, present only when the server is asking the
+	// client for more input before it can complete the call (SEP-2322).
+	if len(r.InputRequests) > 0 {
+		m["inputRequests"] = r.InputRequests
+	}
+	if r.RequestState != "" {
+		m["requestState"] = r.RequestState
+	}
+
 	return json.Marshal(m)
 }
 
 // UnmarshalJSON implements custom JSON unmarshaling for CallToolResult
 func (r *CallToolResult) UnmarshalJSON(data []byte) error {
-	var raw map[string]any
+	type result struct {
+		Meta              *Meta             `json:"_meta,omitempty"`
+		ResultType        ResultType        `json:"resultType,omitempty"`
+		Content           []json.RawMessage `json:"content"`
+		StructuredContent json.RawMessage   `json:"structuredContent,omitempty"`
+		IsError           bool              `json:"isError,omitempty"`
+		InputRequests     InputRequests     `json:"inputRequests,omitempty"`
+		RequestState      string            `json:"requestState,omitempty"`
+	}
+
+	var raw result
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 
-	// Unmarshal Meta
-	if meta, ok := raw["_meta"]; ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			r.Meta = NewMetaFromMap(metaMap)
-		}
-	}
+	r.Meta = raw.Meta
+	r.ResultType = raw.ResultType
+	r.IsError = raw.IsError
+	r.InputRequests = raw.InputRequests
+	r.RequestState = raw.RequestState
 
-	// Unmarshal Content array
-	if contentRaw, ok := raw["content"]; ok {
-		if contentArray, ok := contentRaw.([]any); ok {
-			r.Content = make([]Content, len(contentArray))
-			for i, item := range contentArray {
-				itemBytes, err := json.Marshal(item)
-				if err != nil {
-					return err
-				}
-				content, err := UnmarshalContent(itemBytes)
-				if err != nil {
-					return err
-				}
-				r.Content[i] = content
+	r.Content = nil
+	if raw.Content != nil {
+		r.Content = make([]Content, len(raw.Content))
+		for i, item := range raw.Content {
+			content, err := UnmarshalContent(item)
+			if err != nil {
+				return err
 			}
+			r.Content[i] = content
 		}
 	}
 
-	// Unmarshal StructuredContent if present
-	if structured, ok := raw["structuredContent"]; ok {
-		r.StructuredContent = structured
-	}
-
-	// Unmarshal IsError
-	if isError, ok := raw["isError"]; ok {
-		if isErrorBool, ok := isError.(bool); ok {
-			r.IsError = isErrorBool
+	r.RawStructuredContent = nil
+	r.StructuredContent = nil
+	if len(raw.StructuredContent) > 0 {
+		r.RawStructuredContent = append(json.RawMessage(nil), raw.StructuredContent...)
+		if err := json.Unmarshal(raw.StructuredContent, &r.StructuredContent); err != nil {
+			return err
 		}
 	}
 
@@ -553,12 +684,33 @@ type ToolListChangedNotification struct {
 	Notification
 }
 
+// TaskSupport indicates how a tool supports task augmentation.
+type TaskSupport string
+
+const (
+	// TaskSupportForbidden means the tool cannot be invoked as a task (default).
+	TaskSupportForbidden TaskSupport = "forbidden"
+	// TaskSupportOptional means the tool can be invoked as a task or normally.
+	TaskSupportOptional TaskSupport = "optional"
+	// TaskSupportRequired means the tool must be invoked as a task.
+	TaskSupportRequired TaskSupport = "required"
+)
+
+// ToolExecution describes execution behavior for a tool.
+type ToolExecution struct {
+	// TaskSupport indicates whether the tool supports task augmentation.
+	TaskSupport TaskSupport `json:"taskSupport,omitempty"`
+}
+
 // Tool represents the definition for a tool the client can call.
 type Tool struct {
 	// Meta is a metadata object that is reserved by MCP for storing additional information.
 	Meta *Meta `json:"_meta,omitempty"`
 	// The name of the tool.
 	Name string `json:"name"`
+	// Title is an optional human-readable, UI-friendly display name for the tool.
+	// If not provided, clients should use Annotations.Title (if set) and fall back to Name.
+	Title string `json:"title,omitempty"`
 	// A human-readable description of the tool.
 	Description string `json:"description,omitempty"`
 	// A JSON Schema object defining the expected parameters for the tool.
@@ -566,11 +718,17 @@ type Tool struct {
 	// Alternative to InputSchema - allows arbitrary JSON Schema to be provided
 	RawInputSchema json.RawMessage `json:"-"` // Hide this from JSON marshaling
 	// A JSON Schema object defining the expected output returned by the tool .
-	OutputSchema ToolOutputSchema `json:"outputSchema,omitempty"`
+	OutputSchema ToolOutputSchema `json:"outputSchema,omitzero"`
 	// Optional JSON Schema defining expected output structure
 	RawOutputSchema json.RawMessage `json:"-"` // Hide this from JSON marshaling
 	// Optional properties describing tool behavior
 	Annotations ToolAnnotation `json:"annotations"`
+	// Support for deferred loading
+	DeferLoading bool `json:"defer_loading,omitempty"`
+	// Icons provides visual identifiers for the tool
+	Icons []Icon `json:"icons,omitempty"`
+	// Execution describes execution behavior for the tool
+	Execution *ToolExecution `json:"execution,omitempty"`
 }
 
 // GetName returns the name of the tool.
@@ -586,13 +744,16 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 
 	// Add the name and description
 	m["name"] = t.Name
+	if t.Title != "" {
+		m["title"] = t.Title
+	}
 	if t.Description != "" {
 		m["description"] = t.Description
 	}
 
 	// Determine which input schema to use
 	if t.RawInputSchema != nil {
-		if t.InputSchema.Type != "" {
+		if t.InputSchema.Type != "" || t.InputSchema.Types != nil {
 			return nil, fmt.Errorf("tool %s has both InputSchema and RawInputSchema set: %w", t.Name, errToolSchemaConflict)
 		}
 		m["inputSchema"] = t.RawInputSchema
@@ -603,19 +764,33 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 
 	// Add output schema if present
 	if t.RawOutputSchema != nil {
-		if t.OutputSchema.Type != "" {
+		if t.OutputSchema.Type != "" || t.OutputSchema.Types != nil {
 			return nil, fmt.Errorf("tool %s has both OutputSchema and RawOutputSchema set: %w", t.Name, errToolSchemaConflict)
 		}
 		m["outputSchema"] = t.RawOutputSchema
-	} else if t.OutputSchema.Type != "" { // If no output schema is specified, do not return anything
+	} else if t.OutputSchema.Type != "" || t.OutputSchema.Types != nil {
 		m["outputSchema"] = t.OutputSchema
 	}
 
-	m["annotations"] = t.Annotations
+	if t.Annotations != (ToolAnnotation{}) {
+		m["annotations"] = t.Annotations
+	}
+
+	if t.DeferLoading {
+		m["defer_loading"] = t.DeferLoading
+	}
 
 	// Marshal Meta if present
 	if t.Meta != nil {
 		m["_meta"] = t.Meta
+	}
+
+	if t.Icons != nil {
+		m["icons"] = t.Icons
+	}
+
+	if t.Execution != nil {
+		m["execution"] = t.Execution
 	}
 
 	return json.Marshal(m)
@@ -623,44 +798,216 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 
 // ToolArgumentsSchema represents a JSON Schema for tool arguments.
 type ToolArgumentsSchema struct {
-	Defs       map[string]any `json:"$defs,omitempty"`
-	Type       string         `json:"type"`
-	Properties map[string]any `json:"properties,omitempty"`
-	Required   []string       `json:"required,omitempty"`
+	Defs map[string]any `json:"$defs,omitempty"`
+	Type string         `json:"type"`
+	// Types holds an array-valued JSON Schema type, including a single-element
+	// array. Type remains a string for compatibility and takes precedence when
+	// non-empty. Decoding a string clears Types; decoding an array clears Type.
+	Types                []string       `json:"-"`
+	Properties           map[string]any `json:"properties"`
+	Required             []string       `json:"required,omitempty"`
+	AdditionalProperties any            `json:"additionalProperties,omitempty"`
+	// AdditionalFields contains unmodeled top-level JSON Schema keywords.
+	// Modeled names (type, properties, required, additionalProperties, $defs,
+	// and the compatibility alias definitions) are reserved and cannot override
+	// structured fields, even when those fields are omitted.
+	AdditionalFields map[string]any `json:"-"`
+	// PropertyOrder is the marshal order of the top-level Properties keys.
+	// UnmarshalJSON sets it from the "properties" object. Names that are not
+	// in Properties are skipped, and keys that are not listed follow in
+	// sorted order. A nil PropertyOrder marshals all keys in sorted order.
+	PropertyOrder []string `json:"-"`
 }
 
-type ToolInputSchema ToolArgumentsSchema // For retro-compatibility
+// ToolInputSchema remains a named type for retro-compatibility, so its JSON
+// methods explicitly forward to ToolArgumentsSchema.
+type ToolInputSchema ToolArgumentsSchema
+
 type ToolOutputSchema ToolArgumentsSchema
 
 // MarshalJSON implements the json.Marshaler interface for ToolInputSchema.
+func (tis ToolInputSchema) MarshalJSON() ([]byte, error) {
+	return ToolArgumentsSchema(tis).MarshalJSON()
+}
+
+// MarshalJSON implements the json.Marshaler interface for ToolOutputSchema.
+func (tis ToolOutputSchema) MarshalJSON() ([]byte, error) {
+	return ToolArgumentsSchema(tis).MarshalJSON()
+}
+
+// MarshalJSON implements the json.Marshaler interface for ToolArgumentsSchema.
 func (tis ToolArgumentsSchema) MarshalJSON() ([]byte, error) {
+	return toolArgumentsSchemaMarshalJSON(tis)
+}
+
+// UnmarshalJSON implements the json.Unmarshaler interface for ToolInputSchema.
+func (tis *ToolInputSchema) UnmarshalJSON(data []byte) error {
+	return (*ToolArgumentsSchema)(tis).UnmarshalJSON(data)
+}
+
+// UnmarshalJSON implements the json.Unmarshaler interface for ToolOutputSchema.
+func (tis *ToolOutputSchema) UnmarshalJSON(data []byte) error {
+	return (*ToolArgumentsSchema)(tis).UnmarshalJSON(data)
+}
+
+// UnmarshalJSON implements the json.Unmarshaler interface for ToolArgumentsSchema.
+func (tis *ToolArgumentsSchema) UnmarshalJSON(data []byte) error {
+	return toolArgumentsSchemaUnmarshalJSON(data, tis)
+}
+
+// isModeledToolSchemaKeyword identifies names reserved for structured fields.
+func isModeledToolSchemaKeyword(key string) bool {
+	switch key {
+	case "type", "properties", "required", "additionalProperties", "$defs", "definitions":
+		return true
+	default:
+		return false
+	}
+}
+
+// toolArgumentsSchemaMarshalJSON handles the fields stored in ToolArgumentsSchema when json.Marshaler is called
+func toolArgumentsSchemaMarshalJSON(tis ToolArgumentsSchema) ([]byte, error) {
 	m := make(map[string]any)
+	for key, value := range tis.AdditionalFields {
+		if !isModeledToolSchemaKeyword(key) {
+			m[key] = value
+		}
+	}
 	m["type"] = tis.Type
+	if tis.Type == "" && tis.Types != nil {
+		m["type"] = tis.Types
+	}
 
 	if tis.Defs != nil {
 		m["$defs"] = tis.Defs
 	}
 
 	// Marshal Properties to '{}' rather than `nil` when its length equals zero
-	if tis.Properties != nil {
+	switch {
+	case tis.PropertyOrder != nil:
+		properties, err := marshalOrderedProperties(tis.Properties, tis.PropertyOrder)
+		if err != nil {
+			return nil, err
+		}
+		m["properties"] = properties
+	case tis.Properties != nil:
 		m["properties"] = tis.Properties
+	default:
+		m["properties"] = map[string]any{}
 	}
 
+	// Marshal Required to '[]' rather than `nil` when its length equals zero
 	if len(tis.Required) > 0 {
 		m["required"] = tis.Required
+	} else {
+		m["required"] = []string{}
+	}
+
+	if tis.AdditionalProperties != nil {
+		m["additionalProperties"] = tis.AdditionalProperties
 	}
 
 	return json.Marshal(m)
 }
 
-// UnmarshalJSON implements the json.Unmarshaler interface for ToolArgumentsSchema.
+// marshalOrderedProperties encodes properties as a JSON object. Keys listed in
+// order come first, names not in properties are skipped, and the remaining
+// keys follow in sorted order. Keys and values go through json.Marshal, so
+// escaping matches the encoding of a map.
+func marshalOrderedProperties(properties map[string]any, order []string) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	written := make(map[string]bool, len(properties))
+	writeProperty := func(name string) error {
+		key, err := json.Marshal(name)
+		if err != nil {
+			return err
+		}
+		value, err := json.Marshal(properties[name])
+		if err != nil {
+			return err
+		}
+		if len(written) > 0 {
+			buf.WriteByte(',')
+		}
+		written[name] = true
+		buf.Write(key)
+		buf.WriteByte(':')
+		buf.Write(value)
+		return nil
+	}
+
+	for _, name := range order {
+		if _, ok := properties[name]; !ok || written[name] {
+			continue
+		}
+		if err := writeProperty(name); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(written) < len(properties) {
+		rest := make([]string, 0, len(properties)-len(written))
+		for name := range properties {
+			if !written[name] {
+				rest = append(rest, name)
+			}
+		}
+		slices.Sort(rest)
+		for _, name := range rest {
+			if err := writeProperty(name); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+// propertyOrder returns the keys of the JSON object raw in the order they
+// appear, keeping the first position of a duplicate key. It returns nil when
+// raw is not an object or has no keys.
+func propertyOrder(raw json.RawMessage) []string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil
+	}
+
+	var order []string
+	seen := make(map[string]bool)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		name, ok := tok.(string)
+		if !ok {
+			return nil
+		}
+		if !seen[name] {
+			seen[name] = true
+			order = append(order, name)
+		}
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil
+		}
+	}
+	return order
+}
+
 // It handles both "$defs" (JSON Schema 2019-09+) and "definitions" (JSON Schema draft-07)
 // by reading either field and storing it in the Defs field.
-func (tis *ToolArgumentsSchema) UnmarshalJSON(data []byte) error {
+func toolArgumentsSchemaUnmarshalJSON(data []byte, tis *ToolArgumentsSchema) error {
 	// Use a temporary type to avoid infinite recursion
 	type Alias ToolArgumentsSchema
 	aux := &struct {
-		Definitions map[string]any `json:"definitions,omitempty"`
+		Definitions map[string]any  `json:"definitions,omitempty"`
+		Type        json.RawMessage `json:"type"`
+		// Properties shadows Alias.Properties so the raw bytes keep the key order.
+		Properties json.RawMessage `json:"properties"`
 		*Alias
 	}{
 		Alias: (*Alias)(tis),
@@ -669,13 +1016,76 @@ func (tis *ToolArgumentsSchema) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, aux); err != nil {
 		return err
 	}
-
-	// If $defs wasn't provided but definitions was, use definitions
-	if tis.Defs == nil && aux.Definitions != nil {
-		tis.Defs = aux.Definitions
+	if len(aux.Type) > 0 {
+		if bytes.TrimSpace(aux.Type)[0] == '[' {
+			var types []string
+			if err := json.Unmarshal(aux.Type, &types); err != nil {
+				return fmt.Errorf("decode schema type array: %w", err)
+			}
+			tis.Type = ""
+			tis.Types = types
+		} else {
+			if err := json.Unmarshal(aux.Type, &tis.Type); err != nil {
+				return fmt.Errorf("decode schema type: %w", err)
+			}
+			tis.Types = nil
+		}
 	}
 
+	if aux.Properties != nil {
+		if err := json.Unmarshal(aux.Properties, &tis.Properties); err != nil {
+			return err
+		}
+		tis.PropertyOrder = propertyOrder(aux.Properties)
+	}
+
+	var additionalFields map[string]any
+	if err := json.Unmarshal(data, &additionalFields); err != nil {
+		return err
+	}
+	for key := range additionalFields {
+		if isModeledToolSchemaKeyword(key) {
+			delete(additionalFields, key)
+		}
+	}
+	if len(additionalFields) == 0 {
+		additionalFields = nil
+	}
+
+	// If $defs wasn't provided but definitions was, use definitions.
+	// Marshaling re-emits Defs as "$defs", so local "#/definitions/..." $ref
+	// pointers must be rewritten to "#/$defs/..." or the round-tripped schema
+	// carries dangling references that strict validators reject.
+	if tis.Defs == nil && aux.Definitions != nil {
+		tis.Defs = aux.Definitions
+		rewriteDraft07LocalRefs(tis.Defs)
+		rewriteDraft07LocalRefs(tis.Properties)
+		rewriteDraft07LocalRefs(tis.AdditionalProperties)
+		rewriteDraft07LocalRefs(additionalFields)
+	}
+
+	tis.AdditionalFields = additionalFields
 	return nil
+}
+
+// rewriteDraft07LocalRefs rewrites local draft-07 "#/definitions/..." $ref
+// pointers to their 2019-09+ "#/$defs/..." equivalent in place. It walks
+// nested maps and slices; non-local refs are left untouched.
+func rewriteDraft07LocalRefs(node any) {
+	const draft07Prefix = "#/definitions/"
+	switch v := node.(type) {
+	case map[string]any:
+		if ref, ok := v["$ref"].(string); ok && strings.HasPrefix(ref, draft07Prefix) {
+			v["$ref"] = "#/$defs/" + ref[len(draft07Prefix):]
+		}
+		for _, child := range v {
+			rewriteDraft07LocalRefs(child)
+		}
+	case []any:
+		for _, child := range v {
+			rewriteDraft07LocalRefs(child)
+		}
+	}
 }
 
 type ToolAnnotation struct {
@@ -755,33 +1165,60 @@ func WithDescription(description string) ToolOption {
 	}
 }
 
+// WithToolTitle sets the optional human-readable display title for the Tool.
+// Per the MCP spec, clients should prefer Title over Annotations.Title and Name for display.
+func WithToolTitle(title string) ToolOption {
+	return func(t *Tool) {
+		t.Title = title
+	}
+}
+
+// WithDeferLoading sets the defer_loading flag for the tool.
+// This is used to implement dynamic tool loading/searching patterns.
+func WithDeferLoading(deferLoading bool) ToolOption {
+	return func(t *Tool) {
+		t.DeferLoading = deferLoading
+	}
+}
+
 // WithInputSchema creates a ToolOption that sets the input schema for a tool.
 // It accepts any Go type, usually a struct, and automatically generates a JSON schema from it.
 func WithInputSchema[T any]() ToolOption {
 	return func(t *Tool) {
-		var zero T
-
-		// Generate schema using invopop/jsonschema library
-		// Configure reflector to generate clean, MCP-compatible schemas
-		reflector := jsonschema.Reflector{
-			DoNotReference:            true, // Removes $defs map, outputs entire structure inline
-			Anonymous:                 true, // Hides auto-generated Schema IDs
-			AllowAdditionalProperties: true, // Removes additionalProperties: false
+		schema, err := schemaFor[T]()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return
 		}
-		schema := reflector.Reflect(zero)
 
-		// Clean up schema for MCP compliance
-		schema.Version = "" // Remove $schema field
-
-		// Convert to raw JSON for MCP
 		mcpSchema, err := json.Marshal(schema)
 		if err != nil {
-			// Skip and maintain backward compatibility
 			return
 		}
 
 		t.InputSchema.Type = ""
+		t.InputSchema.Types = nil
 		t.RawInputSchema = json.RawMessage(mcpSchema)
+	}
+}
+
+// WithToolIcons adds icons to the Tool.
+// Icons provide visual identifiers for the tool.
+func WithToolIcons(icons ...Icon) ToolOption {
+	return func(t *Tool) {
+		t.Icons = icons
+	}
+}
+
+// WithTaskSupport sets the task support mode for the tool.
+// It configures whether the tool can be invoked as a task (asynchronously).
+// Valid values are TaskSupportForbidden (default), TaskSupportOptional, or TaskSupportRequired.
+func WithTaskSupport(support TaskSupport) ToolOption {
+	return func(t *Tool) {
+		if t.Execution == nil {
+			t.Execution = &ToolExecution{}
+		}
+		t.Execution.TaskSupport = support
 	}
 }
 
@@ -792,6 +1229,10 @@ func WithInputSchema[T any]() ToolOption {
 // check that out before using this.
 func WithRawInputSchema(schema json.RawMessage) ToolOption {
 	return func(t *Tool) {
+		if schema != nil {
+			t.InputSchema.Type = ""
+			t.InputSchema.Types = nil
+		}
 		t.RawInputSchema = schema
 	}
 }
@@ -800,36 +1241,29 @@ func WithRawInputSchema(schema json.RawMessage) ToolOption {
 // It accepts any Go type, usually a struct, and automatically generates a JSON schema from it.
 func WithOutputSchema[T any]() ToolOption {
 	return func(t *Tool) {
-		var zero T
-
-		// Generate schema using invopop/jsonschema library
-		// Configure reflector to generate clean, MCP-compatible schemas
-		reflector := jsonschema.Reflector{
-			DoNotReference:            true, // Removes $defs map, outputs entire structure inline
-			Anonymous:                 true, // Hides auto-generated Schema IDs
-			AllowAdditionalProperties: true, // Removes additionalProperties: false
+		schema, err := schemaFor[T]()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return
 		}
-		schema := reflector.Reflect(zero)
 
-		// Clean up schema for MCP compliance
-		schema.Version = "" // Remove $schema field
-
-		// Convert to raw JSON for MCP
 		mcpSchema, err := json.Marshal(schema)
 		if err != nil {
-			// Skip and maintain backward compatibility
 			return
 		}
 
-		// Retrieve the schema from raw JSON
-		if err := json.Unmarshal(mcpSchema, &t.OutputSchema); err != nil {
-			// Skip and maintain backward compatibility
+		var outputSchema ToolOutputSchema
+		if err := json.Unmarshal(mcpSchema, &outputSchema); err != nil {
 			return
 		}
+		t.OutputSchema = outputSchema
 
 		// Always set the type to "object" as of the current MCP spec
 		// https://modelcontextprotocol.io/specification/2025-06-18/server/tools#output-schema
 		t.OutputSchema.Type = "object"
+		// Decoding the generated schema recorded struct field order. Clear it
+		// so these tools keep emitting properties sorted by name.
+		t.OutputSchema.PropertyOrder = nil
 	}
 }
 
@@ -841,6 +1275,15 @@ func WithOutputSchema[T any]() ToolOption {
 func WithRawOutputSchema(schema json.RawMessage) ToolOption {
 	return func(t *Tool) {
 		t.RawOutputSchema = schema
+	}
+}
+
+// WithoutDefaultAnnotations clears the default hints that NewTool sets, so the
+// tool sends no annotations unless later options set some. Place it before
+// any other annotation option, since it clears those set before it.
+func WithoutDefaultAnnotations() ToolOption {
+	return func(t *Tool) {
+		t.Annotations = ToolAnnotation{}
 	}
 }
 
@@ -888,6 +1331,15 @@ func WithIdempotentHintAnnotation(value bool) ToolOption {
 func WithOpenWorldHintAnnotation(value bool) ToolOption {
 	return func(t *Tool) {
 		t.Annotations.OpenWorldHint = &value
+	}
+}
+
+// WithSchemaAdditionalProperties sets the additionalProperties field on the tool's input schema.
+// It accepts false (disallow extra properties), true (allow any), or a schema map
+// to validate additional properties against.
+func WithSchemaAdditionalProperties(schema any) ToolOption {
+	return func(t *Tool) {
+		t.InputSchema.AdditionalProperties = schema
 	}
 }
 
@@ -967,33 +1419,33 @@ func Pattern(pattern string) PropertyOption {
 // Number Property Options
 //
 
-// DefaultNumber sets the default value for a number property.
+// DefaultNumber sets the default value for a number or integer property.
 // This value will be used if the property is not explicitly provided.
-func DefaultNumber(value float64) PropertyOption {
+func DefaultNumber[T int | int64 | float64](value T) PropertyOption {
 	return func(schema map[string]any) {
 		schema["default"] = value
 	}
 }
 
-// Max sets the maximum value for a number property.
+// Max sets the maximum value for a number or integer property.
 // The number value must not exceed this maximum.
-func Max(max float64) PropertyOption {
+func Max[T int | int64 | float64](max T) PropertyOption {
 	return func(schema map[string]any) {
 		schema["maximum"] = max
 	}
 }
 
-// Min sets the minimum value for a number property.
+// Min sets the minimum value for a number or integer property.
 // The number value must not be less than this minimum.
-func Min(min float64) PropertyOption {
+func Min[T int | int64 | float64](min T) PropertyOption {
 	return func(schema map[string]any) {
 		schema["minimum"] = min
 	}
 }
 
-// MultipleOf specifies that a number must be a multiple of the given value.
+// MultipleOf specifies that a number or integer must be a multiple of the given value.
 // The number value must be divisible by this value.
-func MultipleOf(value float64) PropertyOption {
+func MultipleOf[T int | int64 | float64](value T) PropertyOption {
 	return func(schema map[string]any) {
 		schema["multipleOf"] = value
 	}
@@ -1026,6 +1478,28 @@ func DefaultArray[T any](value []T) PropertyOption {
 //
 // Property Type Helpers
 //
+
+// WithInteger adds an integer property to the tool schema.
+// It accepts property options to configure the integer property's behavior and constraints.
+func WithInteger(name string, opts ...PropertyOption) ToolOption {
+	return func(t *Tool) {
+		schema := map[string]any{
+			"type": "integer",
+		}
+
+		for _, opt := range opts {
+			opt(schema)
+		}
+
+		// Remove required from property schema and add to InputSchema.required
+		if required, ok := schema["required"].(bool); ok && required {
+			delete(schema, "required")
+			t.InputSchema.Required = append(t.InputSchema.Required, name)
+		}
+
+		t.InputSchema.Properties[name] = schema
+	}
+}
 
 // WithBoolean adds a boolean property to the tool schema.
 // It accepts property options to configure the boolean property's behavior and constraints.
@@ -1299,6 +1773,35 @@ func WithNumberItems(opts ...PropertyOption) PropertyOption {
 
 		for _, opt := range opts {
 			opt(itemSchema)
+		}
+
+		schema["items"] = itemSchema
+	}
+}
+
+// WithIntegerItems configures an array's items to be of type integer.
+//
+// Supported options: Description(), DefaultNumber(), Min(), Max(), MultipleOf()
+// Note: Options like Required() are not valid for item schemas and will be ignored.
+//
+// Examples:
+//
+//	mcp.WithArray("ids", mcp.WithIntegerItems())
+//	mcp.WithArray("scores", mcp.WithIntegerItems(mcp.Min(0), mcp.Max(100)))
+//
+// Limitations: Only supports simple integer arrays. Use Items() for complex objects.
+func WithIntegerItems(opts ...PropertyOption) PropertyOption {
+	return func(schema map[string]any) {
+		itemSchema := map[string]any{
+			"type": "integer",
+		}
+
+		for _, opt := range opts {
+			opt(itemSchema)
+		}
+
+		if required, ok := itemSchema["required"].(bool); ok && required {
+			delete(itemSchema, "required")
 		}
 
 		schema["items"] = itemSchema

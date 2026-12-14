@@ -227,7 +227,7 @@ func NewBridge(opts BridgeOpts) (*Bridge, error) {
 		servers[srv.ID] = &ServerStatus{
 			ID:      srv.ID,
 			Name:    clientName,
-			State:   string(schemas.MCPConnectionStateDisconnected),
+			State:   string(MCPConnectionStateDisconnected),
 			Command: append([]string(nil), srv.Command...),
 		}
 	}
@@ -317,6 +317,16 @@ func (b *Bridge) Start(ctx context.Context) error {
 	b.wg.Add(1)
 	b.mu.Unlock()
 
+	// bifrost v1.20.0 stopped dialing clients inside NewMCPManager: construction
+	// only retains the configs, and the caller has to start the dial once every
+	// plugin is registered. Skipping it leaves every server disconnected with no
+	// discovered tools, so the bridge would look healthy while offering nothing.
+	if connector, ok := mgr.(interface {
+		ConnectConfiguredClients(context.Context, func(string))
+	}); ok {
+		connector.ConnectConfiguredClients(bridgeCtx, nil)
+	}
+
 	b.Reconcile(bridgeCtx)
 
 	go b.pollLoop(bridgeCtx)
@@ -387,7 +397,7 @@ func (b *Bridge) Stop() error {
 	b.rejected = make(map[toolKey]string)
 	b.failed = make(map[toolKey]string)
 	for _, st := range b.servers {
-		st.State = string(schemas.MCPConnectionStateDisconnected)
+		st.State = string(MCPConnectionStateDisconnected)
 		for i := range st.Tools {
 			st.Tools[i].Registered = false
 		}

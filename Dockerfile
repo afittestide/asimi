@@ -15,7 +15,7 @@
 # above stays unchanged):
 #   asimi --isolated-host --handsoff --event '{"provider":"github","event_type":"push","delivery_id":"...","received_at":"...","payload":{...}}'
 
-FROM --platform=$BUILDPLATFORM golang:1.26.10-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS builder
 
 ARG TARGETOS
 ARG TARGETARCH

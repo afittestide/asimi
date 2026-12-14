@@ -809,7 +809,7 @@ func makeConnCtx(t *testing.T, host string) context.Context {
 // integrationImage is a minimal public image the runner only passes to podman.
 // It needs bash + coreutils, which this has — so integration tests need no
 // sandbox build or tagging.
-const integrationImage = "docker.io/library/golang:1.26.10-bookworm"
+const integrationImage = "docker.io/library/golang:1.27.4-bookworm"
 
 // sandboxProjectRoot returns a temp dir the podman VM can bind-mount. On
 // macOS the machine shares /Users, /private and /var/folders but NOT /tmp,

@@ -2428,8 +2428,8 @@ func (s *Session) doGenerateLLMResponse(ctx context.Context, stream bool) (*resp
 			CacheRead:        cacheReadTokens(promptDetails),
 			CacheWrite:       cacheWriteTokens(promptDetails),
 			Reasoning:        reasoningTokens(completionDetails),
-			InputCost:        usageCost(reportedCost, func(c *schemas.BifrostCost) float64 { return c.InputTokensCost }),
-			OutputCost:       usageCost(reportedCost, func(c *schemas.BifrostCost) float64 { return c.OutputTokensCost }),
+			InputCost:        usageCost(reportedCost, func(c *schemas.BifrostCost) float64 { return c.InputCost }),
+			OutputCost:       usageCost(reportedCost, func(c *schemas.BifrostCost) float64 { return c.OutputCost }),
 			TotalCost:        usageCost(reportedCost, func(c *schemas.BifrostCost) float64 { return c.TotalCost }),
 		}, nil
 	}
@@ -2469,8 +2469,8 @@ func (s *Session) doGenerateLLMResponse(ctx context.Context, stream bool) (*resp
 		result.CacheRead = cacheReadTokens(resp.Usage.PromptTokensDetails)
 		result.CacheWrite = cacheWriteTokens(resp.Usage.PromptTokensDetails)
 		result.Reasoning = reasoningTokens(resp.Usage.CompletionTokensDetails)
-		result.InputCost = usageCost(resp.Usage.Cost, func(c *schemas.BifrostCost) float64 { return c.InputTokensCost })
-		result.OutputCost = usageCost(resp.Usage.Cost, func(c *schemas.BifrostCost) float64 { return c.OutputTokensCost })
+		result.InputCost = usageCost(resp.Usage.Cost, func(c *schemas.BifrostCost) float64 { return c.InputCost })
+		result.OutputCost = usageCost(resp.Usage.Cost, func(c *schemas.BifrostCost) float64 { return c.OutputCost })
 		result.TotalCost = usageCost(resp.Usage.Cost, func(c *schemas.BifrostCost) float64 { return c.TotalCost })
 	}
 	return result, nil

@@ -318,6 +318,61 @@ func TestStatusStructs_WireRoundTrip(t *testing.T) {
 	assert.Equal(t, in, jsonOut)
 }
 
+// TestWireState_PreservesAsimiVocabulary pins the translation added in e1156.
+// bifrost v1.20.0 dropped schemas.MCPConnectionStateConnected/Disconnected and
+// renamed its success state to "healthy", but ServerStatus.State is a plain
+// string published over RPC (court/court.go aliases it), so the wire vocabulary
+// must stay "connected"/"disconnected". Without this, a future upstream rename
+// could leak a provider word into the client's status output unnoticed.
+func TestWireState_PreservesAsimiVocabulary(t *testing.T) {
+	cases := []struct {
+		name string
+		in   schemas.MCPConnectionState
+		want string
+		why  string
+	}{
+		{
+			name: "healthy maps to the wire word connected",
+			in:   schemas.MCPConnectionStateHealthy,
+			want: "connected",
+			why:  "bifrost reports success as 'healthy'; asimi's RPC contract promises 'connected'",
+		},
+		{
+			name: "empty state is preserved as empty",
+			in:   "",
+			want: "",
+			why:  "an unreported state must not be fabricated into a success state",
+		},
+		{
+			name: "disconnected passes through unchanged",
+			in:   MCPConnectionStateDisconnected,
+			want: "disconnected",
+			why:  "failure-side vocabulary is unchanged upstream",
+		},
+		{
+			name: "unstable passes through unchanged",
+			in:   schemas.MCPConnectionStateUnstable,
+			want: "unstable",
+			why:  "only the success state was renamed upstream; the rest must not be rewritten",
+		},
+		{
+			name: "error passes through unchanged",
+			in:   schemas.MCPConnectionStateError,
+			want: "error",
+			why:  "MCPConnectionStateError survived v1.20.0 with the same value",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, wireState(tc.in), tc.why)
+		})
+	}
+
+	// The two constants asimi owns must keep the literals the wire format promises.
+	assert.Equal(t, "connected", string(MCPConnectionStateConnected))
+	assert.Equal(t, "disconnected", string(MCPConnectionStateDisconnected))
+}
+
 func TestMCPToolAdapter_SchemaExecutionPermissionsTimeoutTruncation(t *testing.T) {
 	earthRead, err := tools.ParsePermissions("r--------")
 	require.NoError(t, err)
@@ -584,7 +639,7 @@ func TestBridge_SyncPollingDBCacheAndStopCleanup(t *testing.T) {
 			{
 				Name:            "term",
 				ExecutionConfig: &schemas.MCPClientConfig{ID: "term", Name: "term"},
-				State:           schemas.MCPConnectionStateConnected,
+				State:           MCPConnectionStateConnected,
 			},
 		},
 		toolsByClient: map[string][]schemas.ChatTool{

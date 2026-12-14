@@ -3,6 +3,7 @@ package mcp
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -165,6 +166,14 @@ func (a *AgentModeExecutor) executeAgent(
 		ctx.SetValue(schemas.BifrostMCPAgentOriginalRequestID, originalRequestID)
 	}
 
+	// Every later turn continues the conversation turn 1 started, on the route that served
+	// it: the caller's request was routed once, and re-running routing per turn would
+	// re-stamp the requested route with the already-rewritten model and send turn 2 back to
+	// a primary that turn 1 fell back from. Core reads this to pin continuation turns.
+	servedRoute := adapter.routingInfo(currentResponse)
+	ctx.SetValue(schemas.BifrostContextKeyMCPAgentServedRoute, &servedRoute)
+	defer ctx.ClearValue(schemas.BifrostContextKeyMCPAgentServedRoute)
+
 	for depth < maxAgentDepth {
 		depth++
 		toolCalls := adapter.extractToolCalls(currentResponse)
@@ -175,6 +184,12 @@ func (a *AgentModeExecutor) executeAgent(
 		// Separate tools into auto-executable and non-auto-executable groups
 		var autoExecutableTools []schemas.ChatAssistantMessageToolCall
 		var nonAutoExecutableTools []schemas.ChatAssistantMessageToolCall
+		// Calls that point at code mode under a name the request never offered (a server called as a
+		// tool, ListToolFiles for listToolFiles): answered with how to reach it, so the loop goes on.
+		var guidedTools []schemas.ChatAssistantMessageToolCall
+		var guidedResults []*schemas.ChatMessage
+		var codeModeServers []codeModeServer
+		codeModeServersRead := false
 
 		for _, toolCall := range toolCalls {
 			if toolCall.Function.Name == nil {
@@ -184,8 +199,14 @@ func (a *AgentModeExecutor) executeAgent(
 			}
 
 			toolName := *toolCall.Function.Name
-			client := clientManager.GetClientForTool(toolName)
+			client, _ := clientManager.GetClientForTool(ctx, toolName)
 			if client == nil {
+				// A connect call reaches no upstream tool: it hands back a
+				// sign-in link or connects, so the model gets either inline.
+				if clientManager.ConnectToolClient(ctx, toolName) != nil {
+					autoExecutableTools = append(autoExecutableTools, toolCall)
+					continue
+				}
 				// Allow code mode list, read, and docs tools (all read-only operations)
 				if toolName == ToolTypeListToolFiles || toolName == ToolTypeReadToolFile || toolName == ToolTypeGetToolDocs {
 					autoExecutableTools = append(autoExecutableTools, toolCall)
@@ -257,6 +278,22 @@ func (a *AgentModeExecutor) executeAgent(
 					}
 					continue
 				}
+				// A name the request never offered that points at code mode: the model misread a server
+				// or a code mode tool. Tell it how to reach it rather than ending the turn on a call
+				// nothing can run. A tool the caller offered under that name is still the caller's, and
+				// is handed back without reading which code mode servers the caller reaches.
+				if !requestOffersTool(adapter.getOriginalRequest(), toolName) {
+					if !codeModeServersRead {
+						codeModeServers = codeModeServersFor(ctx, clientManager)
+						codeModeServersRead = true
+					}
+					if hint := codeModeCallHint(toolName, codeModeServers); hint != "" {
+						a.logger.Debug("%s Tool %s points at code mode, answering with how to reach it", CodeModeLogPrefix, toolName)
+						guidedTools = append(guidedTools, toolCall)
+						guidedResults = append(guidedResults, createToolResultMessage(toolCall, "", errors.New(hint)))
+						continue
+					}
+				}
 				// Else, if client not found, treat as non-auto-executable (can be a manually passed tool)
 				a.logger.Debug("Client not found for tool %s, treating as non-auto-executable", toolName)
 				nonAutoExecutableTools = append(nonAutoExecutableTools, toolCall)
@@ -264,7 +301,7 @@ func (a *AgentModeExecutor) executeAgent(
 			}
 
 			// Check if tool can be auto-executed
-			if canAutoExecuteTool(toolName, client.ExecutionConfig) {
+			if CanAutoExecuteTool(toolName, client.ExecutionConfig) {
 				autoExecutableTools = append(autoExecutableTools, toolCall)
 				a.logger.Debug("Tool %s can be auto-executed", toolName)
 			} else {
@@ -278,7 +315,7 @@ func (a *AgentModeExecutor) executeAgent(
 
 		// Execute auto-executable tools first
 		var executedToolResults []*schemas.ChatMessage
-		if len(autoExecutableTools) > 0 {
+		if len(autoExecutableTools) > 0 || len(guidedTools) > 0 {
 			// Add assistant message with auto-executable tool calls to conversation
 			conversationHistory = adapter.addAssistantMessage(conversationHistory, currentResponse)
 
@@ -295,6 +332,9 @@ func (a *AgentModeExecutor) executeAgent(
 					// plugin can create separate log entries for each parallel tool call.
 					toolCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 					toolCtx.SetValue(schemas.BifrostContextKeyMCPLogID, uuid.New().String())
+					// No human approved this call, so Code Mode must hold every nested
+					// tool invocation to tools_to_auto_execute (see AuthorizeCodeModeToolCall).
+					toolCtx.SetValue(schemas.BifrostContextKeyMCPUnattendedExecution, true)
 
 					// Create MCP request for this tool call
 					mcpRequest := &schemas.BifrostMCPRequest{
@@ -345,14 +385,16 @@ func (a *AgentModeExecutor) executeAgent(
 			}
 
 			// Collect tool results
-			executedToolResults = make([]*schemas.ChatMessage, 0, len(autoExecutableTools))
+			executedToolResults = make([]*schemas.ChatMessage, 0, len(autoExecutableTools)+len(guidedResults))
 			for toolResult := range channelToolResults {
 				executedToolResults = append(executedToolResults, toolResult)
 			}
+			executedToolResults = append(executedToolResults, guidedResults...)
 
 			// Track executed tool results and calls across all iterations
 			allExecutedToolResults = append(allExecutedToolResults, executedToolResults...)
 			allExecutedToolCalls = append(allExecutedToolCalls, autoExecutableTools...)
+			allExecutedToolCalls = append(allExecutedToolCalls, guidedTools...)
 
 			// Add tool results to conversation history
 			conversationHistory = adapter.addToolResults(conversationHistory, executedToolResults)
@@ -367,9 +409,16 @@ func (a *AgentModeExecutor) executeAgent(
 			}
 			// Apply accumulated usage before building the final response
 			adapter.applyUsage(currentResponse, accumulatedUsage)
+			// The synthesized response replaces this turn too, so its text and reasoning are carried.
+			adapter.carryForward(currentResponse, answeredToolCalls(autoExecutableTools, guidedTools))
 			// Create response with all executed tool results from all iterations, and non-auto-executable tool calls
-			return adapter.createResponseWithExecutedTools(currentResponse, allExecutedToolResults, allExecutedToolCalls, nonAutoExecutableTools), nil
+			finalResponse := adapter.createResponseWithExecutedTools(currentResponse, allExecutedToolResults, allExecutedToolCalls, nonAutoExecutableTools)
+			adapter.applyCarriedContent(finalResponse)
+			return finalResponse, nil
 		}
+
+		// This turn is about to be superseded by the next one; keep what it said and thought.
+		adapter.carryForward(currentResponse, answeredToolCalls(autoExecutableTools, guidedTools))
 
 		// Create new request with updated conversation history
 		newReq := adapter.createNewRequest(conversationHistory)
@@ -389,125 +438,14 @@ func (a *AgentModeExecutor) executeAgent(
 		}
 
 		currentResponse = response
-		accumulatedUsage = mergeUsage(accumulatedUsage, adapter.extractUsage(currentResponse))
+		accumulatedUsage = schemas.MergeBifrostLLMUsage(accumulatedUsage, adapter.extractUsage(currentResponse))
 	}
 
 	adapter.applyUsage(currentResponse, accumulatedUsage)
+	// Usage covers every turn, so the content must too: earlier turns' text and reasoning
+	// come first, ahead of the last turn's own.
+	adapter.applyCarriedContent(currentResponse)
 	return currentResponse, nil
-}
-
-// mergeUsage sums token counts and costs from two BifrostLLMUsage values.
-// Detail sub-fields are summed when both are present; if only one is non-nil it is kept as-is.
-func mergeUsage(base, add *schemas.BifrostLLMUsage) *schemas.BifrostLLMUsage {
-	if add == nil {
-		return base
-	}
-	if base == nil {
-		return add
-	}
-
-	merged := &schemas.BifrostLLMUsage{
-		PromptTokens:     base.PromptTokens + add.PromptTokens,
-		CompletionTokens: base.CompletionTokens + add.CompletionTokens,
-		TotalTokens:      base.TotalTokens + add.TotalTokens,
-	}
-
-	// Merge prompt token details
-	if base.PromptTokensDetails != nil || add.PromptTokensDetails != nil {
-		bd := base.PromptTokensDetails
-		ad := add.PromptTokensDetails
-		if bd == nil {
-			bd = &schemas.ChatPromptTokensDetails{}
-		}
-		if ad == nil {
-			ad = &schemas.ChatPromptTokensDetails{}
-		}
-		merged.PromptTokensDetails = &schemas.ChatPromptTokensDetails{
-			TextTokens:        bd.TextTokens + ad.TextTokens,
-			AudioTokens:       bd.AudioTokens + ad.AudioTokens,
-			ImageTokens:       bd.ImageTokens + ad.ImageTokens,
-			CachedReadTokens:  bd.CachedReadTokens + ad.CachedReadTokens,
-			CachedWriteTokens: bd.CachedWriteTokens + ad.CachedWriteTokens,
-		}
-	}
-
-	// Merge completion token details
-	if base.CompletionTokensDetails != nil || add.CompletionTokensDetails != nil {
-		bd := base.CompletionTokensDetails
-		ad := add.CompletionTokensDetails
-		if bd == nil {
-			bd = &schemas.ChatCompletionTokensDetails{}
-		}
-		if ad == nil {
-			ad = &schemas.ChatCompletionTokensDetails{}
-		}
-		merged.CompletionTokensDetails = &schemas.ChatCompletionTokensDetails{
-			TextTokens:               bd.TextTokens + ad.TextTokens,
-			AcceptedPredictionTokens: bd.AcceptedPredictionTokens + ad.AcceptedPredictionTokens,
-			AudioTokens:              bd.AudioTokens + ad.AudioTokens,
-			ReasoningTokens:          bd.ReasoningTokens + ad.ReasoningTokens,
-			RejectedPredictionTokens: bd.RejectedPredictionTokens + ad.RejectedPredictionTokens,
-		}
-		if bd.CitationTokens != nil || ad.CitationTokens != nil {
-			bct := 0
-			act := 0
-			if bd.CitationTokens != nil {
-				bct = *bd.CitationTokens
-			}
-			if ad.CitationTokens != nil {
-				act = *ad.CitationTokens
-			}
-			sum := bct + act
-			merged.CompletionTokensDetails.CitationTokens = &sum
-		}
-		if bd.NumSearchQueries != nil || ad.NumSearchQueries != nil {
-			bnsq := 0
-			ansq := 0
-			if bd.NumSearchQueries != nil {
-				bnsq = *bd.NumSearchQueries
-			}
-			if ad.NumSearchQueries != nil {
-				ansq = *ad.NumSearchQueries
-			}
-			sum := bnsq + ansq
-			merged.CompletionTokensDetails.NumSearchQueries = &sum
-		}
-		if bd.ImageTokens != nil || ad.ImageTokens != nil {
-			bit := 0
-			ait := 0
-			if bd.ImageTokens != nil {
-				bit = *bd.ImageTokens
-			}
-			if ad.ImageTokens != nil {
-				ait = *ad.ImageTokens
-			}
-			sum := bit + ait
-			merged.CompletionTokensDetails.ImageTokens = &sum
-		}
-	}
-
-	// Merge cost
-	if base.Cost != nil || add.Cost != nil {
-		bc := base.Cost
-		ac := add.Cost
-		if bc == nil {
-			bc = &schemas.BifrostCost{}
-		}
-		if ac == nil {
-			ac = &schemas.BifrostCost{}
-		}
-		merged.Cost = &schemas.BifrostCost{
-			InputTokensCost:     bc.InputTokensCost + ac.InputTokensCost,
-			OutputTokensCost:    bc.OutputTokensCost + ac.OutputTokensCost,
-			ReasoningTokensCost: bc.ReasoningTokensCost + ac.ReasoningTokensCost,
-			CitationTokensCost:  bc.CitationTokensCost + ac.CitationTokensCost,
-			SearchQueriesCost:   bc.SearchQueriesCost + ac.SearchQueriesCost,
-			RequestCost:         bc.RequestCost + ac.RequestCost,
-			TotalCost:           bc.TotalCost + ac.TotalCost,
-		}
-	}
-
-	return merged
 }
 
 // extractToolCalls extracts all tool calls from a chat response.
@@ -536,6 +474,47 @@ func extractToolCalls(response *schemas.BifrostChatResponse) []schemas.ChatAssis
 	return toolCalls
 }
 
+// answeredToolCalls is every call this turn has a result for: the ones executed and the ones
+// answered with how to reach code mode.
+func answeredToolCalls(executed, guided []schemas.ChatAssistantMessageToolCall) []schemas.ChatAssistantMessageToolCall {
+	if len(guided) == 0 {
+		return executed
+	}
+	return append(slices.Clone(executed), guided...)
+}
+
+// requestOffersTool reports whether the request declared a tool named name (the caller's own tools
+// and the ones Bifrost added), for the chat and Responses requests the agent loop runs.
+func requestOffersTool(request interface{}, name string) bool {
+	switch req := request.(type) {
+	case *schemas.BifrostChatRequest:
+		if req != nil && req.Params != nil {
+			for _, tool := range req.Params.Tools {
+				if tool.Function != nil && tool.Function.Name == name {
+					return true
+				}
+			}
+		}
+	case *schemas.BifrostResponsesRequest:
+		if req != nil && req.Params != nil {
+			for _, tool := range req.Params.Tools {
+				if tool.Name != nil && *tool.Name == name {
+					return true
+				}
+				// A namespace tool's functions are called by their own names.
+				if tool.ResponsesToolNamespace != nil {
+					for _, member := range tool.ResponsesToolNamespace.Tools {
+						if member.Name != nil && *member.Name == name {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // createToolResultMessage creates a tool result message from tool execution.
 // It formats the result or error into a chat message with the appropriate tool call ID.
 //
@@ -560,14 +539,23 @@ func createToolResultMessage(toolCall schemas.ChatAssistantMessageToolCall, resu
 		content = result
 	}
 
+	toolMsg := &schemas.ChatToolMessage{
+		ToolCallID: toolCall.ID,
+	}
+	// The error text alone reads as an ordinary result to the model. Mark the
+	// result failed so providers whose wire carries the marker (Anthropic
+	// tool_result.is_error, Bedrock toolResult.status) can trigger the repair
+	// behaviour they document for it.
+	if err != nil {
+		toolMsg.IsError = schemas.Ptr(true)
+	}
+
 	return &schemas.ChatMessage{
 		Role: schemas.ChatMessageRoleTool,
 		Content: &schemas.ChatMessageContent{
 			ContentStr: &content,
 		},
-		ChatToolMessage: &schemas.ChatToolMessage{
-			ToolCallID: toolCall.ID,
-		},
+		ChatToolMessage: toolMsg,
 	}
 }
 
@@ -595,7 +583,7 @@ func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager C
 		allClientNames = append(allClientNames, clientName)
 
 		// Only include code mode clients
-		if !client.ExecutionConfig.IsCodeModeClient {
+		if !client.ExecutionConfig.CodeModeFor(ctx) {
 			continue
 		}
 

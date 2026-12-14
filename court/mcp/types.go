@@ -21,6 +21,31 @@ const (
 	ToolStatePreclassified ToolState = "preclassified"
 )
 
+// MCP connection states asimi emits for a server. bifrost/core v1.20.0
+// removed schemas.MCPConnectionStateConnected and ...Disconnected while keeping
+// every other state, so asimi owns these two. The wire values must not change:
+// ServerStatus.State flows out over RPC as a plain string.
+const (
+	MCPConnectionStateConnected    schemas.MCPConnectionState = "connected"
+	MCPConnectionStateDisconnected schemas.MCPConnectionState = "disconnected"
+)
+
+// wireState maps a bifrost connection state onto the vocabulary asimi publishes
+// over RPC. bifrost v1.20.0 renamed its success state to "healthy" (its
+// failure-side vocabulary is unchanged); asimi's wire format still promises
+// "connected", with the remaining states passed through as-is. Keeping this
+// translation here — rather than renaming every consumer — means the wire
+// contract survives a further upstream rename.
+func wireState(state schemas.MCPConnectionState) string {
+	switch state {
+	case "":
+		return ""
+	case schemas.MCPConnectionStateHealthy:
+		return string(MCPConnectionStateConnected)
+	}
+	return string(state)
+}
+
 // ToolStatus is a wire-safe snapshot of a single discovered MCP tool's
 // classification and registration state.
 type ToolStatus struct {
