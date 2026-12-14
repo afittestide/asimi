@@ -335,6 +335,27 @@ prune-branches:
 bootstrap:
     go install golang.org/x/tools/cmd/goimports@latest
     go install golang.org/x/vuln/cmd/govulncheck@latest
+    go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.10
+    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+    @command -v protoc > /dev/null 2>&1 || \
+        echo "WARNING: protoc is not installed; 'just proto' will fail. Install it (e.g. apt-get install protobuf-compiler)." >&2
+
+# Regenerate the archive protobuf/gRPC code from archive/v1/archive.proto.
+# The generated files are committed: this repo builds offline from vendor/.
+proto:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for tool in protoc protoc-gen-go protoc-gen-go-grpc; do
+        if ! command -v "$tool" > /dev/null 2>&1; then
+            echo "ERROR: $tool is not installed. Run 'just bootstrap' first." >&2
+            exit 1
+        fi
+    done
+    protoc -I archive/v1 \
+        --go_out=. --go_opt=module=github.com/afittestide/asimi \
+        --go-grpc_out=. --go-grpc_opt=module=github.com/afittestide/asimi \
+        archive/v1/archive.proto
+    echo "==> regenerated archive/v1/archive.pb.go and archive/v1/archive_grpc.pb.go"
 
 # Run vulnerability scanning, save output to ./heaven/vulns/<tool>-<datetime>.out
 get-vuln:
