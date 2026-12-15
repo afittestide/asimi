@@ -145,6 +145,20 @@ func TestCheckProviderAuth_OpenRouter(t *testing.T) {
 	assert.True(t, checkProviderAuth("openrouter"), "Expected true when OPENROUTER_API_KEY is set")
 }
 
+// TestCheckProviderAuth_Bedrock verifies static keys authenticate Bedrock, a
+// lone half of the pair does not, and no credentials fail (hermetic probe).
+func TestCheckProviderAuth_Bedrock(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	assert.False(t, checkProviderAuth("bedrock"), "no credentials and no AWS chain")
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+	assert.False(t, checkProviderAuth("bedrock"), "access key alone is not enough")
+
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	assert.True(t, checkProviderAuth("bedrock"), "static key pair authenticates")
+}
+
 // TestCheckProviderAuth_Convention verifies convention-based env var resolution
 // for providers not explicitly listed in the old switch statements.
 func TestCheckProviderAuth_Convention(t *testing.T) {

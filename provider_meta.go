@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/afittestide/asimi/court"
 	"github.com/afittestide/asimi/internal/keyring"
 	"github.com/afittestide/asimi/internal/utils"
 )
@@ -88,7 +89,7 @@ func providerAuthType(provider string) AuthType {
 // API key, using convention: strings.ToUpper(provider) + "_API_KEY".
 // Special cases:
 //   - googleai → GEMINI_API_KEY (historical convention; also checks GOOGLE_API_KEY)
-//   - bedrock → AWS_ACCESS_KEY_ID (Bedrock uses AWS credential pairs, not a single key)
+//   - bedrock → AWS_ACCESS_KEY_ID (static key pair; without it the AWS default credential chain is probed)
 func providerEnvVar(provider string) string {
 	switch provider {
 	case "googleai":
@@ -135,9 +136,12 @@ func checkProviderAuth(provider string) bool {
 		return utils.GCloudProject() != ""
 	}
 
-	// Bedrock uses a credential pair
+	// Bedrock: static key pair, or the AWS default credential chain (e.g. EC2 role)
 	if provider == "bedrock" {
-		return os.Getenv("AWS_ACCESS_KEY_ID") != "" && os.Getenv("AWS_SECRET_ACCESS_KEY") != ""
+		if os.Getenv("AWS_ACCESS_KEY_ID") != "" && os.Getenv("AWS_SECRET_ACCESS_KEY") != "" {
+			return true
+		}
+		return court.HasAWSChainCredentials()
 	}
 
 	// Check convention-based env var

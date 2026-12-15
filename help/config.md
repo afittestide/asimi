@@ -34,7 +34,7 @@ Supported providers:
   - azure          (Azure OpenAI)
   - gemini         (Google Gemini)
   - openrouter     (OpenRouter)
-  - bedrock        (AWS Bedrock)
+  - bedrock        (AWS Bedrock; static AWS keys or the AWS default credential chain)
   - vertex         (Google Vertex AI via gcloud ADC)
   - custom         (Custom OpenAI-compatible endpoint)
 

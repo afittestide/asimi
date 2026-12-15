@@ -737,15 +737,7 @@ func collectAPIKeys() map[string]string {
 	}
 
 	// AWS credentials for Bedrock
-	if key := os.Getenv("AWS_ACCESS_KEY_ID"); key != "" {
-		keys["AWS_ACCESS_KEY_ID"] = key
-	}
-	if key := os.Getenv("AWS_SECRET_ACCESS_KEY"); key != "" {
-		keys["AWS_SECRET_ACCESS_KEY"] = key
-	}
-	if key := os.Getenv("AWS_SESSION_TOKEN"); key != "" {
-		keys["AWS_SESSION_TOKEN"] = key
-	}
+	court.AWSKeysFromEnv(keys)
 
 	// gcloud credentials for Vertex AI (Application Default Credentials).
 	// The project falls back to gcloud's active config so a user who only ran

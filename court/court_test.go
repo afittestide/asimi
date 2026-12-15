@@ -45,6 +45,14 @@ import (
 // TestMain keeps tests away from the developer's real gcloud project so
 // Vertex AI does not look authenticated in tests that expect no credentials.
 func TestMain(m *testing.M) {
+	// Keep the AWS credential chain probe away from IMDS, ~/.aws and ambient
+	// AWS_* settings, so "no credentials" tests hold on any developer host.
+	os.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	os.Setenv("AWS_SHARED_CREDENTIALS_FILE", os.DevNull)
+	os.Setenv("AWS_CONFIG_FILE", os.DevNull)
+	for _, k := range []string{"AWS_PROFILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"} {
+		os.Unsetenv(k)
+	}
 	dir, err := os.MkdirTemp("", "asimi-test-gcloud")
 	if err == nil {
 		os.Setenv("CLOUDSDK_CONFIG", dir)

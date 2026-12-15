@@ -91,3 +91,11 @@ Instead of `:login`, you may set API keys in the environment:
   at least one model; check `OLLAMA_HOST`.
 
 Next: choosing the model itself.
+
+## Bedrock and AWS credentials
+
+Bedrock uses `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` when both are set. Static keys win. If you leave expired ones exported, Bedrock uses them, because the AWS chain checks env vars before IMDS.
+
+With no static keys, Asimi probes the AWS default credential chain (profile, SSO, EC2 instance role) for a few seconds. If it succeeds, Bedrock is available and the AWS SDK refreshes credentials on every request. The region comes from `AWS_REGION`, then `AWS_DEFAULT_REGION`. If neither is set, `us-east-1` is used.
+
+The TUI on the host runs the probe. In a container on EC2, raise the IMDSv2 hop limit with `--http-put-response-hop-limit 2`. Probe failures are logged at debug level.

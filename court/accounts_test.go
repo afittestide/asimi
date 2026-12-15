@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/afittestide/asimi/internal/keyring"
 	"github.com/afittestide/asimi/internal/utils"
@@ -975,4 +977,171 @@ func TestConfigureDialer_LinkLocalAlwaysBlocked(t *testing.T) {
 		"metadata endpoint must stay blocked regardless of AllowPrivateNetwork")
 	assert.True(t, network.IsLinkLocal(net.ParseIP("169.254.169.254")),
 		"the vendor guard must classify the metadata IP as link-local")
+}
+
+// fakeAWSProbe swaps the AWS chain probe and resets its process-wide cache,
+// restoring both on cleanup so no result leaks into other tests. It returns a
+// pointer to the probe call counter.
+func fakeAWSProbe(t *testing.T, result bool) *int {
+	t.Helper()
+	orig := awsChainProbe
+	calls := 0
+	awsChainProbe = func() bool { calls++; return result }
+	reset := func() { awsChainOnce, awsChainResult = sync.Once{}, false }
+	reset()
+	t.Cleanup(func() { awsChainProbe = orig; reset() })
+	for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION"} {
+		t.Setenv(k, "")
+	}
+	return &calls
+}
+
+func TestBedrockKeyless(t *testing.T) {
+	calls := fakeAWSProbe(t, true)
+	t.Setenv("AWS_REGION", "eu-west-1")
+	t.Setenv("AWS_DEFAULT_REGION", "us-west-2")
+
+	acct := NewAccount(10, 10, 1, "", false).(*Account)
+	providers, err := acct.GetConfiguredProviders()
+	require.NoError(t, err)
+	assert.Contains(t, providers, schemas.Bedrock)
+
+	keys, err := acct.GetKeysForProvider(context.Background(), schemas.Bedrock)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	k := keys[0]
+	assert.Equal(t, "bedrock_aws", k.ID)
+	assert.Equal(t, schemas.WhiteList{"*"}, k.Models)
+	require.NotNil(t, k.Enabled)
+	assert.True(t, *k.Enabled)
+	assert.Equal(t, 1.0, k.Weight)
+	cfg := k.BedrockKeyConfig
+	require.NotNil(t, cfg)
+	assert.Empty(t, cfg.AccessKey.Val, "keyless key must not embed credentials")
+	assert.Empty(t, cfg.SecretKey.Val, "keyless key must not embed credentials")
+	assert.Nil(t, cfg.SessionToken)
+	require.NotNil(t, cfg.Region)
+	assert.Equal(t, "eu-west-1", cfg.Region.Val, "AWS_REGION beats AWS_DEFAULT_REGION")
+	assert.Equal(t, 1, *calls, "probe result must be cached for the process")
+}
+
+func TestBedrockKeyless_ProbeFails(t *testing.T) {
+	fakeAWSProbe(t, false)
+	acct := NewAccount(10, 10, 1, "", false).(*Account)
+	providers, err := acct.GetConfiguredProviders()
+	require.NoError(t, err)
+	assert.NotContains(t, providers, schemas.Bedrock)
+	keys, err := acct.GetKeysForProvider(context.Background(), schemas.Bedrock)
+	require.NoError(t, err)
+	assert.Empty(t, keys)
+}
+
+func TestBedrockKeyless_StaticKeysSkipProbe(t *testing.T) {
+	calls := fakeAWSProbe(t, true)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_SESSION_TOKEN", "tok")
+	t.Setenv("AWS_DEFAULT_REGION", "us-west-2")
+
+	acct := NewAccount(10, 10, 1, "", false).(*Account)
+	providers, err := acct.GetConfiguredProviders()
+	require.NoError(t, err)
+	assert.Contains(t, providers, schemas.Bedrock)
+	keys, err := acct.GetKeysForProvider(context.Background(), schemas.Bedrock)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	cfg := keys[0].BedrockKeyConfig
+	assert.Equal(t, "AKIAIOSFODNN7EXAMPLE", cfg.AccessKey.Val)
+	assert.Equal(t, "secret", cfg.SecretKey.Val)
+	require.NotNil(t, cfg.SessionToken)
+	assert.Equal(t, "tok", cfg.SessionToken.Val)
+	require.NotNil(t, cfg.Region)
+	assert.Equal(t, "us-west-2", cfg.Region.Val, "AWS_DEFAULT_REGION used when AWS_REGION unset")
+	assert.Zero(t, *calls, "static keys must not consult the probe")
+}
+
+func TestBedrockKeyless_NoRegionLeavesNil(t *testing.T) {
+	fakeAWSProbe(t, true)
+	acct := NewAccount(10, 10, 1, "", false).(*Account)
+	keys, err := acct.GetKeysForProvider(context.Background(), schemas.Bedrock)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	assert.Nil(t, keys[0].BedrockKeyConfig.Region, "Bifrost's us-east-1 default must apply")
+}
+
+func TestBedrockKeyless_DaemonMap(t *testing.T) {
+	calls := fakeAWSProbe(t, true)
+	t.Setenv("AWS_REGION", "eu-west-1")
+
+	// The daemon never probes: it only reads the flag the TUI put in the map.
+	withFlag := NewAccountWithKeys(10, 10, 1, "", map[string]string{"AWS_USE_DEFAULT_CHAIN": "true", "AWS_REGION": "ap-south-1"}, "", false).(*Account)
+	providers, err := withFlag.GetConfiguredProviders()
+	require.NoError(t, err)
+	assert.Contains(t, providers, schemas.Bedrock)
+	keys, err := withFlag.GetKeysForProvider(context.Background(), schemas.Bedrock)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	cfg := keys[0].BedrockKeyConfig
+	assert.Empty(t, cfg.AccessKey.Val)
+	assert.Empty(t, cfg.SecretKey.Val)
+	assert.Nil(t, cfg.SessionToken)
+	require.NotNil(t, cfg.Region)
+	assert.Equal(t, "ap-south-1", cfg.Region.Val, "region comes from the map, not the daemon env")
+
+	// Without the flag the daemon must not enable Bedrock.
+	noFlag := NewAccountWithKeys(10, 10, 1, "", map[string]string{}, "", false).(*Account)
+	providers, err = noFlag.GetConfiguredProviders()
+	require.NoError(t, err)
+	assert.NotContains(t, providers, schemas.Bedrock)
+	keys, err = noFlag.GetKeysForProvider(context.Background(), schemas.Bedrock)
+	require.NoError(t, err)
+	assert.Empty(t, keys)
+	assert.Zero(t, *calls, "daemon path must never probe")
+}
+
+func TestAWSKeysFromEnv(t *testing.T) {
+	t.Run("probe ok, no static keys sets flag", func(t *testing.T) {
+		fakeAWSProbe(t, true)
+		t.Setenv("AWS_DEFAULT_REGION", "us-west-2")
+		keys := map[string]string{}
+		AWSKeysFromEnv(keys)
+		assert.Equal(t, "true", keys["AWS_USE_DEFAULT_CHAIN"])
+		assert.Equal(t, "us-west-2", keys["AWS_REGION"])
+		assert.NotContains(t, keys, "AWS_ACCESS_KEY_ID", "resolved credentials must never be copied")
+		assert.NotContains(t, keys, "AWS_SECRET_ACCESS_KEY")
+	})
+	t.Run("probe fails, no flag", func(t *testing.T) {
+		fakeAWSProbe(t, false)
+		keys := map[string]string{}
+		AWSKeysFromEnv(keys)
+		assert.Empty(t, keys)
+	})
+	t.Run("static keys win and skip the probe", func(t *testing.T) {
+		calls := fakeAWSProbe(t, true)
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIA")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "sec")
+		t.Setenv("AWS_SESSION_TOKEN", "tok")
+		t.Setenv("AWS_REGION", "eu-west-1")
+		keys := map[string]string{}
+		AWSKeysFromEnv(keys)
+		assert.Equal(t, map[string]string{
+			"AWS_ACCESS_KEY_ID": "AKIA", "AWS_SECRET_ACCESS_KEY": "sec",
+			"AWS_SESSION_TOKEN": "tok", "AWS_REGION": "eu-west-1",
+		}, keys)
+		assert.Zero(t, *calls)
+	})
+}
+
+// TestProbeAWSChain_Bounded runs the real probe against a disabled IMDS and an
+// empty profile: it must fail fast, well inside the probe timeout.
+func TestProbeAWSChain_Bounded(t *testing.T) {
+	for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", os.DevNull)
+	t.Setenv("AWS_CONFIG_FILE", os.DevNull)
+	start := time.Now()
+	assert.False(t, probeAWSChain())
+	assert.Less(t, time.Since(start), awsProbeTimeout+time.Second)
 }

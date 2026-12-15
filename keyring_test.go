@@ -12,6 +12,14 @@ import (
 
 // TestMain sets up test environment
 func TestMain(m *testing.M) {
+	// Keep the AWS credential chain probe away from IMDS, ~/.aws and ambient
+	// AWS_* settings, so "no credentials" tests hold on any developer host.
+	os.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	os.Setenv("AWS_SHARED_CREDENTIALS_FILE", os.DevNull)
+	os.Setenv("AWS_CONFIG_FILE", os.DevNull)
+	for _, k := range []string{"AWS_PROFILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"} {
+		os.Unsetenv(k)
+	}
 	// Use a test-specific keyring service to avoid polluting production credentials
 	original := os.Getenv("ASIMI_KEYRING_SERVICE")
 	os.Setenv("ASIMI_KEYRING_SERVICE", "dev.asimi.asimi-cli-test")

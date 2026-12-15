@@ -106,9 +106,12 @@ func (a *Account) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
 // or environment variables.
 func (a *Account) hasBedrockCredentials() bool {
 	if a.apiKeys != nil {
-		return a.apiKeys["AWS_ACCESS_KEY_ID"] != "" && a.apiKeys["AWS_SECRET_ACCESS_KEY"] != ""
+		if a.apiKeys["AWS_ACCESS_KEY_ID"] != "" && a.apiKeys["AWS_SECRET_ACCESS_KEY"] != "" {
+			return true
+		}
+		return a.apiKeys["AWS_USE_DEFAULT_CHAIN"] == "true"
 	}
-	return hasAWSEnvCredentials()
+	return hasAWSEnvCredentials() || HasAWSChainCredentials()
 }
 
 // hasProviderCredentials checks if a provider has credentials in the apiKeys
@@ -200,23 +203,13 @@ func (a *Account) GetKeysForProvider(ctx context.Context, provider schemas.Model
 		if providerStr == "bedrock" {
 			accessKey := a.apiKeys["AWS_ACCESS_KEY_ID"]
 			secretKey := a.apiKeys["AWS_SECRET_ACCESS_KEY"]
+			region := awsRegion(func(k string) string { return a.apiKeys[k] })
 			if accessKey != "" && secretKey != "" {
-				enabled := true
-				key := schemas.Key{
-					ID:      "bedrock_aws",
-					Name:    "Bedrock AWS Credentials",
-					Models:  []string{"*"},
-					Weight:  1.0,
-					Enabled: &enabled,
-					BedrockKeyConfig: &schemas.BedrockKeyConfig{
-						AccessKey: schemas.SecretVar{Val: accessKey},
-						SecretKey: schemas.SecretVar{Val: secretKey},
-					},
-				}
-				if sessionToken := a.apiKeys["AWS_SESSION_TOKEN"]; sessionToken != "" {
-					key.BedrockKeyConfig.SessionToken = &schemas.SecretVar{Val: sessionToken}
-				}
-				return []schemas.Key{key}, nil
+				return []schemas.Key{bedrockKey(accessKey, secretKey, a.apiKeys["AWS_SESSION_TOKEN"], region)}, nil
+			}
+			// Keyless: Bifrost resolves and refreshes credentials itself.
+			if a.apiKeys["AWS_USE_DEFAULT_CHAIN"] == "true" {
+				return []schemas.Key{bedrockKey("", "", "", region)}, nil
 			}
 			// No AWS credentials in map — return empty, don't fall through to keyring
 			return []schemas.Key{}, nil
@@ -247,6 +240,15 @@ func (a *Account) GetKeysForProvider(ctx context.Context, provider schemas.Model
 	// discovered through keyring. Env-var-only Bedrock is the client's
 	// responsibility when using NewAccountWithKeys.
 	if providerStr == "bedrock" {
+		if a.apiKeys == nil {
+			region := awsRegion(os.Getenv)
+			if hasAWSEnvCredentials() {
+				return []schemas.Key{bedrockKey(os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"), os.Getenv("AWS_SESSION_TOKEN"), region)}, nil
+			}
+			if HasAWSChainCredentials() {
+				return []schemas.Key{bedrockKey("", "", "", region)}, nil
+			}
+		}
 		// When apiKeys map is in use and "bedrock" wasn't provided, check
 		// keyring as a last resort.
 		apiKey, err := keyring.GetAPIKey(providerStr)

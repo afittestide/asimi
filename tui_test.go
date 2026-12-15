@@ -4867,6 +4867,34 @@ func TestCollectAPIKeys_ForwardsGcloudVars(t *testing.T) {
 	assert.Equal(t, "", keys["vertex"])
 }
 
+// TestCollectAPIKeys_AWS verifies the Bedrock handshake: static keys and region
+// are forwarded, and without any credentials no default-chain flag is set
+// (the probe is hermetic: TestMain disables IMDS and the shared profile).
+func TestCollectAPIKeys_AWS(t *testing.T) {
+	t.Run("static keys and region forwarded without chain flag", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+		t.Setenv("AWS_SESSION_TOKEN", "tok")
+		t.Setenv("AWS_REGION", "eu-west-1")
+		t.Setenv("AWS_DEFAULT_REGION", "us-west-2")
+		keys := collectAPIKeys()
+		assert.Equal(t, "AKIAEXAMPLE", keys["AWS_ACCESS_KEY_ID"])
+		assert.Equal(t, "secret", keys["AWS_SECRET_ACCESS_KEY"])
+		assert.Equal(t, "tok", keys["AWS_SESSION_TOKEN"])
+		assert.Equal(t, "eu-west-1", keys["AWS_REGION"])
+		assert.NotContains(t, keys, "AWS_USE_DEFAULT_CHAIN")
+	})
+	t.Run("no credentials sets no chain flag", func(t *testing.T) {
+		for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION"} {
+			t.Setenv(k, "")
+		}
+		keys := collectAPIKeys()
+		assert.NotContains(t, keys, "AWS_USE_DEFAULT_CHAIN")
+		assert.NotContains(t, keys, "AWS_ACCESS_KEY_ID")
+		assert.NotContains(t, keys, "AWS_REGION")
+	})
+}
+
 // TestCollectAPIKeys_VertexProjectFromGcloudConfig verifies that a project
 // configured with `gcloud config set project` reaches the daemon handshake
 // without exporting GOOGLE_CLOUD_PROJECT.
