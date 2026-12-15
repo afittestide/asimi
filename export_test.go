@@ -17,6 +17,8 @@ type mockExportableSession struct {
 	ProjectSlug  string
 	Messages     []schemas.ChatMessage
 	ContextFiles map[string]string
+	// AssistantLabel mirrors the owning minister's Title; empty means unknown.
+	AssistantLabel string
 }
 
 func (m *mockExportableSession) GetID() string {
@@ -29,6 +31,10 @@ func (m *mockExportableSession) GetMessages() []schemas.ChatMessage {
 
 func (m *mockExportableSession) GetContextFiles() map[string]string {
 	return m.ContextFiles
+}
+
+func (m *mockExportableSession) GetAssistantLabel() string {
+	return m.AssistantLabel
 }
 
 func (m *mockExportableSession) FormatMetadata(exportType, exportedAt string) string {
@@ -192,18 +198,82 @@ func TestFormatMessagesNumberingSkipsToolMessages(t *testing.T) {
 		},
 	}
 
-	formatMessages(&b, messages, true, true)
+	formatMessages(&b, messages, true, true, "Forge")
 	output := b.String()
 
-	if !strings.Contains(output, "### User (Message 1)") {
-		t.Fatalf("expected first heading to be User (Message 1), got:\n%s", output)
+	if !strings.Contains(output, "### Ruler (Message 1)") {
+		t.Fatalf("expected first heading to be Ruler (Message 1), got:\n%s", output)
 	}
-	if !strings.Contains(output, "### Assistant (Message 2)") {
-		t.Fatalf("expected Assistant heading to be Message 2, got:\n%s", output)
+	if !strings.Contains(output, "### Forge (Message 2)") {
+		t.Fatalf("expected assistant heading to be Forge Message 2, got:\n%s", output)
 	}
 	if strings.Contains(output, "Message 3") {
 		t.Fatalf("numbering should not skip due to hidden tool messages:\n%s", output)
 	}
+}
+
+func TestExportRoleHeadings(t *testing.T) {
+	messages := []schemas.ChatMessage{
+		{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: strPtr("Do the work")},
+		},
+		{
+			Role:    schemas.ChatMessageRoleAssistant,
+			Content: &schemas.ChatMessageContent{ContentStr: strPtr("Working on it")},
+		},
+	}
+
+	labeled := &mockExportableSession{
+		ID:             "test-session",
+		Messages:       messages,
+		ContextFiles:   make(map[string]string),
+		AssistantLabel: "Forge",
+	}
+	unlabeled := &mockExportableSession{
+		ID:           "test-session",
+		Messages:     messages,
+		ContextFiles: make(map[string]string),
+	}
+
+	t.Run("user turn is the Ruler in both modes", func(t *testing.T) {
+		for name, content := range map[string]string{
+			"full":         generateFullExportContent(labeled),
+			"conversation": generateConversationExportContent(labeled),
+		} {
+			if !strings.Contains(content, "### Ruler") {
+				t.Errorf("%s export should label user turns Ruler", name)
+			}
+			if strings.Contains(content, "### User") {
+				t.Errorf("%s export should not use the generic User label", name)
+			}
+		}
+	})
+
+	t.Run("assistant turn carries the minister Title", func(t *testing.T) {
+		for name, content := range map[string]string{
+			"full":         generateFullExportContent(labeled),
+			"conversation": generateConversationExportContent(labeled),
+		} {
+			if !strings.Contains(content, "### Forge") {
+				t.Errorf("%s export should label the assistant turn Forge", name)
+			}
+			if strings.Contains(content, "### Assistant") {
+				t.Errorf("%s export should not fall back when a label is known", name)
+			}
+		}
+	})
+
+	t.Run("session without a label falls back to Assistant", func(t *testing.T) {
+		for name, content := range map[string]string{
+			"full":         generateFullExportContent(unlabeled),
+			"conversation": generateConversationExportContent(unlabeled),
+		} {
+			if !strings.Contains(content, "### Assistant") {
+				t.Errorf("%s export should fall back to Assistant", name)
+			}
+		}
+	})
 }
 
 func TestExportToolResultWithStderr(t *testing.T) {

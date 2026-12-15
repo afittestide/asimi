@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"reflect"
 	"strings"
@@ -26,26 +27,26 @@ import (
 type fakeCourt struct {
 	courtapi.Client
 
-	mu        sync.Mutex
-	hasIDs    map[string]bool
-	resetLog  []string
-	edicts    map[uint]*storage.Edict
+	mu          sync.Mutex
+	hasIDs      map[string]bool
+	resetLog    []string
+	edicts      map[uint]*storage.Edict
 	seals       map[uint][]storage.Seal
 	sealNotes   map[uint]string
 	intentSeals map[uint]string
 	fallback    bool
-	cancels   []string
-	clears    []string
-	pauses    []string
-	resumes   []string
-	messages  []string // "target/role/content"
-	ctxFiles  []string // "target/path/content"
-	rollbacks []string // "target/snapshot"
-	zhengAns  []string // "reqID/answer"
-	sessions  map[string]court.SessionState
-	compacted []string // "target/prompt"
-	shellCmds []runners.Input
-	events    []struct {
+	cancels     []string
+	clears      []string
+	pauses      []string
+	resumes     []string
+	messages    []string // "target/role/content"
+	ctxFiles    []string // "target/path/content"
+	rollbacks   []string // "target/snapshot"
+	zhengAns    []string // "reqID/answer"
+	sessions    map[string]court.SessionState
+	compacted   []string // "target/prompt"
+	shellCmds   []runners.Input
+	events      []struct {
 		Key       storage.EdictKey
 		EventType storage.CourtEvent
 		Payload   storage.JSON
@@ -232,6 +233,20 @@ func (f *fakeCourt) SessionState(target string) court.SessionState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.sessions[target]
+}
+
+func (f *fakeCourt) GetSessionExport(target string) (*court.SessionExport, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	state, ok := f.sessions[target]
+	if !ok {
+		return nil, fmt.Errorf("no session for tab %q", target)
+	}
+	return &court.SessionExport{
+		ID:             state.ChannelID,
+		ContextFiles:   state.ContextFiles,
+		AssistantLabel: "Chancellor",
+	}, nil
 }
 
 func (f *fakeCourt) GetEdictSeals(key storage.EdictKey) ([]storage.Seal, error) {
@@ -573,6 +588,18 @@ func TestCourtRPCLoopback(t *testing.T) {
 		state.ContextInfo.Model != "claude" || state.ContextInfo.UsedTokens != 42000 ||
 		state.ContextFiles["a.go"] != "package x" {
 		t.Errorf("SessionState round-trip: %+v", state)
+	}
+
+	// GetSessionExport round-trip: the assistant label must survive msgpack.
+	exp, err := client.GetSessionExport("ruling")
+	if err != nil {
+		t.Fatalf("GetSessionExport: %v", err)
+	}
+	if exp.AssistantLabel != "Chancellor" {
+		t.Errorf("assistant_label after msgpack round-trip = %q, want %q", exp.AssistantLabel, "Chancellor")
+	}
+	if exp.GetAssistantLabel() != "Chancellor" {
+		t.Errorf("GetAssistantLabel() = %q, want %q", exp.GetAssistantLabel(), "Chancellor")
 	}
 
 	// PublishEvent + GetEdictSeals.

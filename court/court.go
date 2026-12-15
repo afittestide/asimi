@@ -106,6 +106,11 @@ type Court struct {
 	ministers   map[string]Minister
 	ritualGuard *RitualGuard
 
+	// ministerLabels maps a minister id to its English Title (def.Label()) for
+	// export headings. Derived from the same defs the ministers were built
+	// from, so it never duplicates a title literal in the export path.
+	ministerLabels map[string]string
+
 	// toolRegistry holds the central tool registry with permission classifications.
 	// Ministers use it via ForPermissions() to get their tool sets.
 	toolRegistry *tools.ToolRegistry
@@ -331,9 +336,11 @@ func NewCourt(db *gorm.DB, cfg *config.CourtConfig, runner runners.Runner, logge
 	}
 
 	// Construct all ministers from the YAML defs — each gets its own base.
+	s.ministerLabels = make(map[string]string, len(defs))
 	for _, def := range defs {
 		m := NewMinister(def, newBase())
 		s.ministers[m.ID()] = m
+		s.ministerLabels[m.ID()] = def.Label()
 	}
 
 	// Wire up the ritual guard — it owns all ritual/event infrastructure
@@ -2687,13 +2694,22 @@ type SessionState struct {
 }
 
 func (s *Court) sessionForTab(tabTarget string) *Session {
+	sess, _ := s.sessionAndMinisterForTab(tabTarget)
+	return sess
+}
+
+// sessionAndMinisterForTab resolves the session attached to a tab target and
+// the minister that owns it. Direct minister lookup covers interactive tabs
+// ("chancellor"); ritual/edict tabs are sessions keyed by the channel on some
+// minister's map. The minister is nil when no session is found.
+func (s *Court) sessionAndMinisterForTab(tabTarget string) (*Session, Minister) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	// Try direct minister lookup first (interactive tabs: "chancellor", "secretary")
 	m := s.GetMinister(tabTarget)
 	if m != nil {
-		return m.GetSession(tabTarget)
+		return m.GetSession(tabTarget), m
 	}
 	// Ritual/edict tabs: check all ministers for a session keyed by this channel
 	for _, m := range s.ministers {
@@ -2701,10 +2717,10 @@ func (s *Court) sessionForTab(tabTarget string) *Session {
 			continue
 		}
 		if sess := m.GetSession(tabTarget); sess != nil {
-			return sess
+			return sess, m
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // SessionState returns a snapshot of the session attached to the given tab.
@@ -2786,8 +2802,11 @@ type SessionExport struct {
 	Model        string                `msgpack:"model,omitempty"`
 	WorkingDir   string                `msgpack:"working_dir,omitempty"`
 	ProjectSlug  string                `msgpack:"project_slug,omitempty"`
-	CreatedAt    time.Time             `msgpack:"created_at"`
-	LastUpdated  time.Time             `msgpack:"last_updated"`
+	// AssistantLabel is the export heading for assistant turns: the owning
+	// minister's English Title, empty when unknown.
+	AssistantLabel string    `msgpack:"assistant_label,omitempty"`
+	CreatedAt      time.Time `msgpack:"created_at"`
+	LastUpdated    time.Time `msgpack:"last_updated"`
 }
 
 // GetID satisfies ExportableSession.
@@ -2798,6 +2817,9 @@ func (e *SessionExport) GetMessages() []schemas.ChatMessage { return e.Messages 
 
 // GetContextFiles satisfies ExportableSession.
 func (e *SessionExport) GetContextFiles() map[string]string { return e.ContextFiles }
+
+// GetAssistantLabel satisfies ExportableSession.
+func (e *SessionExport) GetAssistantLabel() string { return e.AssistantLabel }
 
 // FormatMetadata satisfies ExportableSession; mirrors Session.FormatMetadata
 // so exports look identical whether sourced live or over the wire.
@@ -2819,22 +2841,27 @@ func (e *SessionExport) FormatMetadata(exportType, exportedAt string) string {
 // GetSessionExport returns a wire-safe snapshot of the tab's session
 // suitable for feeding to exportSession. Nil if no session exists.
 func (s *Court) GetSessionExport(tabTarget string) (*SessionExport, error) {
-	sess := s.sessionForTab(tabTarget)
+	sess, m := s.sessionAndMinisterForTab(tabTarget)
 	if sess == nil {
 		return nil, fmt.Errorf("no session for tab %q", tabTarget)
 	}
 	msgs := make([]schemas.ChatMessage, len(sess.Messages()))
 	copy(msgs, sess.Messages())
+	label := ""
+	if m != nil {
+		label = s.ministerLabels[m.ID()]
+	}
 	return &SessionExport{
-		ID:           sess.ID,
-		Messages:     msgs,
-		ContextFiles: sess.GetContextFiles(),
-		Provider:     sess.Provider,
-		Model:        sess.Model,
-		WorkingDir:   sess.WorkingDir,
-		ProjectSlug:  sess.ProjectSlug,
-		CreatedAt:    sess.CreatedAt,
-		LastUpdated:  sess.LastUpdated,
+		ID:             sess.ID,
+		Messages:       msgs,
+		ContextFiles:   sess.GetContextFiles(),
+		Provider:       sess.Provider,
+		Model:          sess.Model,
+		WorkingDir:     sess.WorkingDir,
+		ProjectSlug:    sess.ProjectSlug,
+		AssistantLabel: label,
+		CreatedAt:      sess.CreatedAt,
+		LastUpdated:    sess.LastUpdated,
 	}, nil
 }
 

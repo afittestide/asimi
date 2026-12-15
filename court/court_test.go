@@ -2357,6 +2357,90 @@ func TestSessionForTab_InteractiveTabUsesDirectLookup(t *testing.T) {
 	assert.Equal(t, interactiveSess.ID, sess.ID)
 }
 
+// TestGetSessionExport_AssistantLabel verifies that GetSessionExport labels
+// the export with the owning minister's English title, for both an
+// interactive minister tab and a ritual channel keyed on a minister's map.
+// A home override that blanks the title must yield an empty label, which the
+// exporter renders as the "Assistant" fallback (e1161).
+func TestGetSessionExport_AssistantLabel(t *testing.T) {
+	// NewCourt merges ~/.config/asimi/ministers.yaml over the builtins, so an
+	// ambient HOME could blank a title and flip these assertions. Pin it.
+	t.Setenv("HOME", t.TempDir())
+
+	db := setupMinisterTestDB(t)
+	cfg := config.DefaultCourtConfig()
+	court := NewCourt(db, cfg, nil, nil)
+	require.NotNil(t, court)
+	court.ConfigureModel(nil, &SessionConfig{}, repo.RepoInfo{})
+
+	mockLLM := mocks.NewLLMProvider()
+	interactiveSess, err := NewSession(mockLLM, &SessionConfig{}, nil, nil, nil, "", "chancellor")
+	require.NoError(t, err)
+	ritualSess, err := NewSession(mockLLM, &SessionConfig{}, nil, nil, nil, "", "e1161")
+	require.NoError(t, err)
+
+	chancellor := court.GetMinister("chancellor")
+	require.NotNil(t, chancellor)
+	if base, ok := chancellor.(interface{ SetSession(*Session, ...string) }); ok {
+		base.SetSession(interactiveSess)
+		base.SetSession(ritualSess, "e1161")
+	}
+
+	exp, err := court.GetSessionExport("chancellor")
+	require.NoError(t, err)
+	assert.Equal(t, "Chancellor", exp.AssistantLabel, "interactive tab should carry the minister title")
+
+	exp, err = court.GetSessionExport("e1161")
+	require.NoError(t, err)
+	assert.Equal(t, "Chancellor", exp.AssistantLabel, "channel-keyed session should carry its owner's title")
+
+	_, err = court.GetSessionExport("e999")
+	assert.Error(t, err, "no session means no export")
+}
+
+// TestGetSessionExport_BlankedTitleFallsBack verifies the empty-label path the
+// intent names as real: a user override that blanks a minister's Title resolves
+// a session with no label, and GetSessionExport must report it empty rather
+// than invent one. e1161.
+func TestGetSessionExport_BlankedTitleFallsBack(t *testing.T) {
+	home := t.TempDir()
+	overrides := filepath.Join(home, ".config", "asimi")
+	require.NoError(t, os.MkdirAll(overrides, 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(overrides, "ministers.yaml"),
+		[]byte("- id: chancellor\n  title: \"\"\n"),
+		0o644,
+	))
+	t.Setenv("HOME", home)
+
+	court := NewCourt(setupMinisterTestDB(t), config.DefaultCourtConfig(), nil, nil)
+	require.NotNil(t, court)
+	court.ConfigureModel(nil, &SessionConfig{}, repo.RepoInfo{})
+
+	sess, err := NewSession(mocks.NewLLMProvider(), &SessionConfig{}, nil, nil, nil, "", "chancellor")
+	require.NoError(t, err)
+	chancellor := court.GetMinister("chancellor")
+	require.NotNil(t, chancellor)
+	if base, ok := chancellor.(interface{ SetSession(*Session, ...string) }); ok {
+		base.SetSession(sess)
+	}
+
+	exp, err := court.GetSessionExport("chancellor")
+	require.NoError(t, err)
+	assert.Equal(t, "", exp.AssistantLabel, "a blanked Title must not fall back to the builtin literal")
+
+	// Control: the label map IS populated — an untitled minister still carries
+	// its Title, so the empty result above is the blanked override, not a nil map.
+	forge := court.GetMinister("forge")
+	require.NotNil(t, forge)
+	if base, ok := forge.(interface{ SetSession(*Session, ...string) }); ok {
+		base.SetSession(sess)
+	}
+	exp, err = court.GetSessionExport("forge")
+	require.NoError(t, err)
+	assert.Equal(t, "Forge", exp.AssistantLabel, "unoverridden ministers keep their Title")
+}
+
 // TestSessionForTab_RitualTabDoesNotFindInteractiveSession verifies that
 // a ritual tab target does not accidentally return the minister's
 // interactive session (stored under the minister's own ID key).

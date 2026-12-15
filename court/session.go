@@ -1936,6 +1936,14 @@ func (s *Session) GetID() string {
 	return s.ID
 }
 
+// GetAssistantLabel satisfies ExportableSession. A *Session has no owning
+// minister (ministerID is set only for ling sessions) and is never the export
+// source — commands route exclusively through Court.GetSessionExport — so it
+// returns the empty label and the exporter falls back to "Assistant".
+func (s *Session) GetAssistantLabel() string {
+	return ""
+}
+
 // GetMessages returns the session messages (for ExportableSession interface)
 func (s *Session) GetMessages() []schemas.ChatMessage {
 	return s.messages

@@ -63,13 +63,14 @@ The exported file should be in Markdown format with the following structure:
 
 ## Conversation
 
-### User ({timestamp})
+### Ruler
 {user_message}
 
-### Assistant ({timestamp})
+### Forge
 {assistant_message}
 
-### Tool Call: {tool_name} ({timestamp})
+**Tool Call:** {tool_name}
+
 **Input:**
 ```json
 {tool_input}
@@ -124,7 +125,9 @@ err := cmd.Run()
 ### Message Formatting
 - Extract text content from `llms.MessageContent` parts
 - Format tool calls with JSON-formatted input
-- Include timestamps for each message (if available)
+- Label user turns `### Ruler`; label assistant turns with the owning minister's
+  English title (e.g. `### Forge`), falling back to `### Assistant` when the
+  session's minister is unknown
 - Handle different message types (text, tool calls, tool responses)
 
 ## Testing Considerations

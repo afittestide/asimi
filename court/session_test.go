@@ -1781,6 +1781,24 @@ func TestSession_GetContextInfo_UnknownModel(t *testing.T) {
 	assert.Equal(t, defaultUnknownContextRef, info.TotalTokens)
 }
 
+// TestSession_GetAssistantLabel pins the ExportableSession contract for a bare
+// *Session: it has no owning minister (ministerID is set only for ling
+// sessions), so it yields the empty label and the exporter falls back to
+// "Assistant" instead of inventing a name. e1161.
+func TestSession_GetAssistantLabel(t *testing.T) {
+	t.Parallel()
+
+	sess, err := NewSession(nil, &SessionConfig{}, nil, nil, func(any) {}, "system", "")
+	require.NoError(t, err)
+
+	assert.Equal(t, "", sess.GetAssistantLabel(), "a bare session has no owning minister")
+
+	// A ling attribution carries a minister id but that is stream attribution,
+	// not export ownership — the label must stay empty either way.
+	sess.SetLingAttribution("ling-1", "forge")
+	assert.Equal(t, "", sess.GetAssistantLabel(), "ling attribution must not leak into the export label")
+}
+
 // e908: the provider-reported window is the source of truth and must win over
 // a registry match; the registry fallback is flagged approximate.
 func TestModelContextSize_PrefersProviderOverRegistry(t *testing.T) {

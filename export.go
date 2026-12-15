@@ -34,9 +34,16 @@ type ExportableSession interface {
 	GetMessages() []schemas.ChatMessage
 	// GetContextFiles returns the context files map
 	GetContextFiles() map[string]string
+	// GetAssistantLabel returns the heading label for assistant turns: the
+	// owning minister's Title when known, empty otherwise.
+	GetAssistantLabel() string
 	// FormatMetadata returns formatted metadata for export
 	FormatMetadata(exportType string, exportedAt string) string
 }
+
+// assistantFallbackLabel is the assistant heading used when the session's
+// owning minister is unknown.
+const assistantFallbackLabel = "Assistant"
 
 // exportSession exports the current session to a markdown file and returns the filepath
 func exportSession(session ExportableSession, exportType ExportType) (string, error) {
@@ -111,7 +118,7 @@ func generateFullExportContent(session ExportableSession) string {
 		startIdx = 1
 	}
 
-	formatMessages(&b, messages[startIdx:], true, true) // true = full mode, true = include message numbers
+	formatMessages(&b, messages[startIdx:], true, true, session.GetAssistantLabel()) // true = full mode, true = include message numbers
 
 	return b.String()
 }
@@ -133,13 +140,18 @@ func generateConversationExportContent(session ExportableSession) string {
 		startIdx = 1
 	}
 
-	formatMessages(&b, messages[startIdx:], false, false) // false = conversation mode, false = no message numbers
+	formatMessages(&b, messages[startIdx:], false, false, session.GetAssistantLabel()) // false = conversation mode, false = no message numbers
 
 	return b.String()
 }
 
-// formatMessages formats a slice of messages, pairing tool calls with their results
-func formatMessages(b *strings.Builder, messages []schemas.ChatMessage, fullMode bool, includeMessageNumbers bool) {
+// formatMessages formats a slice of messages, pairing tool calls with their results.
+// assistantLabel names the assistant side of the conversation (the session's
+// owning minister's Title); it falls back to "Assistant" when empty.
+func formatMessages(b *strings.Builder, messages []schemas.ChatMessage, fullMode bool, includeMessageNumbers bool, assistantLabel string) {
+	if assistantLabel == "" {
+		assistantLabel = assistantFallbackLabel
+	}
 	// Build a map of tool call IDs to their results for quick lookup
 	toolResults := make(map[string]toolResult)
 	for _, msg := range messages {
@@ -159,9 +171,9 @@ func formatMessages(b *strings.Builder, messages []schemas.ChatMessage, fullMode
 		switch msg.Role {
 		case schemas.ChatMessageRoleUser:
 			if includeMessageNumbers {
-				fmt.Fprintf(b, "### User (Message %d)\n\n", messageNum)
+				fmt.Fprintf(b, "### Ruler (Message %d)\n\n", messageNum)
 			} else {
-				b.WriteString("### User\n\n")
+				b.WriteString("### Ruler\n\n")
 			}
 			if msg.Content != nil && msg.Content.ContentStr != nil {
 				b.WriteString(*msg.Content.ContentStr)
@@ -171,9 +183,9 @@ func formatMessages(b *strings.Builder, messages []schemas.ChatMessage, fullMode
 
 		case schemas.ChatMessageRoleAssistant:
 			if includeMessageNumbers {
-				fmt.Fprintf(b, "### Assistant (Message %d)\n\n", messageNum)
+				fmt.Fprintf(b, "### %s (Message %d)\n\n", assistantLabel, messageNum)
 			} else {
-				b.WriteString("### Assistant\n\n")
+				fmt.Fprintf(b, "### %s\n\n", assistantLabel)
 			}
 			// Text content
 			if msg.Content != nil && msg.Content.ContentStr != nil {
