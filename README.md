@@ -310,6 +310,7 @@ After first run the user's file is loaded with all the defaults.
   - Base64-encoded JSON (useful if copying from keychain)
 - **`ANTHROPIC_BASE_URL`** - Custom base URL for Anthropic API (e.g., for proxy or custom endpoint)
 - **`OPENAI_API_KEY`** - API key for OpenAI GPT models
+- **`OPENAI_BASE_URL`** - Custom base URL for OpenAI-compatible endpoints (e.g., a gateway or self-hosted server)
 - **`GEMINI_API_KEY`** - API key for Google Gemini models
 
 **Vertex AI (Google Cloud) — via gcloud ADC:**
@@ -342,7 +343,6 @@ For custom OAuth setups, you can override the default OAuth endpoints:
 
 - **`ASIMI_KEYRING_SERVICE`** - Override keyring service name (default: `asimi-cli`)
 - **`ASIMI_SKIP_GIT_STATUS`** - Skip git status checks (set to any value to enable)
-- **`ASIMI_VERSION`** - Override version string for testing
 
 
 Logs are rotated and stored in `~/.local/share/asimi/`. When running with `--debug`, logs are instead written to `asimi.log` in the project root for quick inspection.

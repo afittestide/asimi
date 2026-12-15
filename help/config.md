@@ -49,6 +49,7 @@ Supported providers:
   ANTHROPIC_OAUTH_TOKEN     - Anthropic OAuth token (priority over keyring)
   ANTHROPIC_BASE_URL        - Custom Anthropic endpoint
   OPENAI_API_KEY            - OpenAI API key
+  OPENAI_BASE_URL           - Custom OpenAI-compatible endpoint
   GEMINI_API_KEY            - Google Gemini API key
 
 ### Vertex AI (Google Cloud)
@@ -77,7 +78,6 @@ Supported providers:
 ### Development
   ASIMI_KEYRING_SERVICE     - Override keyring service name
   ASIMI_SKIP_GIT_STATUS     - Skip git status checks
-  ASIMI_VERSION             - Override version string
 
 ## Logging
 

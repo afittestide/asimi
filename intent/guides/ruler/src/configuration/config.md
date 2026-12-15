@@ -78,6 +78,7 @@ Three of these deserve explanation:
 | `ANTHROPIC_OAUTH_TOKEN` | Anthropic OAuth token (priority over keyring) |
 | `ANTHROPIC_BASE_URL` | Custom Anthropic endpoint |
 | `OPENAI_API_KEY` | OpenAI API key |
+| `OPENAI_BASE_URL` | Custom OpenAI-compatible endpoint |
 | `GEMINI_API_KEY` | Google Gemini API key |
 | `GOOGLE_CLOUD_PROJECT` | Vertex AI GCP project |
 | `GOOGLE_CLOUD_REGION` | Vertex AI region (default `global`) |
@@ -89,7 +90,6 @@ Three of these deserve explanation:
 |----------|---------|
 | `ASIMI_KEYRING_SERVICE` | Override keyring service name (default `asimi-cli`) |
 | `ASIMI_SKIP_GIT_STATUS` | Skip git status checks |
-| `ASIMI_VERSION` | Override version string for testing |
 
 > **The full catalog**, including OAuth endpoint overrides
 > (`GOOGLE_CLIENT_ID`, `OPENAI_AUTH_URL`, …) and the sandbox-specific
