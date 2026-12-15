@@ -97,8 +97,6 @@ func (a *Account) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
 			providers = append(providers, sp)
 		}
 	}
-	// TODO: add local llama when port available
-
 	return providers, nil
 }
 

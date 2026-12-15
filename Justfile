@@ -333,8 +333,44 @@ prune-branches:
 
 # Install development tools
 bootstrap:
+    #!/usr/bin/env bash
+    set -euo pipefail
     go install golang.org/x/tools/cmd/goimports@latest
     go install golang.org/x/vuln/cmd/govulncheck@latest
+
+    # Building without the containers_image_openpgp tag links cgo gpgme and the
+    # btrfs graphdriver, so a plain `go install .` needs headers a fresh machine
+    # lacks. Debian/Ubuntu only; elsewhere the tag or the sandbox image is used.
+    if ! command -v apt-get >/dev/null 2>&1; then
+        echo "==> no apt-get; skipping system packages"
+        exit 0
+    fi
+
+    # The sandbox image runs this recipe as root with its apt lists removed, so
+    # sudo must stay optional and an already-installed package must not shell
+    # out to apt at all — that would need a network update mid-build.
+    sudo=""
+    if [ "$(id -u)" -ne 0 ]; then
+        if ! command -v sudo >/dev/null 2>&1; then
+            echo "ERROR: need root or sudo to install system packages." >&2
+            exit 1
+        fi
+        sudo="sudo"
+    fi
+
+    missing=""
+    for pkg in libgpgme-dev libbtrfs-dev pkg-config; do
+        dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
+            || missing="$missing $pkg"
+    done
+    if [ -z "$missing" ]; then
+        echo "==> system packages already installed"
+        exit 0
+    fi
+
+    $sudo apt-get update
+    # shellcheck disable=SC2086 # $missing is a package list meant to split
+    $sudo apt-get install -y $missing
 
 # Run vulnerability scanning, save output to ./heaven/vulns/<tool>-<datetime>.out
 get-vuln:

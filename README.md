@@ -175,7 +175,7 @@ To develop Asimi itself:
 
 2. **Install dependencies:**
    ```bash
-   just bootstrap    # Installs goimports, govulncheck
+   just bootstrap    # Installs goimports, govulncheck, and (Debian/Ubuntu) the C headers a tagless build needs
    ```
 
 3. **Build and run:**
@@ -222,6 +222,10 @@ ASIMI_LOOPBACK=1 just run
 
 - Go 1.27.4 or higher
 - `just bootstrap`
+
+Builds use `-tags containers_image_openpgp` to avoid linking an OpenPGP library;
+a plain `go install .` without the tag instead needs `libgpgme-dev` and
+`libbtrfs-dev`. On Debian/Ubuntu, `just bootstrap` installs them for you.
 
 ### Common Tasks
 
