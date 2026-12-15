@@ -167,6 +167,12 @@ type HostTimeouts struct {
 	// Approval bounds the wait for a user approval decision
 	// (sandbox.approval_timeout).
 	Approval time.Duration
+	// Grace bounds the wait for a TERM'd child to exit before it is killed
+	// outright, and the pipe-drain bound (cmd.WaitDelay). Zero keeps whatever
+	// the runner already has — the production killGrace for a fresh runner,
+	// or an already-injected grace. Tests shorten it so a reaping assertion
+	// pins *that* a process is reaped, not how long production waits.
+	Grace time.Duration
 }
 
 // ResolveHostTimeouts maps the configured command timeout (in minutes)

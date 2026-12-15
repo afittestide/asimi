@@ -18,6 +18,56 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testGrace is the injected TERM→KILL grace and pipe-drain bound for the
+// reaper tests: they pin *that* a process dies, not how long production waits
+// before killing it.
+const testGrace = 100 * time.Millisecond
+
+// shortGraceRunner returns a host runner whose grace and pipe-drain bound are
+// testGrace, with the given command/approval timeouts.
+func shortGraceRunner(t *testing.T, dir string, timeouts HostTimeouts) *HostRunner {
+	t.Helper()
+	timeouts.Grace = testGrace
+	r := NewHostRunner(0, dir)
+	r.SetTimeouts(timeouts)
+	return r
+}
+
+// testReapDeadline bounds the poll for a killed process. It is generous
+// against testGrace so a loaded machine cannot make a reaping test flaky,
+// while still failing fast if the process is never reaped at all.
+const testReapDeadline = 2 * time.Second
+
+// TestHostRunnerGraceSeamDefaultIsProduction pins the invariant the injected
+// grace depends on: a zero (or unset) HostTimeouts.Grace must leave the
+// production killGrace in force. Every test seam in this package shortens the
+// grace, so without this the production value could be replaced by a test
+// value and no test would notice — a reaping test would stay green while
+// production stopped giving children their full grace period.
+func TestHostRunnerGraceSeamDefaultIsProduction(t *testing.T) {
+	t.Run("untouched runner", func(t *testing.T) {
+		r := NewHostRunner(0, "")
+		assert.Equal(t, killGrace, r.killGraceOrDefault(),
+			"a runner whose timeouts were never set must use the production grace")
+	})
+
+	t.Run("zero grace keeps production", func(t *testing.T) {
+		r := NewHostRunner(0, "")
+		// Command/Approval set, Grace deliberately left zero: the shape of
+		// production wiring (see ResolveHostTimeouts, which never sets Grace).
+		r.SetTimeouts(HostTimeouts{Command: time.Minute, Approval: time.Minute})
+		assert.Equal(t, killGrace, r.killGraceOrDefault(),
+			"a zero Grace must not overwrite the production grace")
+	})
+
+	t.Run("explicit grace wins", func(t *testing.T) {
+		r := NewHostRunner(0, "")
+		r.SetTimeouts(HostTimeouts{Command: time.Minute, Grace: 5 * time.Millisecond})
+		assert.Equal(t, 5*time.Millisecond, r.killGraceOrDefault(),
+			"an explicitly injected grace must be the one in force")
+	})
+}
+
 func TestHostRunner(t *testing.T) {
 	runner := NewHostRunner(0, "")
 	require.NotNil(t, runner)
@@ -405,11 +455,11 @@ func TestHostRunnerSetRepoInfoRoutesToWorktree(t *testing.T) {
 // the call. The wall-clock bound is asserted below the descendant's own
 // lifetime, not merely below the process timeout.
 func TestHostRunnerDescendantHoldingStdoutIsBounded(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("bash job control; not applicable on windows")
 	}
-	runner := NewHostRunner(0, t.TempDir())
-	runner.SetTimeouts(HostTimeouts{Command: 60 * time.Second})
+	runner := shortGraceRunner(t, t.TempDir(), HostTimeouts{Command: 60 * time.Second})
 
 	start := time.Now()
 	output, err := runner.Run(context.Background(), Input{
@@ -431,11 +481,11 @@ func TestHostRunnerDescendantHoldingStdoutIsBounded(t *testing.T) {
 // -1 (the *exec.ExitError misclassification) and not 124 (a timeout that
 // never happened).
 func TestHostRunnerErrWaitDelayKeepsChildExitCode(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("bash job control; not applicable on windows")
 	}
-	runner := NewHostRunner(0, t.TempDir())
-	runner.SetTimeouts(HostTimeouts{Command: 60 * time.Second})
+	runner := shortGraceRunner(t, t.TempDir(), HostTimeouts{Command: 60 * time.Second})
 
 	output, err := runner.Run(context.Background(), Input{
 		Command:        "bash -c '(sleep 30 &); exit 0'",
@@ -455,13 +505,13 @@ func TestHostRunnerErrWaitDelayKeepsChildExitCode(t *testing.T) {
 // PIDs; a process group is never signalled (an agent wrapper may share the
 // daemon's PGID).
 func TestHostRunnerDeadlineReapsDescendants(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("signal trap; not applicable on windows")
 	}
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
-	runner := NewHostRunner(0, dir)
-	runner.SetTimeouts(HostTimeouts{Command: 300 * time.Millisecond})
+	runner := shortGraceRunner(t, dir, HostTimeouts{Command: 300 * time.Millisecond})
 
 	start := time.Now()
 	output, err := runner.Run(context.Background(), Input{
@@ -475,7 +525,7 @@ func TestHostRunnerDeadlineReapsDescendants(t *testing.T) {
 	require.NoError(t, err, "the deadline is a result, not an error")
 	assert.Equal(t, "124", output.ExitCode)
 	assert.Contains(t, output.Output, "Command timed out after")
-	assert.Less(t, elapsed, 300*time.Millisecond+3*killGrace,
+	assert.Less(t, elapsed, 300*time.Millisecond+3*testGrace,
 		"the call must return at deadline + WaitDelay, not at the descendant's lifetime")
 
 	// The direct child is reaped by cmd.Wait itself, so it must be gone
@@ -489,13 +539,13 @@ func TestHostRunnerDeadlineReapsDescendants(t *testing.T) {
 // runner: a pipeline whose workers hang is fully reaped at the cap, and the
 // timeout result is returned at cap time — not after reaping.
 func TestHostRunnerHungPipelineReapedAtCap(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("bash pipelines; not applicable on windows")
 	}
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "worker.pid")
-	runner := NewHostRunner(0, dir)
-	runner.SetTimeouts(HostTimeouts{Command: 300 * time.Millisecond})
+	runner := shortGraceRunner(t, dir, HostTimeouts{Command: 300 * time.Millisecond})
 
 	start := time.Now()
 	output, err := runner.Run(context.Background(), Input{
@@ -507,7 +557,7 @@ func TestHostRunnerHungPipelineReapedAtCap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "124", output.ExitCode)
 	assert.Contains(t, output.Output, "Command timed out after")
-	assert.Less(t, elapsed, 300*time.Millisecond+3*killGrace,
+	assert.Less(t, elapsed, 300*time.Millisecond+3*testGrace,
 		"the tool must return at cap time, not after the hung worker is reaped")
 
 	pid := readPID(t, pidFile)
@@ -628,7 +678,7 @@ func TestHostRunnerStreamsProgressToMsgChan(t *testing.T) {
 // finishes, so a reaping assertion must allow that grace.
 func waitForDeath(t *testing.T, pid int, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * killGrace)
+	deadline := time.Now().Add(testReapDeadline)
 	for processAlive(pid) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s (pid %d still alive)", msg, pid)
@@ -643,7 +693,7 @@ func waitForDeath(t *testing.T, pid int, msg string) {
 // CPU — it only keeps a PID reserved.
 func waitForTerminated(t *testing.T, pid int, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * killGrace)
+	deadline := time.Now().Add(testReapDeadline)
 	for processRunning(pid) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s (pid %d still running)", msg, pid)
@@ -695,18 +745,20 @@ func readPID(t *testing.T, path string) int {
 // defect: a backgrounded `nohup ... &` command must return promptly. The
 // wrapper's capture pipes stay open in the backgrounded child, but
 // WaitDelay bounds the pipe drain after the wrapper exits, so the tool
-// call cannot hang for hours.
+// call cannot hang for hours. The job itself is real and short; the grace is
+// injected so the assertion pins the prompt return, not the production wait.
 func TestHostRunnerBackgroundedCommandReturnsPromptly(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("bash job control; not applicable on windows")
 	}
 	dir := t.TempDir()
 	log := filepath.Join(dir, "bg.log")
-	runner := NewHostRunner(0, dir)
+	runner := shortGraceRunner(t, dir, HostTimeouts{})
 
 	start := time.Now()
 	output, err := runner.Run(context.Background(), Input{
-		Command:        "nohup sh -c 'sleep 3; echo done > " + log + "' >/dev/null 2>&1 &",
+		Command:        "nohup sh -c 'sleep 0.5; echo done > " + log + "' >/dev/null 2>&1 &",
 		Description:    "backgrounded job",
 		BypassApproval: true,
 	})
@@ -715,8 +767,8 @@ func TestHostRunnerBackgroundedCommandReturnsPromptly(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "0", output.ExitCode,
 		"the wrapper exits 0 once the job is backgrounded")
-	assert.Less(t, elapsed, 10*time.Second,
-		"a backgrounded command must not hold the tool call (issue #170)")
+	assert.Less(t, elapsed, 300*time.Millisecond,
+		"the call must return before the backgrounded job's own lifetime: only WaitDelay's bounded pipe drain may hold it (issue #170)")
 
 	// The job must survive and still write its log.
 	deadline := time.Now().Add(10 * time.Second)
@@ -736,13 +788,11 @@ func TestHostRunnerBackgroundedCommandReturnsPromptly(t *testing.T) {
 // deadline — Cancel escalates TERM -> KILL, and WaitDelay bounds the whole
 // shutdown, so Run returns at (not after) the cap.
 func TestHostRunnerTimeoutReapsTermIgnoringChild(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("signal trap; not applicable on windows")
 	}
-	runner := NewHostRunner(0, t.TempDir())
-	// trap '' makes the child ignore TERM, so only the KILL escalation can
-	// end it.
-	runner.SetTimeouts(HostTimeouts{Command: 300 * time.Millisecond})
+	runner := shortGraceRunner(t, t.TempDir(), HostTimeouts{Command: 300 * time.Millisecond})
 
 	start := time.Now()
 	output, err := runner.Run(context.Background(), Input{
@@ -770,7 +820,7 @@ func TestHostRunnerCancelledKillsForegroundCommand(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 		cancel()
 	}()
 
@@ -921,14 +971,15 @@ func TestProgressThrottleNilSafe(t *testing.T) {
 // #192's process-group kill — cancellation signals the direct child and its
 // explicit descendants, and WaitDelay closes the pipes.
 func TestHostRunnerCancelReturnsForForkedChild(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("forked child + signals; not applicable on windows")
 	}
-	runner := NewHostRunner(0, t.TempDir())
+	runner := shortGraceRunner(t, t.TempDir(), HostTimeouts{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 		cancel()
 	}()
 
@@ -980,7 +1031,7 @@ func TestHostRunnerCancellationExitCode(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 		cancel()
 	}()
 

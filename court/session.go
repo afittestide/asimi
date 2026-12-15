@@ -484,6 +484,14 @@ type Session struct {
 	// hanging the run forever (e1075). Zero disables it (tests).
 	providerWatchdog time.Duration
 
+	// retryFirstBackoff and retryBackoffCap are timing seams for the
+	// transient-error retry schedule. Zero means "derive as production does":
+	// firstRetryBackoff for the first pause and the config's
+	// max_retry_backoff_seconds for the cap. Tests set millisecond values so a
+	// retry-bound assertion does not sleep out the real schedule.
+	retryFirstBackoff time.Duration
+	retryBackoffCap   time.Duration
+
 	// contextRecoveryDone guards the single context-overflow recovery and
 	// retry per turn. It is set while recovering so the compaction request it
 	// issues cannot itself trigger another recursive recovery.
@@ -2124,7 +2132,21 @@ func (s *Session) retryBudget() (maxRetries int, backoffCap time.Duration) {
 			capSecs = s.config.MaxRetryBackoffSeconds
 		}
 	}
-	return maxRetries, time.Duration(capSecs) * time.Second
+	backoffCap = time.Duration(capSecs) * time.Second
+	if s.retryBackoffCap > 0 {
+		backoffCap = s.retryBackoffCap
+	}
+	return maxRetries, backoffCap
+}
+
+// firstBackoff returns the pause before the first retry. Zero means the
+// production default; tests shorten it so a retry-bound assertion does not
+// sleep out the real schedule.
+func (s *Session) firstBackoff() time.Duration {
+	if s.retryFirstBackoff > 0 {
+		return s.retryFirstBackoff
+	}
+	return firstRetryBackoff
 }
 
 // generateLLMResponse calls the LLM and returns the response. When stream is
@@ -2144,7 +2166,7 @@ func (s *Session) retryBudget() (maxRetries int, backoffCap time.Duration) {
 // so the caller can keep the session alive.
 func (s *Session) generateLLMResponse(ctx context.Context, stream bool) (*responseChoice, error) {
 	maxRetries, backoffCap := s.retryBudget()
-	backoff := firstRetryBackoff
+	backoff := s.firstBackoff()
 	var choice *responseChoice
 	var err error
 	for attempt := 0; ; attempt++ {

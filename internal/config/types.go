@@ -217,6 +217,11 @@ const DefaultOutputLimit = 500
 // before the Court stops and removes it.
 const DefaultRunnerFlatlineTimeout = 15 * time.Minute
 
+// DefaultCommandTimerInterval is the stopwatch refresh interval while a shell
+// command runs, when ui.command_timer_interval is unset. The loader and the
+// TUI's zero-config fallback both read this one value so the two cannot drift.
+const DefaultCommandTimerInterval = 3 * time.Second
+
 // DefaultMaxParallelLings is the default cap on concurrent ready lings per
 // edict when court.max_parallel_lings is unset.
 const DefaultMaxParallelLings = 3

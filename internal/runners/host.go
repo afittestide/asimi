@@ -45,6 +45,7 @@ type HostRunner struct {
 	msgChan         chan<- Msg
 	timeout         time.Duration // per-command deadline (0 → DefaultCommandTimeout)
 	approvalTimeout time.Duration // approval wait deadline (0 → DefaultApprovalTimeout)
+	grace           time.Duration // TERM→KILL + pipe-drain grace (0 → killGrace)
 }
 
 // NewHostRunner creates a new HostRunner
@@ -68,6 +69,17 @@ func (r *HostRunner) SetTimeouts(timeouts HostTimeouts) {
 	}
 	r.timeout = timeouts.Command
 	r.approvalTimeout = timeouts.Approval
+	if timeouts.Grace > 0 {
+		r.grace = timeouts.Grace
+	}
+}
+
+// killGraceOrDefault is the grace actually in force for this runner.
+func (r *HostRunner) killGraceOrDefault() time.Duration {
+	if r.grace > 0 {
+		return r.grace
+	}
+	return killGrace
 }
 
 func (r *HostRunner) SetMessageChannel(msgChan chan<- Msg) {
@@ -166,6 +178,7 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 		// its children are reparented and become unfindable. Empty on
 		// Windows, where a recycled PID cannot be verified safe to signal.
 		descendants := descendantPIDs(cmd.Process.Pid)
+		grace := r.killGraceOrDefault()
 		if err := terminate(cmd.Process); err != nil {
 			// Already dead or gone: not ours to report.
 			return os.ErrProcessDone
@@ -174,7 +187,7 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 			signalPID(pid)
 		}
 		go func() {
-			<-time.After(killGrace)
+			<-time.After(grace)
 			_ = cmd.Process.Kill()
 			for _, pid := range descendants {
 				if processAlive(pid) {
@@ -184,7 +197,7 @@ func (r *HostRunner) Run(ctx context.Context, input Input) (Output, error) {
 		}()
 		return nil
 	}
-	cmd.WaitDelay = killGrace
+	cmd.WaitDelay = r.killGraceOrDefault()
 
 	// Children must never emit interactive credential prompts; see
 	// NonInteractiveGitEnv for why. GOCACHE is pinned to the project root so

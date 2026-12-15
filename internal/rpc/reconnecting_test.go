@@ -16,9 +16,59 @@ import (
 	"github.com/afittestide/asimi/storage"
 )
 
+// withShortTimings points a reconnecting client at millisecond reconnect
+// timings. The retry-bound tests pin *that* a reconnect happens, never how
+// long the production schedule takes, so they must not wait it out.
+func withShortTimings(rc *ReconnectingClient) *ReconnectingClient {
+	rc.probeTimeout = 50 * time.Millisecond
+	rc.backoffFirst = time.Millisecond
+	rc.backoffMax = 5 * time.Millisecond
+	return rc
+}
+
+// TestReconnectingClient_TimingSeamDefaultsAreProduction pins the invariant
+// the injected timings depend on: a client whose seams are zero must reconnect
+// on the production schedule. Every retry-bound test shortens these fields, so
+// without this the production schedule could be silently replaced by a test
+// value and no test would notice.
+func TestReconnectingClient_TimingSeamDefaultsAreProduction(t *testing.T) {
+	t.Parallel()
+
+	rc := &ReconnectingClient{}
+	if got := rc.probeTimeoutOrDefault(); got != instanceProbeTimeout {
+		t.Fatalf("zero probeTimeout: got %v, want production %v", got, instanceProbeTimeout)
+	}
+	if first, max := rc.backoffSchedule(); first != reconnectBackoffFirst || max != reconnectBackoffMax {
+		t.Fatalf("zero backoffs: got (%v, %v), want production (%v, %v)",
+			first, max, reconnectBackoffFirst, reconnectBackoffMax)
+	}
+
+	// Each zero is independent: shortening one must not drag the other off
+	// the production value, or a test could pass on a schedule that
+	// production would never run.
+	rc.backoffFirst = time.Millisecond
+	first, max := rc.backoffSchedule()
+	if first != time.Millisecond {
+		t.Fatalf("injected first backoff: got %v, want %v", first, time.Millisecond)
+	}
+	if max != reconnectBackoffMax {
+		t.Fatalf("injecting first backoff moved the max: got %v, want production %v", max, reconnectBackoffMax)
+	}
+
+	rc = &ReconnectingClient{backoffMax: 5 * time.Millisecond}
+	first, max = rc.backoffSchedule()
+	if first != reconnectBackoffFirst {
+		t.Fatalf("injecting max backoff moved the first: got %v, want production %v", first, reconnectBackoffFirst)
+	}
+	if max != 5*time.Millisecond {
+		t.Fatalf("injected max backoff: got %v, want %v", max, 5*time.Millisecond)
+	}
+}
+
 // --- Tests for Issue 1: No retry on ErrPeerDisconnected for mutating methods ---
 
 func TestReconnectingClient_ShouldRetryOnlyErrClosed(t *testing.T) {
+	t.Parallel()
 	rc := &ReconnectingClient{}
 
 	if !rc.shouldRetry(ErrClosed) {
@@ -30,6 +80,7 @@ func TestReconnectingClient_ShouldRetryOnlyErrClosed(t *testing.T) {
 }
 
 func TestReconnectingClient_ShouldRetryReadOnlyBoth(t *testing.T) {
+	t.Parallel()
 	rc := &ReconnectingClient{}
 
 	if !rc.shouldRetryReadOnly(ErrClosed) {
@@ -43,6 +94,7 @@ func TestReconnectingClient_ShouldRetryReadOnlyBoth(t *testing.T) {
 // --- Tests for Issue 2: Serialised reconnect() calls ---
 
 func TestReconnectingClient_ReconnectSerialized(t *testing.T) {
+	t.Parallel()
 	var factoryCalls atomic.Int64
 
 	factory := func() (*Conn, error) {
@@ -53,7 +105,7 @@ func TestReconnectingClient_ReconnectSerialized(t *testing.T) {
 		return conn, nil
 	}
 
-	rc := NewReconnectingClient(factory, nil)
+	rc := withShortTimings(NewReconnectingClient(factory, nil))
 	conn, _ := factory()
 	rc.mu.Lock()
 	rc.conn = conn
@@ -81,6 +133,7 @@ func TestReconnectingClient_ReconnectSerialized(t *testing.T) {
 }
 
 func TestReconnectingClient_ReconnectSerializedMany(t *testing.T) {
+	t.Parallel()
 	var factoryCalls atomic.Int64
 
 	factory := func() (*Conn, error) {
@@ -91,7 +144,7 @@ func TestReconnectingClient_ReconnectSerializedMany(t *testing.T) {
 		return conn, nil
 	}
 
-	rc := NewReconnectingClient(factory, nil)
+	rc := withShortTimings(NewReconnectingClient(factory, nil))
 	conn, _ := factory()
 	rc.mu.Lock()
 	rc.conn = conn
@@ -118,6 +171,7 @@ func TestReconnectingClient_ReconnectSerializedMany(t *testing.T) {
 }
 
 func TestReconnectingClient_ReconnectMuPreventsConcurrentFactory(t *testing.T) {
+	t.Parallel()
 	var factoryCalls atomic.Int64
 
 	factory := func() (*Conn, error) {
@@ -133,7 +187,7 @@ func TestReconnectingClient_ReconnectMuPreventsConcurrentFactory(t *testing.T) {
 		return conn, nil
 	}
 
-	rc := NewReconnectingClient(factory, nil)
+	rc := withShortTimings(NewReconnectingClient(factory, nil))
 
 	// Start with a nil conn so reconnect() doesn't try to close one.
 	rc.mu.Lock()
@@ -175,6 +229,7 @@ func TestReconnectingClient_ReconnectIfError_NoRetryOnUnrelatedError(t *testing.
 }
 
 func TestReconnectingClient_ReconnectIfError_RetryOnErrClosed(t *testing.T) {
+	t.Parallel()
 	var factoryCalls atomic.Int64
 	factory := func() (*Conn, error) {
 		factoryCalls.Add(1)
@@ -184,7 +239,7 @@ func TestReconnectingClient_ReconnectIfError_RetryOnErrClosed(t *testing.T) {
 		return conn, nil
 	}
 
-	rc := NewReconnectingClient(factory, nil)
+	rc := withShortTimings(NewReconnectingClient(factory, nil))
 	// Start with a dead conn so reconnect succeeds.
 	conn, _ := factory()
 	rc.mu.Lock()
@@ -207,6 +262,7 @@ func TestReconnectingClient_ReconnectIfError_RetryOnErrClosed(t *testing.T) {
 }
 
 func TestReconnectingClient_ReconnectIfError_ReadOnlyRetriesPeerDisconnected(t *testing.T) {
+	t.Parallel()
 	var factoryCalls atomic.Int64
 	factory := func() (*Conn, error) {
 		factoryCalls.Add(1)
@@ -216,7 +272,7 @@ func TestReconnectingClient_ReconnectIfError_ReadOnlyRetriesPeerDisconnected(t *
 		return conn, nil
 	}
 
-	rc := NewReconnectingClient(factory, nil)
+	rc := withShortTimings(NewReconnectingClient(factory, nil))
 	conn, _ := factory()
 	rc.mu.Lock()
 	rc.conn = conn
@@ -289,6 +345,7 @@ func TestReconnectingClient_MutatingMethodsUseShouldRetry(t *testing.T) {
 // --- Tests for reconnectIfDead: proactive reconnect for zero-return read-only methods ---
 
 func TestReconnectingClient_ReconnectIfDead_TriggeredOnDeadConn(t *testing.T) {
+	t.Parallel()
 	var factoryCalls atomic.Int64
 
 	factory := func() (*Conn, error) {
@@ -299,7 +356,7 @@ func TestReconnectingClient_ReconnectIfDead_TriggeredOnDeadConn(t *testing.T) {
 		return conn, nil
 	}
 
-	rc := NewReconnectingClient(factory, nil)
+	rc := withShortTimings(NewReconnectingClient(factory, nil))
 
 	conn, _ := factory()
 	rc.mu.Lock()
@@ -358,6 +415,7 @@ func TestReconnectingClient_ReconnectIfDead_NoOpOnNilConn(t *testing.T) {
 }
 
 func TestReconnectingClient_HasMinister_CallsReconnectIfDead(t *testing.T) {
+	t.Parallel()
 	// Verify HasMinister calls reconnectIfDead by checking that a dead
 	// connection is replaced. We can't call HasMinister directly because
 	// the new connection has no server — instead we verify that after
@@ -373,7 +431,7 @@ func TestReconnectingClient_HasMinister_CallsReconnectIfDead(t *testing.T) {
 		return conn, nil
 	}
 
-	rc := NewReconnectingClient(factory, nil)
+	rc := withShortTimings(NewReconnectingClient(factory, nil))
 
 	conn, _ := factory()
 	rc.mu.Lock()
@@ -624,6 +682,7 @@ func TestReconnectingClient_ApproximateContextSizeReconnectsWhenDead(t *testing.
 // --- Verify shouldRetry and shouldRetryReadOnly for wrapped errors ---
 
 func TestReconnectingClient_ShouldRetry_WrappedErrors(t *testing.T) {
+	t.Parallel()
 	rc := &ReconnectingClient{}
 
 	// errors.Is must work with wrapped errors.
@@ -647,6 +706,7 @@ func TestReconnectingClient_ShouldRetry_WrappedErrors(t *testing.T) {
 // --- Verify the retry classification table is consistent ---
 
 func TestReconnectingClient_RetryClassificationTable(t *testing.T) {
+	t.Parallel()
 	rc := &ReconnectingClient{}
 
 	tests := []struct {
@@ -676,6 +736,7 @@ func TestReconnectingClient_RetryClassificationTable(t *testing.T) {
 // --- Verify that SetContext is the factory's responsibility, not ReconnectingClient's ---
 
 func TestReconnectingClient_SetContextIsFactoryResponsibility(t *testing.T) {
+	t.Parallel()
 	// The SetContext handshake is sent inside the factory function (e.g.
 	// newDaemonConn), not by ReconnectingClient itself. This test
 	// verifies that ReconnectingClient does NOT call SetContext during
@@ -698,7 +759,7 @@ func TestReconnectingClient_SetContextIsFactoryResponsibility(t *testing.T) {
 		return conn, nil
 	}
 
-	rc := NewReconnectingClient(factory, nil)
+	rc := withShortTimings(NewReconnectingClient(factory, nil))
 	conn, _ := factory()
 	rc.mu.Lock()
 	rc.conn = conn
