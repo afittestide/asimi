@@ -33,6 +33,17 @@ The third department ran **six ministries**, each with a domain:
 | **Justice** | 刑部 | Law, judgment |
 | **Works** | 工部 | Construction, engineering |
 
+![The three departments and six ministries, laid out as a fan: the throne at its tip, the Secretariat and Chancellery behind it, the Archives and court wall beyond, and the Department of State Affairs holding the six ministries along the outer arc.](three-departments.svg)
+
+Read the fan from its tip outward. The **throne** is the apex: the one point
+from which every other office takes its bearing. Behind it stand the two
+departments that handle a document before it becomes law — the **Secretariat**,
+which drafts, and the **Chancellery**, which may refuse. Further out lie the
+**Archives**, where the written record is kept, and the **court wall**: the
+boundary of the court's authority. Beyond the wall, the **Department of State
+Affairs** carries the approved document into the world through its six
+ministries, and the whole of that outer arc is divided among them.
+
 The genius of the system was the **veto**: the Chancellery could reject the
 Secretariat's draft *before* the ministries ever acted on it. Drafting, review,
 and execution were separate hands. No edict became law on one official's say-so.
