@@ -46,6 +46,13 @@ type ReconnectingClient struct {
 	// performs the reconnection; others wait for it to complete.
 	reconnectMu sync.Mutex
 
+	// Timing seams. Zero means "use the production default" (see the
+	// reconnect* constants below); tests shorten them so a retry-bound
+	// assertion does not have to wait out the real schedule.
+	probeTimeout time.Duration
+	backoffFirst time.Duration
+	backoffMax   time.Duration
+
 	eventsMu sync.Mutex
 	events   chan any
 }
@@ -92,13 +99,13 @@ func (rc *ReconnectingClient) Start() error {
 // probeProtocol pings a freshly connected server and reports its full
 // identity (instance, protocol, version). ok=false means the probe
 // failed or the server did not answer; nothing may be assumed then.
-func probeProtocol(conn *Conn) (PingResult, bool) {
+func probeProtocol(conn *Conn, timeout time.Duration) (PingResult, bool) {
 	select {
 	case <-conn.Done():
 		return PingResult{}, false
 	default:
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), instanceProbeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	res, err := NewCourtClient(conn).Ping(ctx)
 	if err != nil || !res.Ok {
@@ -114,16 +121,38 @@ func probeProtocol(conn *Conn) (PingResult, bool) {
 // rather than guessing. No ping is sent when the factory handed back a
 // dead conn.
 func (rc *ReconnectingClient) probeInstanceID(conn *Conn) string {
-	res, ok := probeProtocol(conn)
+	res, ok := probeProtocol(conn, rc.probeTimeoutOrDefault())
 	if !ok {
 		return ""
 	}
 	return res.InstanceID
 }
 
-// instanceProbeTimeout bounds the boot-nonce probe. Ping is pure (no LLM,
-// DB, or I/O), so a healthy daemon answers well within it.
-const instanceProbeTimeout = 2 * time.Second
+// Production reconnect timings. Ping is pure (no LLM, DB, or I/O), so a
+// healthy daemon answers the probe well within instanceProbeTimeout.
+const (
+	instanceProbeTimeout  = 2 * time.Second
+	reconnectBackoffFirst = 100 * time.Millisecond
+	reconnectBackoffMax   = 5 * time.Second
+)
+
+func (rc *ReconnectingClient) probeTimeoutOrDefault() time.Duration {
+	if rc.probeTimeout > 0 {
+		return rc.probeTimeout
+	}
+	return instanceProbeTimeout
+}
+
+func (rc *ReconnectingClient) backoffSchedule() (first, max time.Duration) {
+	first, max = rc.backoffFirst, rc.backoffMax
+	if first <= 0 {
+		first = reconnectBackoffFirst
+	}
+	if max <= 0 {
+		max = reconnectBackoffMax
+	}
+	return first, max
+}
 
 func (rc *ReconnectingClient) Close() {
 	rc.cancel()
@@ -190,8 +219,7 @@ func (rc *ReconnectingClient) reconnect() error {
 		currentConn.Close()
 	}
 
-	backoff := 100 * time.Millisecond
-	maxBackoff := 5 * time.Second
+	backoff, maxBackoff := rc.backoffSchedule()
 
 	for {
 		select {
@@ -213,7 +241,7 @@ func (rc *ReconnectingClient) reconnect() error {
 
 		// Probe the new server before publishing the conn: a differing
 		// instance id means the daemon restarted and lost in-flight state.
-		probe, ok := probeProtocol(conn)
+		probe, ok := probeProtocol(conn, rc.probeTimeoutOrDefault())
 		if ok && !ProtocolCompatible(probe) {
 			// The factory landed us on a daemon that answers but speaks
 			// a different protocol. Swapping it in would turn every

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/stretchr/testify/require"
@@ -213,6 +214,29 @@ func TestCommandTimerCmd_UsesConfiguredInterval(t *testing.T) {
 	msg := cmd()
 	_, ok := msg.(commandTimerTickMsg)
 	require.True(t, ok, "scheduled command should produce a commandTimerTickMsg")
+}
+
+// TestCommandTimerInterval_DefaultsToProduction pins the invariant the
+// fast-tick mock config depends on: an unset ui.command_timer_interval must
+// leave the production 3s stopwatch refresh in force. The shell-command tests
+// inject a 1ms tick, so without this the production interval could be
+// replaced by a test value and no test would notice.
+func TestCommandTimerInterval_DefaultsToProduction(t *testing.T) {
+	require.Equal(t, 3*time.Second, config.DefaultCommandTimerInterval,
+		"the production stopwatch refresh must stay at 3s")
+
+	var zero TUIModel
+	require.Equal(t, 3*time.Second, zero.commandTimerInterval(),
+		"a model without a config must use the production interval")
+
+	model := newTestModel(t)
+	model.config.UI.CommandTimerInterval = 0
+	require.Equal(t, 3*time.Second, model.commandTimerInterval(),
+		"an unset interval must fall back to production, not stall the stopwatch")
+
+	model.config.UI.CommandTimerInterval = 5 * time.Millisecond
+	require.Equal(t, 5*time.Millisecond, model.commandTimerInterval(),
+		"a configured interval must be the one in force")
 }
 
 // TestCommandTimerTick_RearmsWhileRunning verifies the tick keeps rescheduling

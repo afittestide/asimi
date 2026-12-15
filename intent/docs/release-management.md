@@ -66,7 +66,8 @@ Note that `just test` does not run the vulnerability scan: it runs only
 `just test-race` when the `CI` environment variable is set (see `Justfile`), and
 never invokes `get-vuln`. The scan must therefore be invoked explicitly; CI
 does not run it today, so local releases must run it themselves. Run
-`just bootstrap` once to install `govulncheck`.
+`just bootstrap` once to install `govulncheck` (and, on Debian/Ubuntu, the C
+headers a tagless build needs).
 
 ### 5. Commit the Release
 

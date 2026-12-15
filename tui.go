@@ -2545,17 +2545,23 @@ func (m TUIModel) handleShellCommand(command string) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(timerTick, run)
 }
 
+// commandTimerInterval is the stopwatch refresh actually in force for this
+// model: the configured interval when set, else the production default. Tests
+// shorten it so a tick-driven assertion does not wait out the real interval.
+func (m *TUIModel) commandTimerInterval() time.Duration {
+	if m.config != nil && m.config.UI.CommandTimerInterval > 0 {
+		return m.config.UI.CommandTimerInterval
+	}
+	return config.DefaultCommandTimerInterval
+}
+
 // commandTimerCmd schedules the next stopwatch refresh while a shell command
 // is in flight. It stops re-arming once the command finishes.
 func (m *TUIModel) commandTimerCmd() tea.Cmd {
 	if !m.status.commandRunning {
 		return nil
 	}
-	interval := 3 * time.Second
-	if m.config != nil && m.config.UI.CommandTimerInterval > 0 {
-		interval = m.config.UI.CommandTimerInterval
-	}
-	return tea.Tick(interval, func(time.Time) tea.Msg { return commandTimerTickMsg{} })
+	return tea.Tick(m.commandTimerInterval(), func(time.Time) tea.Msg { return commandTimerTickMsg{} })
 }
 
 // handleWindowSizeMsg handles window resize events

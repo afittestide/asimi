@@ -58,6 +58,10 @@ func mockConfig() *Config {
 			MarkdownEnabled:   true,
 			CtrlCDebounceTime: 150 * time.Millisecond,
 			CtrlCWindowTime:   2000 * time.Millisecond,
+			// Fast stopwatch tick: the shell-command tests drain a
+			// batch that includes this tea.Tick, so the production 3s
+			// interval would stall every one of them.
+			CommandTimerInterval: time.Millisecond,
 		},
 	}
 }

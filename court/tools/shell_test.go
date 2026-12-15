@@ -530,20 +530,25 @@ func TestRunShellCommandBackgroundedReturnsPromptly(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "job.log")
 	hostChecker := func(cmd string) (bool, bool, error) { return true, false, nil }
-	tool := NewRunShellCommand(hostChecker, nil, nil, dir)
+	// Injected 100ms grace: the test pins that a backgrounded job must not
+	// hold the tool call, not how long the production pipe-drain grace waits.
+	timeouts := func() runners.HostTimeouts {
+		return runners.HostTimeouts{Grace: 100 * time.Millisecond}
+	}
+	tool := NewRunShellCommand(hostChecker, nil, nil, dir, timeouts)
 
 	start := time.Now()
 	result, err := tool.Call(context.Background(), fmt.Sprintf(
 		`{"command":%q,"description":"backgrounded job"}`,
-		"nohup sh -c 'sleep 2; echo done > "+log+"' >/dev/null 2>&1 &"))
+		"nohup sh -c 'sleep 0.5; echo done > "+log+"' >/dev/null 2>&1 &"))
 	elapsed := time.Since(start)
 
 	require.NoError(t, err)
 	var output runners.Output
 	require.NoError(t, json.Unmarshal([]byte(result), &output))
 	assert.Equal(t, "0", output.ExitCode, "the wrapper exits 0 once the job is backgrounded")
-	assert.Less(t, elapsed, 10*time.Second,
-		"a backgrounded tool call must return promptly, not hang on the descended job (issue #170)")
+	assert.Less(t, elapsed, 300*time.Millisecond,
+		"a backgrounded tool call must return before the job's own lifetime, not hang on the descended job (issue #170)")
 
 	// The job survives and still writes its log.
 	deadline := time.Now().Add(10 * time.Second)

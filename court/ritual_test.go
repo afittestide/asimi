@@ -1305,6 +1305,64 @@ func TestMergeWorktreeRitual_ActRendersEmptyOnCleanPath(t *testing.T) {
 		"the retry instruction must carry the failing merge's error")
 }
 
+// TestSwiftStrikeForgeAct_RetryBranchExcludesEdict pins the swift-strike
+// forging act's branch structure. The retry branch (`.error` set) must carry
+// only the failure feedback: the previous work, the error output and the
+// instruction to re-implement. The edict body belongs to the clean branch
+// alone, because on retry the edict details are already in the forge's
+// session history — and because `.edict` is a map, rendering it dumps
+// `map[edict_id:1009 intent:... status:active]` into the prompt, which is the
+// old mistake this split exists to avoid. The clean branch (.error unset)
+// must still render the edict body, or a fresh attempt loses its edict.
+func TestSwiftStrikeForgeAct_RetryBranchExcludesEdict(t *testing.T) {
+	rituals, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+
+	var forging *RitualStep
+	for _, r := range rituals {
+		if r.Name != "swift-strike" {
+			continue
+		}
+		for i := range r.Steps {
+			if r.Steps[i].Name == "forging" {
+				forging = &r.Steps[i]
+			}
+		}
+	}
+	require.NotNil(t, forging, "swift-strike must keep a forging step")
+
+	runner := NewRitualRunner(NewRitualRegistry(), nil, nil, nil, nil, slog.Default(), repo.RepoInfo{})
+	exec := &RitualExecution{
+		ID: "forge-act", RitualName: "swift-strike", EdictID: 1009,
+		Data: storage.JSON{"edict": map[string]interface{}{
+			"edict_id": uint(1009), "intent": "EDICT_INTENT", "status": "active",
+		}},
+	}
+
+	// Fresh attempt: .error unset, so the edict body must reach the forge.
+	cleanAct := runner.expandTemplate(forging.Act, exec)
+	assert.Contains(t, cleanAct, "Implement the changes for the edict:",
+		"the clean path must instruct the forge to implement the edict")
+	assert.Contains(t, cleanAct, "EDICT_INTENT",
+		"the clean path must carry the edict body")
+	assert.NotContains(t, cleanAct, "Your previous work failed",
+		"a fresh attempt must not open with failure feedback")
+
+	// Retry: .error set, so the failure feedback replaces the edict body.
+	exec.Data["error"] = "--- FAIL: TestFoo"
+	retryAct := runner.expandTemplate(forging.Act, exec)
+	assert.Contains(t, retryAct, "Your previous work failed. Here is the error output:",
+		"a retry must open with the failure feedback")
+	assert.Contains(t, retryAct, "--- FAIL: TestFoo",
+		"the retry must carry the failing output")
+	assert.Contains(t, retryAct, "Fix the issues and re-implement the edict correctly.",
+		"the retry must instruct the forge to fix and re-implement")
+	assert.NotContains(t, retryAct, "map[",
+		"a retry must never render the edict as a raw Go map dump")
+	assert.NotContains(t, retryAct, "EDICT_INTENT",
+		"the retry branch must not repeat the edict body: it is already in session history")
+}
+
 // TestRitualRun_MergeWorktreeExemptFromSealedEdictGate pins the engine
 // exception at the top of Run: a sealed edict aborts a normal ritual before it
 // does any work, but merge-worktree runs *because* the edict was just sealed,

@@ -77,9 +77,10 @@
         Your previous work failed. Here is the error output:
         {{ .error }}
         Fix the issues and re-implement the edict correctly.
-        {{- end }}
+        {{- else }}
         Implement the changes for the edict:
         {{ .edict }}
+        {{- end }}
       then:
         - "!just test"
       on_failure: retry

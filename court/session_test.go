@@ -2011,15 +2011,68 @@ func (p *transientProvider) callCount() int {
 	return p.calls
 }
 
+// shortRetryTimings points a session's transient-error retry schedule at
+// millisecond values. These tests pin *that* a retry happens and how the
+// backoff grows and clamps, never how long the production schedule sleeps.
+func shortRetryTimings(s *Session) *Session {
+	s.retryFirstBackoff = time.Millisecond
+	s.retryBackoffCap = 4 * time.Millisecond
+	return s
+}
+
+// TestSession_RetryTimingSeamsDefaultToProduction pins the invariant the
+// injected retry schedule depends on: a session whose seams are zero must
+// retry on the production schedule — firstRetryBackoff for the first pause and
+// the configured llm.max_retry_backoff_seconds for the cap. Every
+// transient-error test shortens these fields, so without this the production
+// schedule could be replaced by a test value and no test would notice.
+func TestSession_RetryTimingSeamsDefaultToProduction(t *testing.T) {
+	t.Parallel()
+	sess, err := NewSession(&transientProvider{}, &SessionConfig{LLM: internalconfig.LLMConfig{
+		Provider:               "openai",
+		Model:                  "e1063-model",
+		MaxRetries:             2,
+		MaxRetryBackoffSeconds: 7,
+	}}, nil, nil, func(any) {}, "You are a helpful assistant", "test-channel")
+	require.NoError(t, err)
+
+	assert.Equal(t, firstRetryBackoff, sess.firstBackoff(),
+		"a zero retryFirstBackoff must fall back to the production first pause")
+
+	maxRetries, backoffCap := sess.retryBudget()
+	assert.Equal(t, 2, maxRetries)
+	assert.Equal(t, 7*time.Second, backoffCap,
+		"a zero retryBackoffCap must fall back to the configured production cap")
+
+	// Each seam is independent: injecting one must not drag the other off
+	// production, or a test could pass on a schedule production never runs.
+	sess.retryFirstBackoff = time.Millisecond
+	assert.Equal(t, time.Millisecond, sess.firstBackoff(),
+		"an injected first pause must be the one in force")
+	_, backoffCap = sess.retryBudget()
+	assert.Equal(t, 7*time.Second, backoffCap,
+		"injecting the first pause must leave the configured cap in force")
+
+	sess.retryFirstBackoff = 0
+	sess.retryBackoffCap = 3 * time.Millisecond
+	assert.Equal(t, firstRetryBackoff, sess.firstBackoff(),
+		"injecting the cap must leave the production first pause in force")
+	_, backoffCap = sess.retryBudget()
+	assert.Equal(t, 3*time.Millisecond, backoffCap,
+		"an injected cap must be the one in force")
+}
+
 // e1063: a provider that fails twice with 5xx and then succeeds must retry
 // through with one StreamRetryWarnMsg per failed attempt and no StreamErrorMsg.
 func TestSession_TransientError_RetriesAndSucceeds(t *testing.T) {
+	t.Parallel()
 	prov := &transientProvider{successAt: 3}
 	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
 		Provider: "openai",
 		Model:    "e1063-model",
 	}}, nil, nil, func(any) {}, "You are a helpful assistant", "test-channel")
 	require.NoError(t, err)
+	shortRetryTimings(sess)
 
 	var warns []StreamRetryWarnMsg
 	var errorMsgs int
@@ -2047,6 +2100,7 @@ func TestSession_TransientError_RetriesAndSucceeds(t *testing.T) {
 // e1063: a provider that always fails surfaces StreamErrorMsg only after
 // the retry budget is exhausted (1 + maxRetries calls).
 func TestSession_TransientError_AlwaysFailsAfterMaxRetries(t *testing.T) {
+	t.Parallel()
 	prov := &transientProvider{always: true}
 	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
 		Provider:               "openai",
@@ -2055,6 +2109,7 @@ func TestSession_TransientError_AlwaysFailsAfterMaxRetries(t *testing.T) {
 		MaxRetryBackoffSeconds: 1,
 	}}, nil, nil, func(any) {}, "You are a helpful assistant", "test-channel")
 	require.NoError(t, err)
+	shortRetryTimings(sess)
 
 	var warns int
 	var errorMsgs int
@@ -2076,6 +2131,7 @@ func TestSession_TransientError_AlwaysFailsAfterMaxRetries(t *testing.T) {
 
 // e1063: a non-transient 400 must not retry — immediate StreamErrorMsg.
 func TestSession_NonTransientError_NoRetry(t *testing.T) {
+	t.Parallel()
 	status := 400
 	prov := &transientProvider{always: true, bifrostErr: &schemas.BifrostError{
 		StatusCode: &status,
@@ -2108,6 +2164,7 @@ func TestSession_NonTransientError_NoRetry(t *testing.T) {
 // e1063: cancelling the context during the backoff returns ctx.Err instead of
 // burning the budget sleeping.
 func TestSession_TransientError_CtxCancelledDuringBackoff(t *testing.T) {
+	t.Parallel()
 	prov := &transientProvider{always: true}
 	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
 		Provider:               "openai",
@@ -2116,6 +2173,7 @@ func TestSession_TransientError_CtxCancelledDuringBackoff(t *testing.T) {
 		MaxRetryBackoffSeconds: 60,
 	}}, nil, nil, func(any) {}, "You are a helpful assistant", "test-channel")
 	require.NoError(t, err)
+	shortRetryTimings(sess)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var warns int
@@ -2132,17 +2190,21 @@ func TestSession_TransientError_CtxCancelledDuringBackoff(t *testing.T) {
 	assert.Equal(t, 1, warns)
 }
 
-// e1063: the configured llm.max_retry_backoff clamps the computed backoff
-// (short cap keeps the test fast).
+// e1063: the retry backoff doubles from the first pause and clamps at the
+// configured cap. The cap is injected at a millisecond scale: the assertion
+// pins the doubling-and-clamp behaviour (each computed backoff equals the cap
+// once the doubling reaches it), not the production seconds.
 func TestSession_TransientError_BackoffCapped(t *testing.T) {
+	t.Parallel()
 	prov := &transientProvider{always: true}
 	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
 		Provider:               "openai",
 		Model:                  "e1063-model",
-		MaxRetries:             3,
+		MaxRetries:             4,
 		MaxRetryBackoffSeconds: 1,
 	}}, nil, nil, func(any) {}, "You are a helpful assistant", "test-channel")
 	require.NoError(t, err)
+	shortRetryTimings(sess)
 
 	var backoffs []time.Duration
 	sess.SetNotify(func(msg any) {
@@ -2153,17 +2215,29 @@ func TestSession_TransientError_BackoffCapped(t *testing.T) {
 
 	_, err = sess.AskWithStreaming(context.Background(), "Hello", nil)
 	require.Error(t, err)
-	require.Len(t, backoffs, 3, "three retries, three warnings")
-	// 1s doubling capped at the 1s cap: 1s, 1s, 1s.
-	for i, b := range backoffs {
-		assert.Equalf(t, time.Second, b, "backoff %d must be clamped to the 1s cap", i)
+	require.Len(t, backoffs, 4, "four retries, four warnings")
+
+	// First pause at the injected floor, then doubling — clamped at the
+	// injected cap once 2x would exceed it.
+	cap := sess.retryBackoffCap
+	first := sess.retryFirstBackoff
+	assert.Equal(t, first, backoffs[0], "first backoff must start at the floor")
+	for i := 1; i < len(backoffs); i++ {
+		want := backoffs[i-1] * 2
+		if want > cap {
+			want = cap
+		}
+		assert.Equalf(t, want, backoffs[i], "backoff %d must double and clamp at the cap", i)
 	}
+	assert.Equal(t, cap, backoffs[len(backoffs)-1],
+		"the doubling must reach the cap so the clamp is actually exercised")
 }
 
 // e1063: content streamed before a mid-stream transient drop must be dropped
 // before the retry: AskWithStreaming returns the stream buffer, so a leaked
 // partial would prepend itself to the retried answer.
 func TestSession_TransientError_PartialStreamDroppedBeforeRetry(t *testing.T) {
+	t.Parallel()
 	prov := &transientProvider{successAt: 2, partialDrop: true}
 	sess, err := NewSession(prov, &SessionConfig{LLM: internalconfig.LLMConfig{
 		Provider:               "openai",
@@ -2172,6 +2246,7 @@ func TestSession_TransientError_PartialStreamDroppedBeforeRetry(t *testing.T) {
 		MaxRetryBackoffSeconds: 1,
 	}}, nil, nil, func(any) {}, "You are a helpful assistant", "test-channel")
 	require.NoError(t, err)
+	shortRetryTimings(sess)
 
 	sess.SetNotify(func(any) {}, "test-channel")
 	resp, err := sess.AskWithStreaming(context.Background(), "Hello", nil)

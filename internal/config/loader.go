@@ -182,8 +182,8 @@ func DefaultConfig() Config {
 			CtrlCDebounceTime:    200 * time.Millisecond, // Debounce for duplicate CTRL-C events from terminals
 			CtrlCWindowTime:      2000 * time.Millisecond,
 			PromptExpandedHeight: 10,
-			TickInterval:         100 * time.Millisecond, // Debounce between chat content updates when streaming
-			CommandTimerInterval: 3 * time.Second,        // Stopwatch refresh while a shell command runs
+			TickInterval:         100 * time.Millisecond,      // Debounce between chat content updates when streaming
+			CommandTimerInterval: DefaultCommandTimerInterval, // Stopwatch refresh while a shell command runs
 		},
 		Session: SessionConfig{
 			Enabled:      true,

@@ -375,6 +375,11 @@ func TestLoadProjectConfig_DefaultsOnly(t *testing.T) {
 	assert.Equal(t, 600, cfg.LLM.StreamIdleTimeoutSeconds)
 	assert.Equal(t, 3, cfg.LLM.MaxRetries)
 	assert.Equal(t, 100*time.Millisecond, cfg.UI.TickInterval)
+	// The loader must read the shared constant, not a second literal: a
+	// loader-only drift would leave the TUI fallback on a different tick with
+	// every test still green (the drift edict 1159 exists to remove).
+	assert.Equal(t, DefaultCommandTimerInterval, cfg.UI.CommandTimerInterval,
+		"the loaded default must be the shared stopwatch constant")
 }
 
 // TestLoadProjectConfig_EnvOverridesModel verifies that ASIMI_MODEL and
