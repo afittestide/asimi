@@ -616,8 +616,12 @@ Lings track their progress through the execution plan:
 
 - `pending` — Not yet started
 - `in_progress` — Currently being worked on
-- `completed` — Successfully finished
+- `done` — Successfully finished
 - `blocked` — Waiting on dependency or Zhengming
+
+> The code's vocabulary is exact: a finished ling is `done`. Older material that
+> says `completed` is stale. See
+> [Lings](../guides/ruler/src/concepts/lings.md).
 
 ### Judge Verdicts
 

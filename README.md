@@ -161,38 +161,24 @@ Asimi mimics the vi/vim/neovim interface and extends the traditional modes:
 
 ## 🛠️ Development
 
-Asimi's roadmap can be found in ./intent/docs/roadmap.md .
+Asimi's roadmap can be found in [intent/docs/roadmap.md](intent/docs/roadmap.md).
 
-### Contributor Installation
+**To develop Asimi itself, start with [CONTRIBUTING.md](CONTRIBUTING.md)** — it
+covers setup, the recipes, commit format, the seal chain, and the expectations
+placed on contributions.
 
-To develop Asimi itself:
+The short version:
 
-1. **Fork and clone:**
-   ```bash
-   gh repo fork afittestide/asimi --clone
-   cd asimi
-   ```
+```bash
+gh repo fork afittestide/asimi --clone
+cd asimi
+just bootstrap        # goimports, govulncheck, and C headers a tagless build needs
+just build            # build binary
+just build-sandbox    # build the sandbox image
+just test             # run the suite
+```
 
-2. **Install dependencies:**
-   ```bash
-   just bootstrap    # Installs goimports, govulncheck, and (Debian/Ubuntu) the C headers a tagless build needs
-   ```
-
-3. **Build and run:**
-   ```bash
-   just build        # Build binary
-   just run          # Run with debug logging to ./asimi.log
-   ```
-
-4. **Initialize sandbox (first run):**
-   ```bash
-   just build-sandbox
-   ```
-
-5. **Run tests:**
-   ```bash
-   just test
-   ```
+`just` with no arguments lists every recipe.
 
 ### Loopback Mode (Testing)
 
@@ -268,25 +254,21 @@ Asimi takes security seriously:
 
 ## 🤝 Contributing
 
-We welcome contributions! Here are some ways you can help:
+We welcome contributions — and we ask one thing of you first: **review your own
+work before sending it.** Curation is the contribution.
 
-1. **Report bugs** - Open an issue with details
-2. **Suggest features** - Share your ideas
-3. **Submit PRs** - Fix bugs or add features
+See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the full guide: how work arrives
+at the court, the commit-message format, the three seals a change must clear,
+and what we expect of contributions produced with AI tools.
 
-### Commit Message Style
+In brief:
 
-We use present progressive tense for commit messages:
+1. **Report bugs** — say what you observed, what you expected, and why it matters
+2. **Suggest features** — describe the problem, not just the solution
+3. **Submit PRs** — focused, self-reviewed, matching the existing style
 
-```bash
-# Good
-git commit -m "feat: adding markdown support"
-git commit -m "bug: fixing context overflow bug"
-
-# Avoid
-git commit -m "added markdown support"
-git commit -m "fixed context overflow bug"
-```
+The binding rules for code and commits live in [`AGENTS.md`](AGENTS.md). Where
+any other document disagrees with it, `AGENTS.md` is right.
 
 ## 📝 Configuration
 
