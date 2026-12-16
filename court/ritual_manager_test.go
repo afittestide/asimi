@@ -2195,6 +2195,77 @@ func mergeWorktreeGuard(t *testing.T, db *gorm.DB) *RitualGuard {
 	return rg
 }
 
+// awaitRitualQuiescence blocks until no ritual of edictID is still running.
+// startRitual spawns a goroutine (ritual_manager.go:422) which takes the
+// per-edict lock (:426) and holds it until its deferred Unlock (:446) when
+// the run unwinds, so a free lock means that run's goroutine has returned
+// and its last write is done. The lock is NOT taken before DispatchEvent
+// returns, so call this only after asserting the ritual has started (its
+// execution row, or its step output). Without it, t.TempDir's RemoveAll can
+// race a ritual recreating event_test.db-journal (ENOTEMPTY).
+// Limits: ritualRunningFor does not consult queuedCount, so a queued ritual
+// is not covered; and the lock is acquired inside the spawned goroutine
+// (:422-:426), so a ritual whose goroutine has not yet reached it is
+// vacuously not running — hence the assert-then-barrier order.
+func awaitRitualQuiescence(t *testing.T, rg *RitualGuard, edictID uint) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return !rg.ritualRunningFor(edictID)
+	}, 3*time.Second, 10*time.Millisecond, "ritual of edict %d must unwind before the test returns", edictID)
+}
+
+// TestAwaitRitualQuiescence_HoldsForTheLock pins the barrier to the thing it
+// claims to measure: it must not return while the edict's ritual lock is held,
+// and must return once that lock is released. Without this test the helper can
+// be gutted to a no-op and every test it repairs still passes — a wait nothing
+// checks is a comment, not a barrier.
+//
+// The goroutine below is not where failures are asserted. The helper ends in
+// require.Eventually, whose timeout calls t.FailNow (runtime.Goexit) on
+// whatever goroutine runs it; a timeout inside that goroutine still records the
+// test red, but Goexit unwinds it and its deferred close(done) makes the first
+// select look like "returned while the lock was held". The helper's 3s budget
+// is an order of magnitude above the 250ms windows proved here, so that path is
+// accepted — it only muddies the message. Every t.Fatal below runs on the test
+// goroutine.
+func TestAwaitRitualQuiescence_HoldsForTheLock(t *testing.T) {
+	db := setupEventTestDB(t)
+	rg := mergeWorktreeGuard(t, db)
+
+	lock := rg.edictRitualLock(611)
+	lock.Lock()
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			lock.Unlock()
+		}
+	}
+	// Always release, so the spawned goroutine's helper can only block while
+	// the test deliberately holds the lock.
+	defer release()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		awaitRitualQuiescence(t, rg, 611)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("awaitRitualQuiescence returned while the edict's ritual lock was held")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	release()
+
+	select {
+	case <-done:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("awaitRitualQuiescence did not return after the edict's ritual lock was released")
+	}
+}
+
 // TestDispatchEvent_RulerSealStartsMergeWorktree: a seal_granted from the ruler
 // starts the merge-worktree ritual.
 func TestDispatchEvent_RulerSealStartsMergeWorktree(t *testing.T) {
@@ -2212,6 +2283,7 @@ func TestDispatchEvent_RulerSealStartsMergeWorktree(t *testing.T) {
 		db.Model(&RitualExecution{}).Where("ritual_name = ?", mergeWorktreeRitual).Count(&n)
 		return n > 0
 	}, 3*time.Second, 10*time.Millisecond, "the ruler's seal must start merge-worktree")
+	awaitRitualQuiescence(t, rg, 42)
 }
 
 // TestDispatchEvent_JudgeSealDoesNotStartMergeWorktree: a mid-run judge seal
@@ -3182,11 +3254,9 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 
 	var mu sync.Mutex
 	var infoMessages []string
-	var allMessages []RitualStepMsg
 	rg.SetNotify(func(msg any) {
 		if step, ok := msg.(RitualStepMsg); ok {
 			mu.Lock()
-			allMessages = append(allMessages, step)
 			if step.Status == "info" {
 				infoMessages = append(infoMessages, step.Message)
 			}
@@ -3195,7 +3265,9 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 	})
 
 	dispatch := func(payload map[string]interface{}, want string) {
+		mu.Lock()
 		infoMessages = nil
+		mu.Unlock()
 		rg.DispatchEvent(Event{
 			Type:     storage.EventWebhook,
 			EdictKey: storage.EdictKey{ID: 0, Username: "testuser", Project: "testproject"},
@@ -3206,6 +3278,10 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 			defer mu.Unlock()
 			return strings.Contains(strings.Join(infoMessages, "\n"), want)
 		}, 3*time.Second, 10*time.Millisecond, "expected ritual output %q", want)
+		// The output assertion above is what proves the spawned goroutine
+		// reached the per-edict lock; only then does a free lock mean the run
+		// has unwound. Barrier before the lock, and it can pass vacuously.
+		awaitRitualQuiescence(t, rg, 0)
 	}
 
 	opened := map[string]interface{}{
@@ -3215,7 +3291,9 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 	dispatch(opened, "review pr=42")
 
 	for _, action := range []string{"closed", "reopened", "edited"} {
+		mu.Lock()
 		infoMessages = nil
+		mu.Unlock()
 		rg.DispatchEvent(Event{
 			Type:     storage.EventWebhook,
 			EdictKey: storage.EdictKey{ID: 0, Username: "testuser", Project: "testproject"},
@@ -3224,12 +3302,14 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 				"provider": "github", "github_delivery": "d", "body": "{}", "event_json": "{}",
 			},
 		})
-		// Give the dispatch loop a beat to (not) fire, then assert absence.
-		require.Eventually(t, func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			return len(allMessages) > 0
-		}, 3*time.Second, 10*time.Millisecond, "the guard should still emit its own messages")
+		// Same dispatch-then-barrier sequence as the helper, kept for symmetry
+		// so no site relies on "the next statement happens to wait". All three
+		// barriers here are vacuous: these actions do not fire, and the edict-0
+		// ritual from the opened dispatch above was already settled by the
+		// helper's own barrier. The NotContains below is sound because of that
+		// earlier barrier, and because both infoMessages resets are taken under
+		// mu, so no late `review pr=42` append can cross a reset.
+		awaitRitualQuiescence(t, rg, 0)
 		mu.Lock()
 		combined := strings.Join(infoMessages, "\n")
 		mu.Unlock()
