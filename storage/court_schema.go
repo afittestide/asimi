@@ -452,10 +452,15 @@ const (
 	EventStepStarted       CourtEvent = "step_started"
 	EventStepCompleted     CourtEvent = "step_completed"
 	EventStepFailed        CourtEvent = "step_failed"
-	EventLingCreated       CourtEvent = "ling_created"
-	EventLingStarted       CourtEvent = "ling_started"
-	EventLingCompleted     CourtEvent = "ling_completed"
-	EventLingFailed        CourtEvent = "ling_failed"
+	// EventRulerRevisedIntent records that the Ruler revised the intent at the
+	// consent gate. It is a decision the Ruler made, not a step failure: the
+	// step keeps its "saved (N bytes)" sentence and a failures query over the
+	// ledger must not match it.
+	EventRulerRevisedIntent CourtEvent = "ruler_revised_intent"
+	EventLingCreated        CourtEvent = "ling_created"
+	EventLingStarted        CourtEvent = "ling_started"
+	EventLingCompleted      CourtEvent = "ling_completed"
+	EventLingFailed         CourtEvent = "ling_failed"
 	// EventLingIgnitionSkipped records that ignition was suppressed by config
 	// (court.max_parallel_lings<=0); the ling itself is untouched and
 	// remains pending.

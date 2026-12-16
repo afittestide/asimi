@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/afittestide/asimi/court"
 	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/internal/utils"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -140,6 +141,10 @@ const (
 	edictPrefix    = "📜  "  // Edict received
 	ministerPrefix = "🔱  "  // Minister invoked
 	ritualPrefix   = "⛩️  " // Ritual enacted
+
+	// revisionPassPrefix labels the pass a Ruler revision opened, so a return
+	// to drafting reads as a revision pass rather than the ritual resetting.
+	revisionPassPrefix = "✎ revision pass:"
 )
 
 // LingLabel assigns (on first sight) and returns the compact per-tab ordinal
@@ -1611,28 +1616,62 @@ func (c *ChatComponent) HandleToolCallSuccess(msg runners.ToolCallSuccessMsg) {
 	}
 }
 
-// HandleToolCallError handles a failed tool call message
+// HandleToolCallError handles a failed tool call message. The stated reason is
+// rendered on the line: a failed call whose error is invisible tells the Ruler
+// nothing about what went wrong.
 func (c *ChatComponent) HandleToolCallError(msg runners.ToolCallErrorMsg) {
 	icon := "⁉️"
 	if strings.Contains(msg.Error, "command denied by user") {
 		icon = "⛔︎"
 	}
-	formatted := icon + " " + msg.Formatted
+	c.setToolCallLine(msg.CallID, msg.LingID, msg.MinisterID, icon+" "+withReason(msg.Formatted, msg.Error))
+}
+
+// HandleRulerRevision settles the scheduled tool call a Ruler revision
+// interrupted with the ✎ revision notice: the Ruler decided, the call did not
+// fail.
+func (c *ChatComponent) HandleRulerRevision(msg court.RulerRevisionMsg) {
+	c.setToolCallLine(msg.CallID, "", "", court.RulerRevisionPrefix+" "+msg.Message)
+}
+
+// reasonChatLimit bounds what withReason appends to the chat line. A failed
+// tool call's error can carry the whole input verbatim (the failed `given` path
+// formats an elided line but reports "given %q failed: …"), so appending it
+// unbounded would undo that elision and flood the frame with a heredoc. The
+// full text stays in msg.Error/msg.Input for the raw history; only the rendered
+// line is bounded.
+const reasonChatLimit = 200
+
+// withReason appends a tool call's stated error to its formatted line, unless
+// the formatted text already carries it. The appended reason is bounded with
+// TruncateMiddle — head and tail both survive, so a cause at the end of a long
+// error is still readable.
+func withReason(formatted, reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || strings.Contains(formatted, reason) {
+		return formatted
+	}
+	return formatted + ": " + utils.TruncateMiddle(reason, reasonChatLimit)
+}
+
+// setToolCallLine replaces an already-scheduled tool call line with formatted,
+// or appends it when the call was never scheduled here.
+func (c *ChatComponent) setToolCallLine(callID, lingID, ministerID, formatted string) {
 	// Update the existing message if we have its index
-	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
+	if idx, exists := c.GetToolCallMessageIndex(callID); exists && idx < len(c.Messages) {
 		c.Messages[idx].Content = formatted
-		if msg.LingID != "" {
-			c.Messages[idx].Owner = msg.LingID
-			c.Messages[idx].OwnerMinister = msg.MinisterID
+		if lingID != "" {
+			c.Messages[idx].Owner = lingID
+			c.Messages[idx].OwnerMinister = ministerID
 		}
 		c.contentDirty = true
 		// Clean up the index mapping
-		c.DeleteToolCallMessageIndex(msg.CallID)
+		c.DeleteToolCallMessageIndex(callID)
 	} else {
 		// Fallback: add a new message if we don't have the index
 		c.AppendToolCallMessage(formatted)
-		c.Messages[len(c.Messages)-1].Owner = msg.LingID
-		c.Messages[len(c.Messages)-1].OwnerMinister = msg.MinisterID
+		c.Messages[len(c.Messages)-1].Owner = lingID
+		c.Messages[len(c.Messages)-1].OwnerMinister = ministerID
 	}
 }
 

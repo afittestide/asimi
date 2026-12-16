@@ -1709,7 +1709,7 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 				// This path raises no Zhengming, so no request ID may be left
 				// behind for the then loop to wait on.
 				delete(exec.Data, "pending_zhengming")
-				return fmt.Errorf("%w: the Ruler's edited intent was saved (%d bytes) and the edict is back with the Chancellor", ErrRulerRevisionRequested, len(review.Content))
+				return &RulerRevisionError{Bytes: len(review.Content)}
 			case tools.EditorUnchanged, tools.EditorDiscarded:
 				// Unchanged means reviewed and left as it was; a discard refuses
 				// the document, not the decision. Both raise the gate so the
@@ -1774,7 +1774,10 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 		case tools.AnswerChat, "":
 			return nil
 		default:
-			return fmt.Errorf("%w: %s", ErrRulerRevisionRequested, answer.Answer)
+			// A freeform answer at the gate is a Ruler revision: it carries the
+			// same notice as an $EDITOR save, without a byte count (the gate
+			// saved no text of its own).
+			return &RulerRevisionError{Answer: answer.Answer}
 		}
 	case "record_ling_completed":
 		// Mark the current fork item's ling as completed

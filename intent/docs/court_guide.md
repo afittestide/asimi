@@ -674,9 +674,10 @@ These events are recorded for traceability and debugging but do not trigger subs
 | `ritual_started` | Marks ritual invocation |
 | `ritual_completed` | Marks successful ritual completion |
 | `ritual_failed` | Marks ritual failure after retries |
-| `ritual_step_started` | Tracks step execution start |
-| `ritual_step_completed` | Tracks step execution success |
-| `ritual_step_failed` | Tracks step execution failure |
+| `step_started` | Tracks step execution start |
+| `step_completed` | Tracks step execution success |
+| `step_failed` | Tracks step execution failure |
+| `ruler_revised_intent` | Records the Ruler's saved intent revision at the consent gate (a decision, not a step failure) |
 | `zhengming_needed` | Records clarification request |
 | `edict_cancelled` | Records edict cancellation |
 
@@ -919,9 +920,10 @@ The Court maintains a central event registry. Ministers subscribe to event types
 | `manifest_rejected` | Judge, Chancellor | Forge |
 | `verdict_delivered` | Judge | Chancellor, Chancellor |
 | `precedent_recorded` | Chancellor | Chancellor |
-| `ritual_step_started` | Ritual Runner | — |
-| `ritual_step_completed` | Ritual Runner | — |
-| `ritual_step_failed` | Ritual Runner | — |
+| `step_started` | Ritual Runner | — |
+| `step_completed` | Ritual Runner | — |
+| `step_failed` | Ritual Runner | — |
+| `ruler_revised_intent` | Ritual Runner | — |
 
 ### Tool-Level Isolation
 
@@ -1072,8 +1074,13 @@ Check the Tian events to see what happened:
 You: What happened with the logout feature?
 
 Secretary: [Uses tian_ledger tool for edict issue-123]
-  Events show: ritual_step_failed at step "build" - compilation error
+  Events show: step_failed at step "build" - compilation error
 ```
 
-For advanced queries, ask the Secretary to run `asimisql` with raw SQL.
+A Ruler revision at the intent gate is **not** one of these: saving an edit in
+`$EDITOR` records `ruler_revised_intent` (with the byte count saved), never
+`step_failed`, and the frame prints `✎ Ruler revised the intent — saved
+(N bytes), back with the Chancellor` rather than a `Failed:` line. The pass that
+follows is labelled a revision pass.
 
+For advanced queries, ask the Secretary to run `asimisql` with raw SQL.

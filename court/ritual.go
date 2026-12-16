@@ -25,6 +25,7 @@ import (
 	"github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/internal/runners"
+	"github.com/afittestide/asimi/internal/utils"
 	"github.com/afittestide/asimi/storage"
 	"gopkg.in/yaml.v3"
 	"gorm.io/gorm"
@@ -91,7 +92,11 @@ type RitualStepMsg struct {
 	ForkItem    string `msgpack:"fork_item,omitempty"` // e.g. "1/3" — item index within the fork
 	Status      string `msgpack:"status,omitempty"`
 	Message     string `msgpack:"message,omitempty"`
-	QueueLen    int    `msgpack:"queue_len,omitempty"` // number of rituals waiting (including this one), when Status=="queued"
+	// RevisionPass marks a started notification belonging to the pass a Ruler
+	// revision opened, so the frame labels it instead of showing a bare
+	// "step: 1/2: drafting" that reads as a ritual reset.
+	RevisionPass bool `msgpack:"revision_pass,omitempty"`
+	QueueLen     int  `msgpack:"queue_len,omitempty"` // number of rituals waiting (including this one), when Status=="queued"
 	// WaitOn names what a queued ritual is waiting for: "" (another ritual of
 	// the same edict) or "the blessed branch". It keeps the blessed-branch
 	// wait from rendering as "waiting for another ritual to finish", which
@@ -136,6 +141,80 @@ var ErrZhengmingPending = errors.New("zhengming pending")
 // cancelling. executeStep returns ("", err) so exec.Data["error"] carries the
 // ruler's feedback instead of the previous step's commentary.
 var ErrRulerRevisionRequested = errors.New("ruler requested revisions")
+
+// RulerRevisionError carries ErrRulerRevisionRequested together with what the
+// Ruler's revision persisted. It exists so the presentation layer can name the
+// byte count and build the ✎ revision notice without reading it back out of a
+// sentence: the revision path is identified by the error, never by its wording.
+type RulerRevisionError struct {
+	// Bytes is the size of the text the Ruler's $EDITOR save persisted. It is
+	// zero for the freeform-answer carrier, which saves no text of its own.
+	Bytes int
+	// Answer is the Ruler's freeform feedback at the gate, empty for the edit
+	// carrier.
+	Answer string
+}
+
+// Error keeps the sentence the ledger and the step message have always carried.
+func (e *RulerRevisionError) Error() string {
+	if detail := e.Detail(); detail != "" {
+		return ErrRulerRevisionRequested.Error() + ": " + detail
+	}
+	return ErrRulerRevisionRequested.Error()
+}
+
+// Unwrap makes errors.Is(err, ErrRulerRevisionRequested) hold for every carrier.
+func (e *RulerRevisionError) Unwrap() error { return ErrRulerRevisionRequested }
+
+// Detail is the honest sentence describing the revision, without the
+// "ruler requested revisions: " prefix.
+func (e *RulerRevisionError) Detail() string {
+	if e.Bytes > 0 {
+		return fmt.Sprintf("the Ruler's edited intent was saved (%d bytes) and the edict is back with the Chancellor", e.Bytes)
+	}
+	return e.Answer
+}
+
+// rulerRevision returns the Ruler revision err carries, or nil for an ordinary
+// failure. A bare ErrRulerRevisionRequested still counts as a revision.
+func rulerRevision(err error) *RulerRevisionError {
+	var rev *RulerRevisionError
+	if errors.As(err, &rev) {
+		return rev
+	}
+	if errors.Is(err, ErrRulerRevisionRequested) {
+		return &RulerRevisionError{}
+	}
+	return nil
+}
+
+// RulerRevisionPrefix prefixes the line a Ruler revision renders in the frame.
+const RulerRevisionPrefix = "✎"
+
+// RulerRevisionNotice is the line the frame and the ledger show for a Ruler
+// revision: his own act, named as one.
+func RulerRevisionNotice(rev *RulerRevisionError) string {
+	if rev == nil {
+		return ""
+	}
+	if rev.Bytes > 0 {
+		return fmt.Sprintf("Ruler revised the intent — saved (%s bytes), back with the Chancellor",
+			utils.GroupDigits(rev.Bytes))
+	}
+	if rev.Answer != "" {
+		return "Ruler revised the intent — back with the Chancellor: " + utils.TruncateMiddle(rev.Answer, 200)
+	}
+	return "Ruler revised the intent — back with the Chancellor"
+}
+
+// RulerRevisionMsg settles the scheduled tool call a Ruler revision interrupts.
+// The ritual emits it in place of a ToolCallErrorMsg: the call did not fail, the
+// Ruler decided, so the 📋 line becomes the ✎ revision notice.
+type RulerRevisionMsg struct {
+	ChannelID string `msgpack:"channel_id"`
+	CallID    string `msgpack:"call_id"`
+	Message   string `msgpack:"message"`
+}
 
 // ErrRitualPaused is returned by executeMinisterStep when the step was
 // interrupted by a ruler interjection (PauseRitual). It signals that the
@@ -879,6 +958,15 @@ type RitualExecution struct {
 	forkWorkTotal int    // total work steps in the fork
 	forkItem      bool   // true for a per-item fork context; owns its state and never persists
 
+	// RevisionPass marks the pass a Ruler revision opened: the Secretary's
+	// drafting step and the Chancellor's reviewing step that follow a saved
+	// edit are labelled a revision pass. RevisionPassStep is the index of the
+	// revised step, so the label clears when that step completes — never tied
+	// to exec.Data["ruler_edited"], which drafting's own success clears
+	// (R2, e1146). Runtime only.
+	RevisionPass     bool `gorm:"-"`
+	RevisionPassStep int  `gorm:"-"`
+
 	// repoLease is this run's blessed-branch lease, stamped by the
 	// acquire_blessed_branch_lock background given and released when Run
 	// unwinds. It is a POINTER deliberately: saveExecution copies the
@@ -999,7 +1087,7 @@ type RitualStepState struct {
 	ExecutionID string `gorm:"column:execution_id;index"`
 	StepIndex   int    `gorm:"column:step_index"`
 	Name        string `gorm:"column:name"`
-	Status      string `gorm:"column:status"` // "pending", "completed", "failed"
+	Status      string `gorm:"column:status"` // "pending", "completed", "failed", "revised"
 	SessionID   string `gorm:"column:session_id"`
 	RetryCount  int    `gorm:"column:retry_count"`
 	Message     string `gorm:"column:message"`
@@ -1312,7 +1400,28 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 		result, err := r.executeStep(ctx, exec, step)
 		if err != nil {
 			err = withContextCause(err, ctx)
-			exec.stepStates[exec.CurrentStep].Status = "failed"
+			// A Ruler revision at the intent gate is a decision, not a failure:
+			// the step is recorded as revised (never "failed"), the ledger gets
+			// ruler_revised_intent instead of step_failed, and the loop's return
+			// to drafting is labelled a revision pass. Everything else about the
+			// path — retry accounting, the goto, report_failure at exhaustion —
+			// is unchanged.
+			rev := rulerRevision(err)
+			status := "failed"
+			stepNotice := describeFailure(err, ctx)
+			if rev != nil {
+				// A Ruler decision reads as one, never as a failure line.
+				status = "revised"
+				stepNotice = RulerRevisionNotice(rev)
+				exec.RevisionPass = true
+				exec.RevisionPassStep = exec.CurrentStep
+			} else {
+				// A genuine failure ends the revision pass it interrupted: the
+				// loop may still goto back to drafting, but it is no longer the
+				// pass the Ruler's revision opened.
+				exec.RevisionPass = false
+			}
+			exec.stepStates[exec.CurrentStep].Status = status
 			exec.stepStates[exec.CurrentStep].Message = err.Error()
 			exec.stepStates[exec.CurrentStep].Output = result
 
@@ -1360,21 +1469,36 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 			exec.Notify(RitualStepMsg{
 				StepName:  step.Name,
 				StepIndex: exec.CurrentStep,
-				Status:    "failed",
-				Message:   describeFailure(err, ctx),
+				Status:    status,
+				Message:   stepNotice,
 			})
 
-			// Emit step_failed Tian event
-			r.emitEvent(execKey, storage.EventStepFailed, storage.JSON{
-				"ritual":       exec.RitualName,
-				"execution_id": exec.ID,
-				"step":         step.Name,
-				"step_index":   exec.CurrentStep,
-				"error":        err.Error(),
-			})
+			if rev != nil {
+				// A Ruler decision: record it as such, never as a step failure.
+				r.emitEvent(execKey, storage.EventRulerRevisedIntent, storage.JSON{
+					"ritual":       exec.RitualName,
+					"execution_id": exec.ID,
+					"step":         step.Name,
+					"step_index":   exec.CurrentStep,
+					"bytes":        rev.Bytes,
+					"message":      RulerRevisionNotice(rev),
+				})
+			} else {
+				// Emit step_failed Tian event
+				r.emitEvent(execKey, storage.EventStepFailed, storage.JSON{
+					"ritual":       exec.RitualName,
+					"execution_id": exec.ID,
+					"step":         step.Name,
+					"step_index":   exec.CurrentStep,
+					"error":        err.Error(),
+				})
+			}
 
 			// Handle failure action
 			if !r.handleFailure(ctx, exec, step, err) {
+				// The loop is over, so the revision pass it may have been
+				// running is over too.
+				exec.RevisionPass = false
 				exec.State = RitualStateFailed
 				r.saveExecution(exec)
 				exec.Notify(RitualStepMsg{
@@ -1418,6 +1542,13 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 		// Update step state
 		exec.stepStates[exec.CurrentStep].Status = "completed"
 		exec.stepStates[exec.CurrentStep].Message = result
+
+		// The revision pass ends when the step whose Ruler revision opened it
+		// completes: from then on the loop is ordinary again (the next gate has
+		// been raised, or the pass moves on), so the label must not linger.
+		if exec.RevisionPass && exec.CurrentStep == exec.RevisionPassStep {
+			exec.RevisionPass = false
+		}
 
 		// A successful attempt clears any stale failure so a later conditional
 		// act cannot render a previous attempt's error. The Ruler-edit flag is
@@ -1465,6 +1596,18 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 				continue
 			}
 		} else if err != nil {
+			if rev := rulerRevision(err); rev != nil {
+				// A Ruler decision is not a failed call, wherever the gate sits
+				// in the ritual: settle the 📋 line with the ✎ notice.
+				exec.notifyAny(RulerRevisionMsg{
+					ChannelID: exec.ChannelID(),
+					CallID:    callID,
+					Message:   RulerRevisionNotice(rev),
+				})
+				exec.RevisionPass = true
+				exec.RevisionPassStep = exec.CurrentStep
+				continue
+			}
 			exec.notifyAny(runners.ToolCallErrorMsg{
 				ChannelID: exec.ChannelID(),
 				CallID:    callID,
@@ -1609,10 +1752,11 @@ func (r *RitualRunner) executeStep(ctx context.Context, exec *RitualExecution, s
 		"minister", step.Minister)
 
 	exec.Notify(RitualStepMsg{
-		StepName:   step.Name,
-		MinisterID: step.Minister,
-		StepIndex:  exec.CurrentStep,
-		Status:     "started",
+		StepName:     step.Name,
+		MinisterID:   step.Minister,
+		StepIndex:    exec.CurrentStep,
+		Status:       "started",
+		RevisionPass: exec.RevisionPass,
 	})
 	// Emit step_started Tian event
 	r.emitEvent(execKey, storage.EventStepStarted, storage.JSON{
@@ -1664,6 +1808,16 @@ func (r *RitualRunner) executeStep(ctx context.Context, exec *RitualExecution, s
 				return actResult, fmt.Errorf("then %q zhengming rejected by ruler", raw)
 			}
 		} else if err != nil {
+			if rev := rulerRevision(err); rev != nil {
+				// The call did not fail: the Ruler decided. Settle the 📋 line
+				// with the ✎ revision notice and emit no ToolCallErrorMsg.
+				exec.notifyAny(RulerRevisionMsg{
+					ChannelID: exec.ChannelID(),
+					CallID:    callID,
+					Message:   RulerRevisionNotice(rev),
+				})
+				return "", err
+			}
 			exec.notifyAny(runners.ToolCallErrorMsg{
 				ChannelID: exec.ChannelID(),
 				CallID:    callID,
@@ -1672,9 +1826,6 @@ func (r *RitualRunner) executeStep(ctx context.Context, exec *RitualExecution, s
 				Error:     err.Error(),
 				Formatted: raw,
 			})
-			if errors.Is(err, ErrRulerRevisionRequested) {
-				return "", err
-			}
 			return actResult, err
 		}
 		exec.notifyAny(runners.ToolCallSuccessMsg{
@@ -2754,12 +2905,18 @@ func (r *RitualRunner) handleFailure(ctx context.Context, exec *RitualExecution,
 					return false
 				}
 				state.RetryCount++
-				if state.Output != "" {
-					state.Message = fmt.Sprintf("Step '%s' failed.\n\nOutput:\n%s\n\nError: %s",
-						step.Name, state.Output, err.Error())
-				} else {
-					state.Message = fmt.Sprintf("Step '%s' failed with error: %s",
-						step.Name, err.Error())
+				// A Ruler revision is a decision, not a failure: its state
+				// already carries the honest "saved (N bytes)" sentence, so the
+				// goto must not rewrite it into "failed with error". Retry
+				// accounting and the jump below are unchanged.
+				if state.Status != "revised" {
+					if state.Output != "" {
+						state.Message = fmt.Sprintf("Step '%s' failed.\n\nOutput:\n%s\n\nError: %s",
+							step.Name, state.Output, err.Error())
+					} else {
+						state.Message = fmt.Sprintf("Step '%s' failed with error: %s",
+							step.Name, err.Error())
+					}
 				}
 				exec.CurrentStep = targetIdx
 				r.logger.Info("jumping to step on failure",

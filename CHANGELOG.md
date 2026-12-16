@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ruler_revised_intent` is a ledger event of its own** — when the Ruler saves an edit at the intent gate (or answers the gate with freeform feedback), the Tian ledger records `ruler_revised_intent` instead of `step_failed`, carrying `ritual`, `execution_id`, `step`, `step_index` and — for the `$EDITOR` path — the byte count actually persisted. Its cell and detail columns name the step and the byte count (`ruler_revised_intent step #1: reviewing (21,386 bytes saved)`), so the act is legible in `tian_ledger` output and a failures query no longer matches it (e1168)
+
 ### Changed
 
+- **A Ruler revision at the intent gate reads as a decision, not a failure** — saving an edit in `$EDITOR` at the consent gate no longer prints `Failed:` / `✗` / `⁉️` anywhere. The frame shows `✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor` (the byte count comes from what was persisted, not a re-measure), the 📋 scheduled `request ruler intent approval` call is settled by that line instead of being left pending, a `ToolCallErrorMsg` is no longer emitted for the revision carrier, and the step's recorded status is `revised` — its `Message` keeps the "saved (N bytes)" sentence and its `retry_count` still increments once per revision. The loop still returns to `drafting`, but that pass is labelled a **revision pass** covering both the Secretary's `drafting` step and the Chancellor's `reviewing` step, instead of a bare `step: 1/2: drafting` that read as a ritual reset; the marker is its own, not `ruler_edited`, which drafting's own success clears. Every failed tool call now renders its stated error (`HandleToolCallError` reads `msg.Error`), and a failed ritual step prints the reason `describeFailure` already computed, in both the TUI and headless mode (e1168)
 - **`:export` speaks the court's vocabulary** — the exported conversation no longer says `### User` / `### Assistant`. Every user turn is headed `### Ruler`, and assistant turns carry the owning minister's English title (`### Forge`, `### Chancellor`), matching the TUI's tab labels; a session whose minister title cannot be resolved falls back to `### Assistant`. The label crosses the daemon wire as `assistant_label` (e1161, issue #175)
 - **Toolchain moves to Go 1.27.4** — the vendored provider bump below requires it: bifrost/core v1.20.0's `go.mod` declares `go 1.27.4`. `go.mod`, the root `Dockerfile` builder, both `go-version:` pins and the podman smoke image in `.github/workflows/ci.yml`, and the `README.md` prerequisite move together, and a new test (`TestCIGoVersionPinsMatchGoMod`, `TestCIDockerImagesMatchGoMod`) now fails when the CI pins drift from `go.mod` — the `ciGoVersions` helper that existed for that check but was never called is wired up. The GO-2026-6809 floor (1.26.10) stays satisfied (e1156)
 
@@ -27,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Tests no longer inherit production backoff and grace constants** — the retry-bound test families (RPC reconnect, court session retry, root TUI shell, runner reaping) now take their timings as injectable seams and set millisecond values instead of sleeping through the real production delays, so the suite stops paying seconds of wall clock per retry case; independent sleep-bound cases run in parallel. No assertion was weakened and the #169/#170 pins are preserved (e1159)
 - **`bootstrap` installs what a tagless build needs** — `just bootstrap` now also installs the system headers a plain `go install` requires (without the `containers_image_openpgp` build tag the build links cgo gpgme and the btrfs graphdriver), tolerating both root and non-root invocation and skipping packages that are already present rather than shelling out to `apt` mid-build
+
+### Fixed
+
+- **The reason on a failed tool call and a failed step is no longer discarded** — `HandleToolCallError` rendered `icon + " " + msg.Formatted` and never read `msg.Error`, so any failed `run_shell_command` or `replace_edict` in a ritual showed only the command name; the TUI's and headless's step-failure lines likewise dropped `RitualStepMsg.Message`. Both now render the reason, bounded (`TruncateMiddle`, 200) so an error that names a whole heredoc cannot undo the deliberate elision of a failed `given`'s chat line — the full text stays in `Error`/`Input` for raw history. `describeFailure`'s classification is untouched: a genuine step failure, a cancelled stream, a reaped ritual and a real tool error all still read as failures, now with their reason attached (e1168)
+- **A revised step's record no longer reads as a failure in `ritual_step_states`** — the goto branch rewrote the step's `Message` into `Step '…' failed with error: …` even when the step's status was `revised`, so half the recorded state still described the Ruler's decision as a failure (visible only when the pass was interrupted, since a completed pass overwrites the row). The rewrite is skipped for a `revised` step; `retry_count` and the jump to the target step are unchanged. A genuine failure keeps its failure sentence (e1168)
+
 
 ## [0.19.0] - 2026-12-06
 

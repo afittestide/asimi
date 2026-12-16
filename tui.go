@@ -2711,6 +2711,14 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		chat.HandleToolCallError(msg)
 		return m, m.maybeScheduleRenderTick(chat)
 
+	case court.RulerRevisionMsg:
+		// The Ruler's revision settles the scheduled tool call it interrupted:
+		// the 📋 line becomes the ✎ revision notice.
+		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat.AddToRawHistory("RULER_REVISION", msg.Message)
+		chat.HandleRulerRevision(msg)
+		return m, m.maybeScheduleRenderTick(chat)
+
 	case runners.ToolCallAbortedMsg:
 		chat := m.tabs.ChatByTab(msg.ChannelID)
 		chat.AddToRawHistory("TOOL_ABORTED", fmt.Sprintf("%s\nInput: %s\nReason: %s", msg.ToolName, msg.Input, msg.Reason))
@@ -3172,6 +3180,11 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 						text = text + " - " + msg.Message
 					}
 				}
+				// A pass opened by the Ruler's revision reads as a revision pass,
+				// not as the ritual resetting to step 1.
+				if msg.RevisionPass {
+					text = revisionPassPrefix + " " + text
+				}
 				// Re-set streaming flag for each step, since a prior step's
 				// StreamCompleteMsg clears it and would cause chunks to drop.
 				m.tabs.SetStreamingTabByTab(msg.ChannelID)
@@ -3190,7 +3203,17 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// "started" will re-assert it).
 			m.clearStreamingTab(msg.ChannelID)
 		case "failed":
-			chat.AddMessage(fmt.Sprintf("  Failed: %s of %s", msg.StepName, msg.RitualName))
+			text := fmt.Sprintf("  Failed: %s of %s", msg.StepName, msg.RitualName)
+			if msg.Message != "" {
+				text += " - " + msg.Message
+			}
+			chat.AddMessage(text)
+			m.clearStreamingTab(msg.ChannelID)
+		case "revised":
+			// A Ruler revision is his decision, not a step failure, and it is
+			// already rendered by the ✎ revision notice that settles the
+			// scheduled tool call (RulerRevisionMsg) — printing it again here
+			// would show the act twice. Only the streaming flag is released.
 			m.clearStreamingTab(msg.ChannelID)
 		case "aborted":
 			chat.AddMessage(fmt.Sprintf("  Aborted: %s of %s", msg.StepName, msg.RitualName))

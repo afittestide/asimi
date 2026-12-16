@@ -7473,12 +7473,85 @@ func TestRitualStepFailed_ClearsStreaming(t *testing.T) {
 		RitualName: "swift-strike",
 		StepName:   "forge",
 		Status:     "failed",
+		Message:    "cancelled by ruler",
 	}
 	newModel, _ := model.handleCustomMessages(msg)
 	updatedModel := newModel.(TUIModel)
 
 	tab = updatedModel.tabs.TabByTarget("e647")
 	assert.False(t, tab.Streaming, "Streaming should be cleared on step failure")
+
+	// The stated reason is rendered, not discarded.
+	chat := updatedModel.tabs.ChatByTab("e647")
+	assert.Contains(t, chat.Messages[len(chat.Messages)-1].Content, "cancelled by ruler",
+		"a failed step must print its stated reason")
+}
+
+// TestRulerRevision_RendersAsADecision pins the frame's half of the revision:
+// the ✎ line appears, no failure styling does, and the pass that follows is
+// labelled a revision pass for both the Secretary's and the Chancellor's steps.
+func TestRulerRevision_RendersAsADecision(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	model.tabs.Add("Ritual:e647", "ritual", "e647")
+
+	// The revision notice settles the scheduled call; the step notification
+	// that follows only releases streaming, so the act prints once.
+	notice := court.RulerRevisionMsg{
+		ChannelID: "e647",
+		CallID:    "tc-gate",
+		Message:   "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	}
+	revision := court.RitualStepMsg{
+		ChannelID:  "e647",
+		RitualName: "drafting",
+		StepName:   "reviewing",
+		StepIndex:  1,
+		TotalSteps: 2,
+		Status:     "revised",
+		Message:    "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	}
+	newModel, _ := model.handleCustomMessages(notice)
+	newModel, _ = newModel.(TUIModel).handleCustomMessages(revision)
+	updatedModel := newModel.(TUIModel)
+
+	chat := updatedModel.tabs.ChatByTab("e647")
+	rendered := ""
+	for _, m := range chat.Messages {
+		rendered += m.Content + "\n"
+	}
+	assert.Equal(t, 1, strings.Count(rendered, "Ruler revised the intent"),
+		"the revision must be rendered exactly once, not once per event")
+	assert.Contains(t, rendered, "✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor")
+	assert.NotContains(t, rendered, "Failed:", "a Ruler revision must render no failure line")
+	assert.NotContains(t, rendered, "⁉️", "a Ruler revision must render no failed tool call")
+
+	// Both steps of the pass that follows are labelled a revision pass.
+	for _, step := range []court.RitualStepMsg{
+		{ChannelID: "e647", RitualName: "drafting", StepName: "drafting", StepIndex: 0, TotalSteps: 2,
+			Status: "started", RevisionPass: true},
+		{ChannelID: "e647", RitualName: "drafting", StepName: "reviewing", StepIndex: 1, TotalSteps: 2,
+			Status: "started", RevisionPass: true},
+	} {
+		newModel, _ = updatedModel.handleCustomMessages(step)
+		updatedModel = newModel.(TUIModel)
+	}
+	chat = updatedModel.tabs.ChatByTab("e647")
+	rendered = ""
+	for _, m := range chat.Messages {
+		rendered += m.Content + "\n"
+	}
+	assert.Contains(t, rendered, "✎ revision pass: step: 1/2: drafting",
+		"the Secretary's drafting step must be labelled a revision pass")
+	assert.Contains(t, rendered, "✎ revision pass: step: 2/2: reviewing",
+		"the Chancellor's reviewing step must keep the label in the same pass")
+	for _, line := range strings.Split(rendered, "\n") {
+		if strings.Contains(line, "step: 1/2: drafting") || strings.Contains(line, "step: 2/2: reviewing") {
+			assert.Contains(t, line, "revision pass",
+				"no step of the pass may render as a bare ritual reset: %q", line)
+		}
+	}
 }
 
 // TestMinisterCompletedError_ClearsStreaming verifies that when a minister

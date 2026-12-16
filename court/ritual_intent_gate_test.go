@@ -7,15 +7,18 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/internal/repo"
+	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // intentGateFixture builds a runner whose intent gate can be driven end to end:
@@ -545,4 +548,404 @@ func TestRulerEditedFlagIsClearedBySuccessfulStep(t *testing.T) {
 		"a successful drafting step must clear the one-shot Ruler-edit flag")
 	assert.NotContains(t, exec.Data, "error",
 		"a successful step must clear a stale error, as before")
+}
+
+// revisedDraftingRun drives a full `drafting -> reviewing` pass in which the
+// Ruler edits and saves at the gate. It returns the execution and everything
+// the frame and the ledger were told, so the revision's record can be asserted
+// as a whole rather than one field at a time.
+func revisedDraftingRun(t *testing.T, edited string) (*RitualExecution, []RitualStepMsg, []any, *gorm.DB) {
+	t.Helper()
+	exec, msgs, other, db, _ := revisedDraftingRunWithState(t, edited)
+	return exec, msgs, other, db
+}
+
+// revisedDraftingRunWithState is revisedDraftingRun plus the reviewing step's
+// recorded state captured at the instant the revision was announced — before
+// the second pass's own success overwrites the message.
+func revisedDraftingRunWithState(t *testing.T, edited string) (*RitualExecution, []RitualStepMsg, []any, *gorm.DB, RitualStepState) {
+	t.Helper()
+	return revisionRun(t, edited)
+}
+
+// revisionRun drives the whole loop for a revision, so the frame and the ledger
+// asserted below are the real ones a Run produces. edited is the text the Ruler
+// saves in $EDITOR on the first review; "" leaves the editor untouched, which is
+// how the second carrier — a freeform answer at the gate — is reached.
+// gateAnswers are consumed one per gate raised, falling back to a bare Chat
+// dismissal (which answers nothing and ends the loop).
+func revisionRun(t *testing.T, edited string, gateAnswers ...string) (*RitualExecution, []RitualStepMsg, []any, *gorm.DB, RitualStepState) {
+	t.Helper()
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}))
+
+	ritual := &RitualDef{
+		Name: "drafting", MaxRetries: 3,
+		Steps: []RitualStep{
+			{Name: "drafting", Minister: "secretary"},
+			{Name: "reviewing", Minister: "chancellor", OnFailure: "goto", OnFailureTarget: "drafting",
+				Then: []string{"request ruler intent approval"}},
+		},
+	}
+	registry := NewRitualRegistry()
+	require.NoError(t, registry.Register(ritual))
+
+	mockCourt := newRitualTestCourtWithDB(t, db, "certified: no change", nil)
+	runner := NewRitualRunner(registry, mockCourt.GetMinister, mockCourt.PublishEvent,
+		db, &mockCallCountRunner{}, slog.Default(), repo.RepoInfo{})
+
+	key := storage.EdictKey{ID: 610, Username: "testuser", Project: "testproject"}
+	require.NoError(t, db.Create(&storage.Edict{
+		ID: key.ID, Username: key.Username, Project: key.Project,
+		Summary: "Revision record", Intent: "The Chancellor's draft.",
+	}).Error)
+
+	var stepMsgs []RitualStepMsg
+	var other []any
+	var revisedState RitualStepState
+	var stepState *RitualStepState
+	reviews := 0
+	notify := func(msg any) {
+		switch m := msg.(type) {
+		case RitualStepMsg:
+			stepMsgs = append(stepMsgs, m)
+			if m.Status == "revised" && stepState != nil {
+				revisedState = *stepState
+			}
+		case tools.EditorRequest:
+			// The Ruler edits once; every later review leaves the text alone,
+			// so the loop reaches its second gate instead of revising forever.
+			result := tools.EditorResult{Outcome: tools.EditorUnchanged}
+			if reviews == 0 && edited != "" {
+				result = tools.EditorResult{Outcome: tools.EditorModified, Content: edited}
+			}
+			reviews++
+			m.ResultChan <- result
+		default:
+			other = append(other, msg)
+		}
+	}
+
+	ctx := context.Background()
+	exec, err := runner.Start(ctx, "drafting", key, nil, notify)
+	require.NoError(t, err)
+	runner.updateDraftIntent = func(k storage.EdictKey, text string) error {
+		return db.Model(&storage.Edict{}).
+			Where("id = ? AND username = ? AND project = ?", k.ID, k.Username, k.Project).
+			Update("intent", text).Error
+	}
+	// Every gate raises the same request ID; gateAnswers decides what the
+	// Ruler says at each, and a bare Chat dismissal (the fallback) answers
+	// nothing, so a loop with no more answers simply ends.
+	runner.requestZhengming = func(ctx context.Context, k storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, caller string) (string, error) {
+		return "zm-610", nil
+	}
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		if len(gateAnswers) > 0 {
+			answer := gateAnswers[0]
+			gateAnswers = gateAnswers[1:]
+			return answer, nil
+		}
+		return tools.AnswerChat, nil
+	}
+	stepState = &exec.stepStates[1]
+	require.NoError(t, runner.Run(ctx, exec))
+	return exec, stepMsgs, other, db, revisedState
+}
+
+// TestRulerRevision_IsRecordedAsADecision pins the record: the revision emits
+// ruler_revised_intent and never step_failed, the step's status is not "failed",
+// its Message keeps the "saved" sentence, and the retry accounting is unchanged.
+func TestRulerRevision_IsRecordedAsADecision(t *testing.T) {
+	edited := strings.Repeat("The Ruler's own words.\n", 4)
+	exec, stepMsgs, other, db, revisedState := revisedDraftingRunWithState(t, edited)
+
+	var revised, failed *storage.TianEvent
+	var all []storage.TianEvent
+	require.NoError(t, db.Where("edict_id = ?", 610).Find(&all).Error)
+	for i := range all {
+		switch all[i].EventType {
+		case storage.EventRulerRevisedIntent:
+			revised = &all[i]
+		case storage.EventStepFailed:
+			failed = &all[i]
+		}
+	}
+	require.NotNil(t, revised, "a Ruler revision must be recorded as ruler_revised_intent")
+	assert.Nil(t, failed, "a Ruler revision must not be recorded as a step failure")
+
+	// A failures query over the edict — what a minister asking "what went
+	// wrong?" runs — must not match the Ruler's own edit.
+	var failures int64
+	require.NoError(t, db.Model(&storage.TianEvent{}).
+		Where("edict_id = ? AND event_type = ?", 610, storage.EventStepFailed).
+		Count(&failures).Error)
+	assert.Zero(t, failures, "a failures query must return nothing for the Ruler's revision")
+
+	assert.Equal(t, "drafting", revised.Payload["ritual"])
+	assert.Equal(t, exec.ID, revised.Payload["execution_id"])
+	assert.Equal(t, "reviewing", revised.Payload["step"])
+	assert.EqualValues(t, 1, revised.Payload["step_index"])
+	assert.EqualValues(t, len(edited), revised.Payload["bytes"],
+		"the byte count must come from what was persisted")
+
+	assert.NotEqual(t, "failed", revisedState.Status, "the revised step must not read failed")
+	assert.Contains(t, revisedState.Message, "saved", "the step message keeps the saved sentence")
+	assert.Equal(t, 1, exec.stepStates[1].RetryCount,
+		"retry accounting is unchanged: one revision, one retry on the reviewing step")
+
+	// The frame was told "revised", never "failed", for this act.
+	var sawRevised, sawFailed bool
+	for _, m := range stepMsgs {
+		if m.StepName != "reviewing" {
+			continue
+		}
+		switch m.Status {
+		case "revised":
+			sawRevised = true
+			assert.Contains(t, m.Message, "saved")
+			assert.Contains(t, m.Message, "Ruler revised the intent")
+		case "failed":
+			sawFailed = true
+		}
+	}
+	assert.True(t, sawRevised, "the frame must be told the step was revised")
+	assert.False(t, sawFailed, "no failure line may be rendered for the Ruler's revision")
+
+	// The scheduled then call was settled by the revision notice, not left
+	// dangling and not reported as a tool error.
+	var settled bool
+	for _, msg := range other {
+		switch m := msg.(type) {
+		case RulerRevisionMsg:
+			settled = true
+			assert.Contains(t, m.Message, "saved")
+		case runners.ToolCallErrorMsg:
+			assert.NotEqual(t, "request_ruler_intent_approval", m.ToolName,
+				"a ToolCallErrorMsg must not be emitted for the revision carrier")
+		}
+	}
+	assert.True(t, settled, "the 📋 scheduled call must be settled by the revision notice")
+}
+
+// TestRulerRevision_KeepsTheRulersBytesAndRecovery asserts the stored intent is
+// still the Ruler's exact bytes and that recovery still sees the revised step as
+// incomplete: a non-"completed" status keeps findFirstIncompleteStep identical.
+func TestRulerRevision_KeepsTheRulersBytesAndRecovery(t *testing.T) {
+	edited := "The Ruler's own words, verbatim.\nSecond line.\n"
+	exec, _, _, db := revisedDraftingRun(t, edited)
+
+	var stored storage.Edict
+	require.NoError(t, db.Where("id = ?", 610).First(&stored).Error)
+	assert.Equal(t, edited, stored.Intent, "the Ruler's bytes are the intent")
+
+	assert.Equal(t, 1, findFirstIncompleteStep(exec.stepStates),
+		"the revised step must still be reported incomplete, exactly as a failed one was")
+}
+
+// TestRulerRevision_CoversTheFreeformCarrierToo asserts the second source of
+// the same carrier is treated as a revision by the same full loop: a freeform
+// answer at the gate records ruler_revised_intent (without a byte count, since
+// the gate saved no text of its own), never step_failed, and the scheduled call
+// is settled with the ✎ notice. A bare Chat dismissal is not a revision and
+// records neither.
+func TestRulerRevision_CoversTheFreeformCarrierToo(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		answer       string
+		wantRevision bool
+	}{
+		{"freeform answer", "please shorten the scope", true},
+		{"bare Chat dismissal", tools.AnswerChat, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// No $EDITOR save: the gate is what answers, so the revision can
+			// only come from the freeform carrier.
+			exec, stepMsgs, other, db, _ := revisionRun(t, "", tc.answer)
+
+			var revised, failed []storage.TianEvent
+			var all []storage.TianEvent
+			require.NoError(t, db.Where("edict_id = ?", 610).Find(&all).Error)
+			for _, ev := range all {
+				switch ev.EventType {
+				case storage.EventRulerRevisedIntent:
+					revised = append(revised, ev)
+				case storage.EventStepFailed:
+					failed = append(failed, ev)
+				}
+			}
+
+			var settled []RulerRevisionMsg
+			for _, msg := range other {
+				if m, ok := msg.(RulerRevisionMsg); ok {
+					settled = append(settled, m)
+				}
+			}
+
+			if !tc.wantRevision {
+				assert.Empty(t, revised, "a Chat dismissal answers nothing and records no revision")
+				assert.Empty(t, settled, "a Chat dismissal settles no scheduled call with a ✎ notice")
+				return
+			}
+
+			require.Len(t, revised, 1, "a freeform answer must record ruler_revised_intent once")
+			assert.Empty(t, failed, "a freeform answer must not be recorded as a step failure")
+
+			ev := revised[0]
+			assert.Equal(t, "drafting", ev.Payload["ritual"])
+			assert.Equal(t, exec.ID, ev.Payload["execution_id"])
+			assert.Equal(t, "reviewing", ev.Payload["step"])
+			assert.EqualValues(t, 1, ev.Payload["step_index"])
+			assert.EqualValues(t, 0, ev.Payload["bytes"],
+				"the gate saved no text of its own, so there is no byte count")
+
+			notice, _ := ev.Payload["message"].(string)
+			assert.Contains(t, notice, "revised the intent")
+			assert.Contains(t, notice, tc.answer, "the Ruler's own words must survive to the notice")
+			assert.NotContains(t, notice, "Failed")
+
+			require.Len(t, settled, 1, "the scheduled call must be settled by the ✎ notice")
+			assert.Contains(t, settled[0].Message, tc.answer)
+
+			// The step's retry accounting is unchanged: one answer, one retry.
+			// (Its status and message at the instant of the revision are pinned
+			// by TestRulerRevision_IsRecordedAsADecision, which snapshots the
+			// state then — the loop's second pass overwrites both on success.)
+			assert.Equal(t, 1, exec.stepStates[1].RetryCount, "one answer, one retry")
+
+			// The frame was told "revised", never "failed", for this act.
+			var sawRevised, sawFailed bool
+			for _, m := range stepMsgs {
+				if m.StepName != "reviewing" {
+					continue
+				}
+				switch m.Status {
+				case "revised":
+					sawRevised = true
+				case "failed":
+					sawFailed = true
+				}
+			}
+			assert.True(t, sawRevised, "the frame must be told the step was revised")
+			assert.False(t, sawFailed, "no failure line may be rendered for the Ruler's revision")
+		})
+	}
+}
+
+// TestRulerRevision_ExhaustionKeepsTheSavedSentence pins the last pre-existing
+// guarantee the edict left unchanged: when the retry budget is spent, the
+// failure line the Ruler reads still says the edit was saved, and describes it
+// through the carrier type rather than a re-worded string.
+func TestRulerRevision_ExhaustionKeepsTheSavedSentence(t *testing.T) {
+	edited := "The Ruler's own words.\n"
+	rev := &RulerRevisionError{Bytes: len(edited)}
+	assert.Contains(t, describeFailure(rev, context.Background()), "saved",
+		"a spent budget must still tell the Ruler the edit was saved")
+	assert.Contains(t, describeFailure(rev, context.Background()), strconv.Itoa(len(edited)))
+}
+
+// TestRulerRevision_GotoKeepsTheSavedMessageNotAFailureSentence pins the OTHER
+// half of the recorded state: the goto branch must not rewrite a revised step's
+// message into "failed with error". Status and message must both read as the
+// Ruler's decision, while retry accounting and the jump stay identical.
+func TestRulerRevision_GotoKeepsTheSavedMessageNotAFailureSentence(t *testing.T) {
+	db := setupRitualTestDB(t)
+	runner := NewRitualRunner(NewRitualRegistry(), nil, nil, db, nil, slog.Default(), repo.RepoInfo{})
+
+	def := &RitualDef{
+		Name: "drafting", MaxRetries: 3,
+		Steps: []RitualStep{
+			{Name: "drafting", Minister: "secretary"},
+			{Name: "reviewing", Minister: "chancellor", OnFailure: "goto", OnFailureTarget: "drafting"},
+		},
+	}
+	exec := &RitualExecution{
+		ID: "exec-goto-revised", RitualName: "drafting", EdictID: 620,
+		Data: storage.JSON{},
+		def:  def,
+		stepStates: []RitualStepState{
+			{Name: "drafting", Status: "completed"},
+			{Name: "reviewing", Status: "revised",
+				Message: "ruler requested revisions: the Ruler's edited intent was saved (42 bytes) and the edict is back with the Chancellor"},
+		},
+		CurrentStep: 1,
+	}
+
+	require.True(t, runner.handleFailure(context.Background(), exec, def.Steps[1],
+		&RulerRevisionError{Bytes: 42}), "a revision inside the budget returns to drafting")
+
+	state := exec.stepStates[1]
+	assert.Equal(t, "revised", state.Status, "the status stays the Ruler's decision")
+	assert.Contains(t, state.Message, "saved (42 bytes)",
+		"the message keeps the saved sentence the revision recorded")
+	assert.NotContains(t, state.Message, "failed with error",
+		"the goto must not rewrite a revised step's message into a failure sentence")
+
+	// Behaviour the edict froze is unchanged: the counter moves, the loop jumps.
+	assert.Equal(t, 1, state.RetryCount, "retry accounting is unchanged")
+	assert.Equal(t, 0, exec.CurrentStep, "the goto still returns to drafting")
+}
+
+// A genuine failure still gets the failure sentence, unchanged.
+func TestGotoStillRewritesAGenuinelyFailedStep(t *testing.T) {
+	db := setupRitualTestDB(t)
+	runner := NewRitualRunner(NewRitualRegistry(), nil, nil, db, nil, slog.Default(), repo.RepoInfo{})
+
+	def := &RitualDef{
+		Name: "swift-strike", MaxRetries: 3,
+		Steps: []RitualStep{
+			{Name: "forging", Minister: "forge"},
+			{Name: "judging", Minister: "judge", OnFailure: "goto", OnFailureTarget: "forging"},
+		},
+	}
+	exec := &RitualExecution{
+		ID: "exec-goto-failed", RitualName: "swift-strike", EdictID: 621,
+		Data: storage.JSON{}, def: def,
+		stepStates: []RitualStepState{
+			{Name: "forging", Status: "completed"},
+			{Name: "judging", Status: "failed"},
+		},
+		CurrentStep: 1,
+	}
+
+	require.True(t, runner.handleFailure(context.Background(), exec, def.Steps[1],
+		errors.New("go test: exit status 1")))
+
+	state := exec.stepStates[1]
+	assert.Contains(t, state.Message, "failed with error",
+		"a genuine failure keeps its failure sentence")
+	assert.Contains(t, state.Message, "exit status 1")
+	assert.Equal(t, 1, state.RetryCount)
+	assert.Equal(t, 0, exec.CurrentStep)
+}
+
+// TestRulerRevision_RevisionPassCoversTheWholeLoop asserts the marker that
+// labels the next pass is its own: it is set by the revision, it covers the
+// Secretary's drafting step AND the Chancellor's reviewing step of the same
+// pass, and it is cleared when that loop ends rather than by drafting's success.
+func TestRulerRevision_RevisionPassCoversTheWholeLoop(t *testing.T) {
+	edited := "The Ruler's own words.\n"
+	exec, stepMsgs, _, _ := revisedDraftingRun(t, edited)
+
+	// The revision marker is not the one-shot drafting flag, which the
+	// Secretary's success clears.
+	assert.NotContains(t, exec.Data, "ruler_edited",
+		"drafting's success clears ruler_edited; the pass label must not depend on it")
+
+	var drafted, reviewed bool
+	for _, m := range stepMsgs {
+		if m.Status != "started" || !m.RevisionPass {
+			continue
+		}
+		switch m.StepName {
+		case "drafting":
+			drafted = true
+		case "reviewing":
+			reviewed = true
+		}
+	}
+	assert.True(t, drafted, "the Secretary's drafting step belongs to the revision pass")
+	assert.True(t, reviewed, "the Chancellor's reviewing step belongs to the same pass")
+
+	assert.False(t, exec.RevisionPass, "the label ends when the loop ends")
 }

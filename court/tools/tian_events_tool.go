@@ -250,15 +250,25 @@ func (t TianLedgerTool) ParameterSchema() map[string]any {
 func tianEventCell(eventType storage.CourtEvent, payload storage.JSON) string {
 	p := map[string]interface{}(payload)
 	switch eventType {
-	case storage.EventStepStarted, storage.EventStepCompleted, storage.EventStepFailed:
+	case storage.EventStepStarted, storage.EventStepCompleted, storage.EventStepFailed,
+		storage.EventRulerRevisedIntent:
 		step, _ := p["step"].(string)
 		if step == "" {
 			return string(eventType)
 		}
+		cell := "step: " + step
 		if idx, ok := tianPayloadInt(p["step_index"]); ok {
-			return fmt.Sprintf("step #%d: %s", idx, step)
+			cell = fmt.Sprintf("step #%d: %s", idx, step)
 		}
-		return "step: " + step
+		// A Ruler revision is named as one, with the byte count it saved: the
+		// ledger must show a decision, not a failure.
+		if eventType == storage.EventRulerRevisedIntent {
+			cell = string(eventType) + " " + cell
+			if n, ok := tianPayloadInt(p["bytes"]); ok && n > 0 {
+				cell += fmt.Sprintf(" (%s bytes saved)", utils.GroupDigits(n))
+			}
+		}
+		return cell
 	case storage.EventRitualStarted, storage.EventRitualCompleted,
 		storage.EventRitualFailed, storage.EventRitualAborted, storage.EventRitualEnacted:
 		if ritual, ok := p["ritual"].(string); ok && ritual != "" {
@@ -327,6 +337,15 @@ func tianEventDetail(ev storage.TianEvent) string {
 		}
 		if e, ok := p["error"].(string); ok && e != "" {
 			return tianSnippet(e)
+		}
+	case storage.EventRulerRevisedIntent:
+		// The Ruler's revision is legible as its own act: the notice it
+		// rendered, which names the byte count when the edit saved one.
+		if m, ok := p["message"].(string); ok && m != "" {
+			return tianSnippet(m)
+		}
+		if n, ok := tianPayloadInt(p["bytes"]); ok && n > 0 {
+			return fmt.Sprintf("saved %s bytes", utils.GroupDigits(n))
 		}
 	case storage.EventZhengmingNeeded, "zhengming_requested":
 		if q := tianQuestionSummary(p["questions"]); q != "" {

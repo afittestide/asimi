@@ -1896,6 +1896,11 @@ func TestGivenFailureElidesTheChatLineNotTheInput(t *testing.T) {
 	if errMsg.Input != long {
 		t.Errorf("Input must keep the raw given verbatim; got %d bytes, want %d", len(errMsg.Input), len(long))
 	}
+	// The notified Error is runGivenStep's own (already bounded) message, not
+	// the returned `given %q failed` wrapper — so this path does not append the
+	// raw given. The bound in withReason still matters for any error that DOES
+	// carry it; that property is pinned in
+	// TestHandleToolCallError_BoundsTheReasonForAnElidedGiven (chat_test.go).
 }
 
 func TestStepLevelGivenEmitsToolCallMessages(t *testing.T) {

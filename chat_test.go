@@ -3,7 +3,9 @@ package main
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/afittestide/asimi/court"
 	"github.com/afittestide/asimi/internal/runners"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/stretchr/testify/assert"
@@ -823,6 +825,98 @@ func TestHandleToolCallError_UserDeniedUsesBlockedIcon(t *testing.T) {
 	assert.Contains(t, chat.Messages[0].Content, "⛔︎",
 		"user-denied errors should use the ⛔ blocker icon")
 	assert.True(t, chat.contentDirty, "denied error should mark content dirty")
+}
+
+func TestHandleToolCallError_RendersTheStatedReason(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+
+	chat.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID: "tc-reason", ToolName: "run_shell_command", Formatted: "run this",
+	})
+
+	// A reason the formatted call does not already carry must reach the frame:
+	// the Ruler cannot act on an error he cannot read.
+	chat.HandleToolCallError(runners.ToolCallErrorMsg{
+		CallID:    "tc-reason",
+		ToolName:  "run_shell_command",
+		Formatted: "run this",
+		Error:     "request ruler intent approval",
+	})
+
+	assert.Contains(t, chat.Messages[0].Content, "⁉️")
+	assert.Contains(t, chat.Messages[0].Content, "request ruler intent approval",
+		"the stated error must be rendered, not discarded")
+
+	// A reason the formatted call already carries is not duplicated.
+	chat.HandleToolCallError(runners.ToolCallErrorMsg{
+		CallID:    "tc-dup",
+		ToolName:  "shell",
+		Formatted: "shell: boom",
+		Error:     "boom",
+	})
+	assert.Equal(t, "⁉️ shell: boom", chat.Messages[len(chat.Messages)-1].Content,
+		"an error already in the formatted line must not be appended twice")
+}
+
+// TestHandleRulerRevision_SettlesTheScheduledCall pins the frame half of a
+// Ruler revision: the 📋 scheduled call becomes the ✎ notice, with no error
+// icon and no leftover index to settle later.
+func TestHandleRulerRevision_SettlesTheScheduledCall(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+
+	chat.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID: "tc-rev", ToolName: "request_ruler_intent_approval",
+		Formatted: "request ruler intent approval",
+	})
+
+	chat.HandleRulerRevision(court.RulerRevisionMsg{
+		CallID:  "tc-rev",
+		Message: "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	})
+
+	assert.Len(t, chat.Messages, 1, "the revision settles the scheduled line, it does not add one")
+	assert.Equal(t,
+		"✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+		chat.Messages[0].Content)
+	_, exists := chat.GetToolCallMessageIndex("tc-rev")
+	assert.False(t, exists, "the scheduled call is settled, not left dangling")
+}
+
+// TestHandleToolCallError_BoundsTheReasonForAnElidedGiven pins the PROPERTY the
+// failed-given path depends on: the renderer bounds the reason it appends, so a
+// stated error carrying the whole given cannot undo the deliberate elision of
+// the chat line. The fields stay full; only the rendered line is bounded.
+func TestHandleToolCallError_BoundsTheReasonForAnElidedGiven(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+
+	// The exact shape court/ritual.go produces for a failed `given`: an elided
+	// line plus a reason naming the raw text in full.
+	raw := "!echo " + strings.Repeat("x", 300)
+	chat.HandleToolCallError(runners.ToolCallErrorMsg{
+		CallID:    "tc-given",
+		ToolName:  "echo",
+		Formatted: raw[:57] + "...",
+		Input:     raw,
+		Error:     `given "` + raw + `" failed: boom`,
+	})
+
+	require.Len(t, chat.Messages, 1)
+	rendered := chat.Messages[0].Content
+	// Unbounded, the append would be ~400 bytes (the whole given twice). The
+	// rendered line must stay well under that.
+	if len(rendered) >= len(raw) {
+		t.Errorf("the rendered line must not carry the raw given in full (%d bytes): %q",
+			len(rendered), rendered)
+	}
+	// The bound is exactly reasonChatLimit runes for the appended reason, on
+	// top of the icon, the elided form and the separator.
+	limit := utf8.RuneCountInString("⁉️ ") + 60 + len(": ") + reasonChatLimit
+	if got := utf8.RuneCountInString(rendered); got > limit {
+		t.Errorf("the rendered line must stay bounded (<=%d runes), got %d", limit, got)
+	}
+	// The cause at the tail survives truncation, so the line still says why.
+	assert.Contains(t, rendered, "boom",
+		"a bounded reason must keep its tail, where the cause lives")
 }
 
 func TestHandleToolCallAborted_UpdatesAndClearsIndex(t *testing.T) {

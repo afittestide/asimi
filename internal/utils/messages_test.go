@@ -219,3 +219,12 @@ func TestSanitizeUTF8_ValidInputIsByteIdentical(t *testing.T) {
 		}
 	}
 }
+
+func TestGroupDigits(t *testing.T) {
+	cases := map[int]string{0: "0", 7: "7", 999: "999", 1000: "1,000", 21386: "21,386", 1234567: "1,234,567"}
+	for in, want := range cases {
+		if got := GroupDigits(in); got != want {
+			t.Errorf("GroupDigits(%d) = %q, want %q", in, got, want)
+		}
+	}
+}

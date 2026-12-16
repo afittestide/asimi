@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/afittestide/asimi/internal/ministers"
+	"github.com/afittestide/asimi/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -749,4 +752,55 @@ func TestHandleQuitCommand_PausedRitualTabAbortsThenCloses(t *testing.T) {
 		":q must abort the paused ritual through the court")
 	assert.Equal(t, initialTabs, model.tabs.TabCount(), "the tab must be closed")
 	assert.Nil(t, model.tabs.TabByTarget("e647"), "the ritual tab must be gone")
+}
+
+// TestCourtGuideAuditEventsAreDocumentedAndIntact guards the guide the Court
+// hands its ministers: a ledger event must be listed in the Audit Events table
+// the guide points readers at, and a prose edit must not leave a code fence
+// open. The event table is the one place a new event is easy to forget.
+func TestCourtGuideAuditEventsAreDocumentedAndIntact(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("intent", "docs", "court_guide.md"))
+	require.NoError(t, err)
+	guide := string(raw)
+	lines := strings.Split(guide, "\n")
+
+	// Collect the Audit Events table: from its heading to the first blank line
+	// after the markdown table.
+	var table []string
+	for i, line := range lines {
+		if !strings.Contains(line, "Audit Events (Ledger Only)") {
+			continue
+		}
+		for _, row := range lines[i:] {
+			if strings.HasPrefix(strings.TrimSpace(row), "|") {
+				table = append(table, row)
+				continue
+			}
+			if len(table) > 0 {
+				break
+			}
+		}
+		break
+	}
+	require.NotEmpty(t, table, "the guide must keep its Audit Events table")
+
+	eventsTable := strings.Join(table, "\n")
+	for _, event := range []storage.CourtEvent{
+		storage.EventStepFailed,
+		storage.EventRulerRevisedIntent,
+		storage.EventRitualFailed,
+	} {
+		assert.Contains(t, eventsTable, "`"+string(event)+"`",
+			"the Audit Events table must list the %q event the ledger records", event)
+	}
+
+	// Every fenced code block is closed; an unbalanced fence swallows the rest
+	// of the guide.
+	fences := 0
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			fences++
+		}
+	}
+	assert.Zero(t, fences%2, "court_guide.md leaves an unclosed code fence")
 }
