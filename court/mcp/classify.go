@@ -95,6 +95,12 @@ func (b *Bridge) Reconcile(ctx context.Context) {
 		ctx = context.Background()
 	}
 
+	// Drain the relay diagnostics first: a sandboxed server that failed inside
+	// its relay leaves nothing on stderr (BiFrost drops it), so this file is the
+	// only place the reason exists — including "container replaced mid-flight",
+	// where the relay dies with the transport (edict 1166).
+	b.drainRelayDiagnostics()
+
 	b.mu.RLock()
 	mgr := b.manager
 	stopping := b.stopping

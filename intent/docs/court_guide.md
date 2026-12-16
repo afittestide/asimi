@@ -1023,14 +1023,19 @@ env = ["TERM=xterm-256color"]
 ```
 
 **Lifecycle & Security Boundaries:**
-1. **Trust-Dialog Gating (`SeamMCPServer`):** Because `stdio` MCP servers run
-   unsandboxed on the host, every `[[mcp.servers]]` entry appears in the
-   launch-time trust dialog and starts **off by default**. A server is admitted
-   by ticking its own row **or by "Allow all"**, which grants every requested
-   seam *except* host execution (`SeamHostExec`, the only seam `ToggleAllowAll`
-   skips). Under `RestrictiveMandate` (headless / no-dialog) zero servers spawn.
-2. **Non-Blocking Boot & Reconciliation:** Once granted via `ApplyMandate`,
-   the Court boots Bifrost's `MCPManager` asynchronously and runs periodic
+1. **In-Sandbox Spawn, No Trust-Dialog Gate:** MCP `stdio` children spawn inside
+   the sandbox and execute through the project runner (edict 1166), so they
+   exercise only the authority the sandbox already governs — the mounts and
+   passthrough env the Ruler granted, and the host-execution grant they did not.
+   `[[mcp.servers]]` is therefore **not a trust-dialog seam**: no row is
+   presented, no `Selections` key grants or denies a server, and no mandate
+   strips one — `BuildMandate` and `RestrictiveMandate` (headless / no-dialog)
+   keep every configured server. The dial happens only once a mandate is **bound**
+   (bind-then-boot), so the container is never created under the raw requested
+   config; the container records the granted authority (`asimi.authority`) and a
+   changed grant recreates it and re-dials the bridge.
+2. **Non-Blocking Boot & Reconciliation:** Once a mandate is bound, the Court
+   boots Bifrost's `MCPManager` asynchronously and runs periodic
    reconciliation over `GetToolPerClient` to detect added, modified, or
    removed tools.
 3. **Isolated Rites Classification & `propose` Sealing:** Newly discovered or

@@ -10949,43 +10949,33 @@ func TestTrustDialog_HostExecNeedsItsOwnRow(t *testing.T) {
 		"the dialog must not claim the seam is ungated now that it is gated")
 }
 
-func TestTrustDialog_MCPServerNeedsItsOwnRow(t *testing.T) {
-	seams := append(trustDialogSeams(), config.Seam{
-		Kind:  config.SeamMCPServer,
-		Label: "term (asimi-term-mcp) [env: TERM=xterm]",
-		MCPServer: config.MCPServerConfig{
-			ID:      "term",
-			Command: []string{"asimi-term-mcp"},
-			Env:     []string{"TERM=xterm"},
-		},
-	})
+// TestTrustDialog_HasNoMCPServerRow pins edict 1166: configured MCP servers are
+// not a seam. Their children run inside the sandbox through the project runner,
+// so the dialog must not present a row for them, "Allow all" must not mention
+// them, and no MCP selection key exists to grant or deny.
+func TestTrustDialog_HasNoMCPServerRow(t *testing.T) {
+	seams := trustDialogSeams()
 	d := NewTrustDialog(seams)
-	mcpRow := len(seams) - 1
-
-	assert.Empty(t, d.Selections().MCPServers, "MCP servers must start ungranted")
-	assert.True(t, d.Covers("term"))
-
-	d.ToggleAllowAll()
-	assert.True(t, d.Selections().MCPServers["term"],
-		"Allow all grants unsandboxed MCP servers as requested assets")
-	assert.True(t, d.granted[mcpRow], "the MCP server row is ticked under Allow all")
-	assert.True(t, d.granted[0], "ordinary sandbox seams are still granted by Allow all")
-
-	// Unticking the MCP row after Allow all revokes just that server.
-	d.cursor = mcpRow
-	d.Toggle()
-	assert.False(t, d.Selections().MCPServers["term"], "unticking the row revokes the grant")
-
-	// Ticking the MCP row by name grants it without Allow all.
-	d.Toggle()
-	assert.True(t, d.Selections().MCPServers["term"], "ticking the MCP server row explicitly grants it")
-
-	d.Toggle()
-	assert.False(t, d.Selections().MCPServers["term"], "unticking the row revokes the grant")
 
 	rendered := NewTrustDialog(seams).Render(100)
-	assert.Contains(t, rendered, "mcp term (asimi-term-mcp)")
-	assert.Contains(t, rendered, "OFF the sandbox")
+	assert.NotContains(t, rendered, "mcp ",
+		"the dialog must not offer an MCP row: the child runs inside the sandbox")
+	assert.NotContains(t, rendered, "asimi-term-mcp")
+
+	// Allow all grants every requested asset and nothing else — no MCP key can
+	// appear in the answer, because Selections has none. A mount key's value is
+	// the WRITE grant; Allow all supplies reach, so the keys are present and
+	// false.
+	d.ToggleAllowAll()
+	sel := d.Selections()
+	ghWritable, ghPresent := sel.Mounts["/home/u/.config/gh"]
+	assert.True(t, ghPresent, "Allow all must grant reach to the requested mount")
+	assert.False(t, ghWritable, "Allow all must not open a mount for writing")
+	assert.True(t, sel.Env["GOOGLE_APPLICATION_CREDENTIALS"])
+
+	// Covers still answers for the rows the dialog does present.
+	assert.True(t, d.Covers("/home/u/.config/gh"))
+	assert.False(t, d.Covers("term"), "an MCP server is not a dialog seam")
 }
 
 // TestLoadTrustSeams_RetriesPeerDisconnect pins the second transient branch:

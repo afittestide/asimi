@@ -142,6 +142,13 @@ func newTestShared(t *testing.T) (*Shared, func()) {
 // serveClients to exit.
 func dialServeOne(t *testing.T, shared *Shared, projectRoot string) (*rpc.Conn, *rpc.CourtClient, func()) {
 	t.Helper()
+	return dialServeOneWithParams(t, shared, projectRoot, types.SetContextParams{})
+}
+
+// dialServeOneWithParams is dialServeOne with extra handshake fields, so a test
+// can exercise the isolated-host path (no sandbox, host runner) explicitly.
+func dialServeOneWithParams(t *testing.T, shared *Shared, projectRoot string, params types.SetContextParams) (*rpc.Conn, *rpc.CourtClient, func()) {
+	t.Helper()
 
 	dir := t.TempDir()
 	sockPath := filepath.Join(dir, "d.sock")
@@ -175,11 +182,10 @@ func dialServeOne(t *testing.T, shared *Shared, projectRoot string) (*rpc.Conn, 
 	client := rpc.NewCourtClient(clientConn)
 	handshakeCtx, handshakeCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer handshakeCancel()
-	if err := client.SetContext(handshakeCtx, types.SetContextParams{
-		Project:     "test-project",
-		Username:    testUsername(),
-		ProjectRoot: projectRoot,
-	}); err != nil {
+	params.Project = "test-project"
+	params.Username = testUsername()
+	params.ProjectRoot = projectRoot
+	if err := client.SetContext(handshakeCtx, params); err != nil {
 		cancel()
 		_ = listener.Close()
 		clientConn.Close()
@@ -1404,38 +1410,33 @@ default_permissions = "r--------"
 	}
 
 	projectRoot := t.TempDir()
-	clientConn, client, stop := dialServeOne(t, shared, projectRoot)
+	// The child this test spawns must run in the realm the daemon chose for it.
+	// Since edict 1166 a non-isolated daemon sandboxes MCP stdio children in the
+	// podman container, which a unit-test host does not have; the genuine
+	// isolated-host realm (--isolated-host / Cloud Run / headless) is the one
+	// that still spawns host children, and that is the daemon wiring this test
+	// has always exercised end to end. The sandboxed spawn target itself is
+	// pinned in court/mcp/bridge_test.go.
+	clientConn, client, stop := dialServeOneWithParams(t, shared, projectRoot, types.SetContextParams{IsolatedHost: true})
 	defer stop()
 
-	// Under RestrictiveMandate (before trust dialog), zero MCP servers spawn.
-	initialServers, err := client.MCPStatus()
-	if err != nil {
-		t.Fatalf("initial MCPStatus: %v", err)
-	}
-	if len(initialServers) != 0 {
-		t.Fatalf("MCPStatus before ApplyMandate returned %d servers, want 0 (fail-closed): %+v", len(initialServers), initialServers)
-	}
-
-	// SessionSeams exposes the requested MCP server as SeamMCPServer.
+	// Configured MCP servers are not a trust-dialog seam (edict 1166): they are
+	// not presented in SessionSeams, and the mandate does not strip them —
+	// their children run inside the sandbox the mandate governs. Only the
+	// requestable sandbox seams may appear; "mcp_server" is not one of them.
 	seams, err := client.SessionSeams()
 	if err != nil {
 		t.Fatalf("SessionSeams: %v", err)
 	}
-	foundMCPSeam := false
 	for _, s := range seams {
-		if s.Kind == config.SeamMCPServer && s.MCPServer.ID == "test-envoy" {
-			foundMCPSeam = true
-			break
+		if s.Kind != config.SeamMount && s.Kind != config.SeamEnv && s.Kind != config.SeamHostExec {
+			t.Fatalf("SessionSeams presented an unexpected seam kind %q: %+v", s.Kind, s)
 		}
 	}
-	if !foundMCPSeam {
-		t.Fatalf("SessionSeams missing SeamMCPServer for test-envoy: %+v", seams)
-	}
 
-	// Grant test-envoy via ApplyMandate -> daemon boots the stdio MCP bridge.
-	if err := client.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"test-envoy": true},
-	}); err != nil {
+	// The daemon bound a mandate at SetContext, so the configured server is
+	// dialed with no further grant.
+	if err := client.ApplyMandate(config.Selections{}); err != nil {
 		t.Fatalf("ApplyMandate: %v", err)
 	}
 

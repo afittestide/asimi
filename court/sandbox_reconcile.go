@@ -12,11 +12,16 @@ import (
 // would otherwise run forever, holding their multi-GB layers until the podman
 // VM wedges (incident edda2cb3f55e4cad). Containers whose owning process is
 // still live are preserved — fail safe, not loud.
-func (s *Court) reconcileSandboxOrphans(ctx context.Context) {
-	if s == nil || s.runner == nil {
+//
+// runner is passed in rather than read from s.runner because this runs on a
+// startup goroutine while Court.SetRunner replaces the field: Start captures
+// the runner synchronously and hands it over, so the sweep never races a
+// runner swap (edict 1166).
+func (s *Court) reconcileSandboxOrphans(ctx context.Context, runner runners.Runner) {
+	if s == nil || runner == nil {
 		return
 	}
-	janitor := runners.NewSandboxJanitor(s.runner, s.logger)
+	janitor := runners.NewSandboxJanitor(runner, s.logger)
 	if janitor == nil {
 		return
 	}

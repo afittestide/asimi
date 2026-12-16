@@ -338,6 +338,48 @@ bootstrap:
     go install golang.org/x/tools/cmd/goimports@latest
     go install golang.org/x/vuln/cmd/govulncheck@latest
 
+    # gopls serves this repository's `gopls mcp` stdio MCP server
+    # (.agents/asimi.conf). It is PINNED: an unpinned tool would drift with the
+    # Go module graph between image builds, and the MCP child is spawned inside
+    # the sandbox from /go/bin (edict 1166).
+    go install golang.org/x/tools/gopls@v0.24.0
+
+    # ht-mcp is the headless-terminal MCP server (memextech/ht-mcp, Rust). It is
+    # not a Go module, so it comes from the project's pinned GitHub release
+    # binary; both platform artifacts are covered and every download is checked
+    # against the release's published sha256 (edict 1166).
+    ht_mcp_version="v0.1.3"
+    case "$(uname -s)-$(uname -m)" in
+        Linux-aarch64)  ht_mcp_asset="ht-mcp-aarch64-unknown-linux-gnu" ;;
+        Linux-x86_64)   ht_mcp_asset="ht-mcp-x86_64-unknown-linux-gnu" ;;
+        Darwin-arm64)   ht_mcp_asset="ht-mcp-aarch64-apple-darwin" ;;
+        Darwin-x86_64)  ht_mcp_asset="ht-mcp-x86_64-apple-darwin" ;;
+        *)              ht_mcp_asset="" ;;
+    esac
+    if [ -n "$ht_mcp_asset" ]; then
+        ht_mcp_base="https://github.com/memextech/ht-mcp/releases/download/${ht_mcp_version}"
+        gobin="$(go env GOBIN)"
+        [ -n "$gobin" ] || gobin="$(go env GOPATH)/bin"
+        mkdir -p "$gobin"
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        curl -fsSL -o "$tmp/ht-mcp" "$ht_mcp_base/$ht_mcp_asset"
+        curl -fsSL -o "$tmp/ht-mcp.sha256" "$ht_mcp_base/$ht_mcp_asset.sha256"
+        want="$(awk '{print $1}' "$tmp/ht-mcp.sha256")"
+        if command -v sha256sum >/dev/null 2>&1; then
+            got="$(sha256sum "$tmp/ht-mcp" | awk '{print $1}')"
+        else
+            got="$(shasum -a 256 "$tmp/ht-mcp" | awk '{print $1}')"
+        fi
+        if [ "$want" != "$got" ]; then
+            echo "ERROR: ht-mcp checksum mismatch (want $want, got $got)" >&2
+            exit 1
+        fi
+        install -m 0755 "$tmp/ht-mcp" "$gobin/ht-mcp"
+    else
+        echo "==> ht-mcp: no release asset for $(uname -s)-$(uname -m); skipping"
+    fi
+
     # Building without the containers_image_openpgp tag links cgo gpgme and the
     # btrfs graphdriver, so a plain `go install .` needs headers a fresh machine
     # lacks. Debian/Ubuntu only; elsewhere the tag or the sandbox image is used.
@@ -431,7 +473,7 @@ get-vuln:
 
 # Init and start the podman machine 
 init-podman: host-only
-    podman machine init --disk-size 30 --memory 4096 >/dev/null 2>&1 || true
+    podman machine init --disk-size 30 --memory 8192 >/dev/null 2>&1 || true
     podman machine start >/dev/null 2>&1 || true
 # Fail fast with a clear error when run inside the sandbox: the sandbox's
 # user is root, so project_name resolves differently there (root/<repo> vs

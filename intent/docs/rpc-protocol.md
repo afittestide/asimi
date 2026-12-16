@@ -172,12 +172,14 @@ schema_hash?, registered}`. Tool `state` is one of `"unclassified"`,
 `TakeSnapshot` also includes the same slice under `snapshot.mcp_servers`
 (`omitempty`).
 
-**`SessionSeams` / `ApplyMandate` and MCP servers** — `SessionSeams`
-includes a `SeamMCPServer` (`kind: "mcp_server"`) row for each configured
-`[[mcp.servers]]` entry. MCP servers are off by default and boot only after
-`ApplyMandate` grants them — either by their server ID in `selections.MCPServers`
-or via `selections.AllowAll` (which grants every requested seam except host
-execution).
+**`SessionSeams` / `ApplyMandate` and MCP servers** — configured
+`[[mcp.servers]]` are not a trust-dialog seam (edict 1166): `SessionSeams`
+presents no row for them and `Selections` has no key to grant or deny one.
+Their children run inside the sandbox through the project runner, so the mandate
+does not strip them — `ApplyMandate` and the restrictive no-dialog bind both
+keep every configured server, and the Court dials them once a mandate is bound
+(bind-then-boot; nothing is dialed before that, because the dial creates the
+sandbox container).
 
 **`SetContext` params in detail** — the `api_keys` field is a
 `map[string]string` keyed by provider name (e.g. `"anthropic"`,

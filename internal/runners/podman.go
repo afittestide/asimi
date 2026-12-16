@@ -160,17 +160,41 @@ func (r *PodmanRunner) SetRepoInfo(repoInfo repo.RepoInfo) {
 
 // SetMandate binds the granted authority to this runner. When set, the
 // container is built from mandate.Config (the Ruler's granted, stripped config)
-// rather than the raw requested config, and the mandate's owner PID is stamped
-// on the container. A nil mandate keeps the legacy behavior: the runner's
-// config is used as-is (tests and any pre-mandate path).
+// rather than the raw requested config, and the mandate's owner PID and the
+// authority fingerprint are stamped on the container. A nil mandate keeps the
+// legacy behavior: the runner's config is used as-is (tests and any
+// pre-mandate path).
 //
 // It may be called on a runner that is already in use: the Court re-binds a
-// reconnected client's mandate onto live per-edict runners, so the binding is
-// guarded against concurrent reads (edict 1036).
+// reconnected client's mandate onto live per-edict runners, and the trust
+// dialog binds a restrictive mandate first and the Ruler's granted one after
+// it answers. When the grant changes the container that was built under the
+// old grant cannot be kept — its mounts and env are baked into the podman spec
+// — so containerStarted is cleared and the next initialize re-runs the
+// authority check, which recreates it (edict 1166).
 func (r *PodmanRunner) SetMandate(m *config.Mandate) {
 	r.mandateMu.Lock()
-	defer r.mandateMu.Unlock()
+	previous := r.mandate
 	r.mandate = m
+	before := SandboxAuthority(sandboxOf(previous))
+	after := SandboxAuthority(sandboxOf(m))
+	r.mandateMu.Unlock()
+
+	if before == after {
+		return
+	}
+	r.mu.Lock()
+	r.containerStarted = false
+	r.mu.Unlock()
+}
+
+// sandboxOf returns the granted sandbox config of a mandate, or nil. It reads
+// m.Config only — a nil mandate grants nothing and yields an empty fingerprint.
+func sandboxOf(m *config.Mandate) *Config {
+	if m == nil || m.Config == nil {
+		return nil
+	}
+	return &m.Config.Sandbox
 }
 
 // Mandate returns the authority bound by SetMandate, or nil. It exists so the
@@ -235,22 +259,28 @@ func (r *PodmanRunner) voidMandate() *config.Mandate {
 }
 
 // containerAuthorityMatches reports whether an existing container's labels
-// record the same owner authority as this runner would stamp. A container
-// created under a different owner (another client process, a dead session, or
-// before ownership was labelled) carries mounts baked in at create time, so it
-// must be recreated rather than reused — otherwise a declined grant would be
-// inherited from whoever created it (edict 1036).
+// record the same authority this runner would stamp. A container created under
+// a different owner (another client process, a dead session, or before
+// ownership was labelled) or under a different grant (a restrictive mandate
+// bound before the trust dialog answered, then widened when the Ruler's grant
+// arrived) carries mounts baked in at create time, so it must be recreated
+// rather than reused — otherwise a declined grant would be inherited from
+// whoever created it (edict 1036) and a later grant would never land (e1166).
 //
-// The comparison is against the mandate's owner when bound, else this process.
-// An unlabelled container (created before labels existed) never matches: it
-// cannot prove which authority it was built under, and recreating it is cheap
-// compared with silently enforcing an unknown grant.
+// The comparison is against the mandate's owner when bound, else this process,
+// and against the fingerprint of the granted mounts/env. An unlabelled
+// container (created before labels existed) never matches: it cannot prove
+// which authority it was built under, and recreating it is cheap compared with
+// silently enforcing an unknown grant.
 func (r *PodmanRunner) containerAuthorityMatches(labels map[string]string) bool {
 	recorded, err := strconv.Atoi(labels[SandboxLabelOwnerPID])
 	if err != nil {
 		return false
 	}
-	return recorded == r.ownerPIDForContainer()
+	if recorded != r.ownerPIDForContainer() {
+		return false
+	}
+	return labels[SandboxLabelAuthority] == SandboxAuthority(r.effectiveSandbox())
 }
 
 func (r *PodmanRunner) initialize(ctx context.Context) error {
@@ -677,7 +707,7 @@ func (r *PodmanRunner) createContainer(ctx context.Context) (string, error) {
 	terminal := false
 	s.Terminal = &terminal
 	s.Env = map[string]string{"TERM": "dumb"}
-	s.Labels = SandboxLabels(r.projectSlug, r.ownerPIDForContainer(), r.edictID)
+	s.Labels = SandboxLabels(r.projectSlug, r.ownerPIDForContainer(), r.edictID, SandboxAuthority(sandboxCfg))
 	for _, kv := range NonInteractiveGitEnv() {
 		name, val, _ := strings.Cut(kv, "=")
 		s.Env[name] = val
@@ -822,12 +852,15 @@ func (r *PodmanRunner) sendContainerLaunched(containerID string) {
 	}
 }
 
-// execCommand creates a podman exec session, starts and attaches to it,
-// collects stdout/stderr, inspects the exit code, and removes the session.
-// The caller is responsible for deriving ctx from r.conn with the appropriate
-// timeout and cancellation forwarding (see Run and healthcheck).
-// Returns the combined output and the exit code.
-func (r *PodmanRunner) execCommand(ctx context.Context, command string, progress *progressThrottle) (string, int, error) {
+// baseExecEnv is the environment every in-container exec starts from: the
+// sandbox's shell bootstrap, non-interactive git, the GOCACHE pin, and the
+// granted passthrough variables.
+//
+// It lives here, shared by execCommand (shell commands) and ExecStream (the MCP
+// stdio relay), because a difference between the two is a difference in what a
+// child can see: pinning GOCACHE only on the shell path would leave an MCP
+// server warming a cache nobody else reads (edict 1166).
+func (r *PodmanRunner) baseExecEnv() []string {
 	env := []string{"BASH_ENV=/root/.bashrc", "TERM=dumb"}
 	env = append(env, NonInteractiveGitEnv()...)
 	// Pin GOCACHE to the main project root (never the worktree) so every
@@ -844,6 +877,16 @@ func (r *PodmanRunner) execCommand(ctx context.Context, command string, progress
 			env = append(env, fmt.Sprintf("%s=%s", name, val))
 		}
 	}
+	return env
+}
+
+// execCommand creates a podman exec session, starts and attaches to it,
+// collects stdout/stderr, inspects the exit code, and removes the session.
+// The caller is responsible for deriving ctx from r.conn with the appropriate
+// timeout and cancellation forwarding (see Run and healthcheck).
+// Returns the combined output and the exit code.
+func (r *PodmanRunner) execCommand(ctx context.Context, command string, progress *progressThrottle) (string, int, error) {
+	env := r.baseExecEnv()
 
 	workingDir := r.projectWorkingRoot()
 

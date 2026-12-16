@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	courtmcp "github.com/afittestide/asimi/court/mcp"
 	"github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/daemon"
 	"github.com/afittestide/asimi/internal/utils"
@@ -404,6 +405,20 @@ func validateConfigs() error {
 }
 
 func main() {
+	// `asimi mcp-relay` is the sandboxed MCP stdio child (edict 1166). BiFrost's
+	// transport spawns it in place of a configured server; it execs that server
+	// inside the Court's sandbox container and forwards stdio. It dispatches
+	// before config validation and the TUI: its only input is
+	// ASIMI_MCP_RELAY_TARGET on the environment, and a config error in whatever
+	// directory it was spawned from must not kill the relay.
+	if len(os.Args) > 1 && os.Args[1] == courtmcp.RelaySubcommand {
+		if err := courtmcp.RunRelayFromEnv(context.Background()); err != nil {
+			fmt.Fprintln(os.Stderr, "asimi mcp-relay:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Validate configs before any dispatch so the user sees clean
 	// TOML errors instead of FX dependency-chain noise. Do this
 	// once here — both the TUI and the daemon need it.

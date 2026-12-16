@@ -590,7 +590,6 @@ func verifyInitWithRetry(model *TUIModel, containerRunner runners.Runner, retryC
 		// After build-sandbox succeeds, reinitialize the shell runner to get a fresh container
 		// This is necessary because the previous container was closed and the image was rebuilt
 		slog.Debug("Reinitializing shell runner after build-sandbox")
-		// TODO: should the repoInfo be part of status?
 		containerRunner = runners.InitShellRunner(&model.config.Sandbox, *model.status.repoInfo, strconv.FormatUint(uint64(os.Getpid()), 10))
 		slog.Debug("Shell runner reinitialized", "containerRunner", containerRunner)
 

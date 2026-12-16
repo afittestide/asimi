@@ -19,6 +19,9 @@ import (
 // passthrough env). The working-tree bind, the overlay/cache volumes, the host
 // network namespace and run_on_host are NOT represented: the dialog must never
 // imply a boundary it does not hold (see intent/docs/sandbox-seams.md).
+// Configured MCP servers are not represented either (edict 1166): their
+// children run inside the sandbox, so they request no authority the dialog
+// could grant.
 //
 // --isolated-host (seam 8) is the sharpest case: when the operator passes it
 // the sandbox is bypassed entirely, so the dialog must not read as if a sandbox
@@ -130,8 +133,8 @@ func (d *TrustDialog) Toggle() {
 }
 
 // ToggleAllowAll flips the named "Allow all" choice and every requested seam
-// with it (mounts, env vars, and MCP servers). It is the affirmative,
-// all-or-nothing action — never the pre-checked default.
+// with it (mounts and env vars). It is the affirmative, all-or-nothing action
+// — never the pre-checked default.
 //
 // Host execution (seam 7) is deliberately left ON THE RULER'S OWN ROW: it is
 // strictly more authority, so it is only ever granted by ticking that row by
@@ -170,9 +173,8 @@ func (d *TrustDialog) ToggleWritable() {
 // dialog yields the most restrictive answer: no grants at all.
 func (d *TrustDialog) Selections() config.Selections {
 	sel := config.Selections{
-		Mounts:     map[string]bool{},
-		Env:        map[string]bool{},
-		MCPServers: map[string]bool{},
+		Mounts: map[string]bool{},
+		Env:    map[string]bool{},
 	}
 	// An unreadable request grants nothing. This is the last veto: every
 	// mutator already refuses when loadErr is set, but the whole point of that
@@ -195,10 +197,6 @@ func (d *TrustDialog) Selections() config.Selections {
 			// from Allow all (see ToggleAllowAll) because it is strictly more
 			// authority than the sandbox: no blanket choice may reach it.
 			sel.HostExec = true
-		case config.SeamMCPServer:
-			// MCP servers spawn unsandboxed stdio processes on the host; they
-			// start ungranted and are enabled either by their own row or via Allow all.
-			sel.MCPServers[s.MCPServer.ID] = true
 		}
 	}
 	return sel
@@ -230,7 +228,7 @@ func (d *TrustDialog) Covers(seam string) bool {
 		return false
 	}
 	for _, s := range d.seams {
-		if s.Label == seam || s.EnvName == seam || s.Mount.Source == seam || s.MCPServer.ID == seam {
+		if s.Label == seam || s.EnvName == seam || s.Mount.Source == seam {
 			return true
 		}
 	}
@@ -296,9 +294,6 @@ func (d *TrustDialog) Render(width int) string {
 			b.WriteString(fmt.Sprintf("%s%s %s - env var\n", cursor, box, s.Label))
 		case config.SeamHostExec:
 			b.WriteString(fmt.Sprintf("%s%s host %s (commands run OFF the sandbox, on this machine)\n",
-				cursor, box, s.Label))
-		case config.SeamMCPServer:
-			b.WriteString(fmt.Sprintf("%s%s mcp %s (runs OFF the sandbox, on this machine)\n",
 				cursor, box, s.Label))
 		}
 	}

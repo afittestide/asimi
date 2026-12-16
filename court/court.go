@@ -232,17 +232,18 @@ type Court struct {
 	// transitions; mcpMu guards mcpConfig, mcpActiveConfig, mcpBridge, mcpErr,
 	// mcpParentCtx, mcpBootCtx, and mcpBootCancel without blocking status
 	// readers on I/O.
-	mcpLifecycleMu    sync.Mutex
-	mcpMu             sync.RWMutex
-	mcpConfig         config.MCPConfig // requested config (for SessionSeams)
-	mcpActiveConfig   config.MCPConfig // currently booted mandate-granted config
-	mcpBridge         *courtmcp.Bridge
-	mcpErr            error
-	mcpParentCtx      context.Context
-	mcpBootCtx        context.Context
-	mcpBootCancel     context.CancelFunc
-	mcpBootWg         sync.WaitGroup
-	mcpManagerFactory func(ctx context.Context, cfg schemas.MCPConfig) (courtmcp.MCPClientManager, error)
+	mcpLifecycleMu     sync.Mutex
+	mcpMu              sync.RWMutex
+	mcpConfig          config.MCPConfig // requested config (dialed once a mandate is bound)
+	mcpActiveConfig    config.MCPConfig // currently dialed config
+	mcpActiveAuthority string           // authority fingerprint the active bridge dialed under
+	mcpBridge          *courtmcp.Bridge
+	mcpErr             error
+	mcpParentCtx       context.Context
+	mcpBootCtx         context.Context
+	mcpBootCancel      context.CancelFunc
+	mcpBootWg          sync.WaitGroup
+	mcpManagerFactory  func(ctx context.Context, cfg schemas.MCPConfig) (courtmcp.MCPClientManager, error)
 }
 
 // SetClientPID records the PID of the client process that established the
@@ -739,8 +740,10 @@ func (s *Court) Start(ctx context.Context) error {
 
 	// Reap sandbox containers left by dead processes before this process
 	// starts handing out runners. Runs off the startup path so a slow or
-	// unavailable podman daemon cannot delay the Court.
-	go s.reconcileSandboxOrphans(s.ctx)
+	// unavailable podman daemon cannot delay the Court. The runner is
+	// captured here, synchronously, because SetRunner may replace it while
+	// the sweep runs (edict 1166).
+	go s.reconcileSandboxOrphans(s.ctx, s.runner)
 
 	// Load rituals
 	if err := s.ritualGuard.LoadRituals(); err != nil {
@@ -1627,10 +1630,23 @@ func (s *Court) GetRunner() runners.Runner {
 
 // SetRunner updates the court's shell runner (e.g. after sandbox comes up)
 // and propagates the change to all ministers so their shell tools run in the container.
+//
+// The MCP bridge joins that propagation: it is the base runner the bridge
+// sandboxes stdio MCP children into (edict 1166), and the runner is mutable —
+// InitShellRunner rebuilds it, and `just build-sandbox` closes the old
+// container and re-inits.
+//
+// mcpLifecycleMu is held across the write and the bridge re-bind so a bridge
+// built concurrently (startMCPBridgeAsyncLocked reads s.runner while holding
+// that same lock) cannot publish a bridge bound to the runner that is being
+// replaced — a lost update that would leave the child on a closed container.
 func (s *Court) SetRunner(r runners.Runner) {
 	if s == nil {
 		return
 	}
+	s.mcpLifecycleMu.Lock()
+	defer s.mcpLifecycleMu.Unlock()
+
 	s.runner = r
 	// Propagate to all ministers that implement RunnerSetter
 	for _, m := range s.ministers {
@@ -1638,6 +1654,25 @@ func (s *Court) SetRunner(r runners.Runner) {
 			setter.SetRunner(r)
 		}
 	}
+	s.rebindMCPBridgeRunnerLocked(r)
+}
+
+// rebindMCPBridgeRunnerLocked hands a replaced runner to a live MCP bridge so a
+// sandboxed child never keeps silently addressing a container that was closed
+// under it. A later dial uses the new runner. A child already dialed against the
+// old, now-gone container does NOT get its reason into this process's log from
+// the relay's stderr — BiFrost discards a stdio child's stderr (see
+// courtmcp.RelayStatusVar) — which is why the relay also records the failure in
+// a status file the bridge drains and logs per server. Caller must hold
+// mcpLifecycleMu.
+func (s *Court) rebindMCPBridgeRunnerLocked(r runners.Runner) {
+	s.mcpMu.RLock()
+	bridge := s.mcpBridge
+	s.mcpMu.RUnlock()
+	if bridge == nil {
+		return
+	}
+	bridge.SetRunner(r)
 }
 
 // RunnerForEdict returns the shell runner dedicated to edictID, creating and
@@ -2922,25 +2957,18 @@ func (s *Court) currentMCPBridge() *courtmcp.Bridge {
 	return s.mcpBridge
 }
 
-// SetMCPConfig records the Court's requested MCP configuration so SessionSeams
-// enumerates each [[mcp.servers]] entry as SeamMCPServer. Ungranted servers
-// are never spawned: if a mandate is already bound and the Court is running,
-// only servers granted by the mandate are booted; otherwise servers wait for
-// ApplyMandate (and spawn zero under RestrictiveMandate).
+// SetMCPConfig records the Court's requested MCP configuration and (re)dials
+// it once a mandate is bound. MCP servers are not a seam: their children run
+// inside the sandbox through the project runner, so they exercise only the
+// authority the mandate already governs (edict 1166). There is nothing to
+// strip, so every configured server boots — but only after a mandate is bound
+// (bind-then-boot): the container is created by the dial, and it must be
+// created under a bound mandate rather than under the raw requested config.
 func (s *Court) SetMCPConfig(cfg config.MCPConfig) {
 	if s == nil {
 		return
 	}
 	cloned := cloneMCPConfig(cfg)
-
-	// Record requested MCP config for SessionSeams / trust dialog.
-	s.mandateMu.Lock()
-	if s.requestedConfig == nil {
-		s.requestedConfig = &config.Config{}
-	}
-	s.requestedConfig.MCP = cloneMCPConfig(cloned)
-	m := s.mandate
-	s.mandateMu.Unlock()
 
 	s.mcpLifecycleMu.Lock()
 	defer s.mcpLifecycleMu.Unlock()
@@ -2951,25 +2979,25 @@ func (s *Court) SetMCPConfig(cfg config.MCPConfig) {
 	parentCtx := s.mcpParentCtx
 	s.mcpMu.Unlock()
 
+	m := s.Mandate()
 	if parentCtx != nil && parentCtx.Err() == nil && m != nil {
-		granted := filterMCPConfigByMandate(cloned, m)
 		if err := s.stopMCPBridgeLocked(false); err != nil && s.logger != nil {
 			s.logger.Warn("failed to stop previous MCP bridge on config update", "error", err)
 		}
-		s.startMCPBridgeAsyncLocked(parentCtx, granted)
+		s.startMCPBridgeAsyncLocked(parentCtx, cloneMCPConfig(cloned), m)
 	}
 }
 
-// applyMCPMandate aligns the active stdio MCP bridge strictly with the servers
-// granted by m. RestrictiveMandate grants zero servers (tearing down or
-// spawning nothing); ApplyMandate boots only explicitly granted servers.
+// applyMCPMandate aligns the active stdio MCP bridge with the bound mandate.
+// Before a mandate is bound nothing is dialed (bind-then-boot): the dial
+// creates the sandbox container, and a container must never be created under
+// the raw requested config. Once bound, every configured server is dialed
+// (MCP servers are not stripped by the mandate); if the mandate's granted
+// authority changed, the container is recreated and the bridge is re-dialed so
+// its children do not stay bound to the replaced container.
 func (s *Court) applyMCPMandate(m *config.Mandate) {
-	if s == nil {
+	if s == nil || m == nil {
 		return
-	}
-	var granted config.MCPConfig
-	if m != nil && m.Config != nil {
-		granted = cloneMCPConfig(m.Config.MCP)
 	}
 
 	s.mcpLifecycleMu.Lock()
@@ -2977,7 +3005,9 @@ func (s *Court) applyMCPMandate(m *config.Mandate) {
 
 	s.mcpMu.RLock()
 	parentCtx := s.mcpParentCtx
+	requested := cloneMCPConfig(s.mcpConfig)
 	activeCfg := s.mcpActiveConfig
+	activeAuthority := s.mcpActiveAuthority
 	hasBridge := s.mcpBridge != nil
 	hasErr := s.mcpErr != nil
 	s.mcpMu.RUnlock()
@@ -2985,29 +3015,19 @@ func (s *Court) applyMCPMandate(m *config.Mandate) {
 	if parentCtx == nil || parentCtx.Err() != nil {
 		return
 	}
-	if mcpConfigsEqual(activeCfg, granted) && (len(granted.Servers) == 0 || hasBridge || hasErr) {
+	authority := ""
+	if m.Config != nil {
+		authority = runners.SandboxAuthority(&m.Config.Sandbox)
+	}
+
+	if mcpConfigsEqual(activeCfg, requested) && authority == activeAuthority &&
+		(len(requested.Servers) == 0 || hasBridge || hasErr) {
 		return
 	}
 	if err := s.stopMCPBridgeLocked(false); err != nil && s.logger != nil {
 		s.logger.Warn("failed to stop previous MCP bridge on mandate change", "error", err)
 	}
-	s.startMCPBridgeAsyncLocked(parentCtx, granted)
-}
-
-func filterMCPConfigByMandate(cfg config.MCPConfig, m *config.Mandate) config.MCPConfig {
-	out := cloneMCPConfig(cfg)
-	if m == nil {
-		out.Servers = nil
-		return out
-	}
-	granted := make([]config.MCPServerConfig, 0, len(out.Servers))
-	for _, srv := range out.Servers {
-		if g, ok := m.GrantFor(config.SeamMCPServer, strings.TrimSpace(srv.ID)); ok && g.Granted {
-			granted = append(granted, srv)
-		}
-	}
-	out.Servers = granted
-	return out
+	s.startMCPBridgeAsyncLocked(parentCtx, requested, m)
 }
 
 func mcpConfigsEqual(a, b config.MCPConfig) bool {
@@ -3099,16 +3119,21 @@ func (s *Court) startMCPBridgeAsync(parentCtx context.Context) {
 
 	s.mcpMu.Lock()
 	s.mcpParentCtx = parentCtx
+	cfg := cloneMCPConfig(s.mcpConfig)
 	s.mcpMu.Unlock()
 
-	// Only boot servers already granted by a bound mandate. Before the trust
-	// dialog (or under RestrictiveMandate), zero MCP servers are spawned.
-	if m := s.Mandate(); m != nil && m.Config != nil && len(m.Config.MCP.Servers) > 0 {
-		s.startMCPBridgeAsyncLocked(parentCtx, cloneMCPConfig(m.Config.MCP))
+	// Bind-then-boot: the dial creates the sandbox container, so nothing may be
+	// dialed before a mandate is bound. Until then the bridge waits for
+	// ApplyMandate (or the restrictive bind) to call applyMCPMandate, which
+	// dials every configured server — MCP servers are not a seam and are not
+	// stripped by the mandate (edict 1166).
+	m := s.Mandate()
+	if m != nil && len(cfg.Servers) > 0 {
+		s.startMCPBridgeAsyncLocked(parentCtx, cfg, m)
 	}
 }
 
-func (s *Court) startMCPBridgeAsyncLocked(parentCtx context.Context, cfg config.MCPConfig) {
+func (s *Court) startMCPBridgeAsyncLocked(parentCtx context.Context, cfg config.MCPConfig, m *config.Mandate) {
 	if parentCtx == nil || parentCtx.Err() != nil {
 		return
 	}
@@ -3120,8 +3145,22 @@ func (s *Court) startMCPBridgeAsyncLocked(parentCtx context.Context, cfg config.
 	if len(cfg.Servers) == 0 {
 		s.mcpMu.Lock()
 		s.mcpActiveConfig = config.MCPConfig{}
+		s.mcpActiveAuthority = ""
 		s.mcpMu.Unlock()
 		return
+	}
+
+	// The authority the dial happens under. The bridge's EnsureContainer
+	// creates the container from the bound mandate, so this fingerprints what
+	// the container is about to bake in; applyMCPMandate compares against it to
+	// re-dial when the Ruler's grant changes the container's mounts/env. It is
+	// taken from the mandate the caller decided on, not re-read from the Court:
+	// a concurrent re-bind publishes a newer mandate before it takes
+	// mcpLifecycleMu, so re-reading could stamp one grant on the bridge and
+	// another on the container.
+	authority := ""
+	if m != nil && m.Config != nil {
+		authority = runners.SandboxAuthority(&m.Config.Sandbox)
 	}
 
 	courtKey := s.CourtEdictKey()
@@ -3135,11 +3174,13 @@ func (s *Court) startMCPBridgeAsyncLocked(parentCtx context.Context, cfg config.
 		Proposer:          s.proposeMCPToolsWithRites,
 		OnRegistryChanged: s.refreshMinisterSessionTools,
 		ManagerFactory:    factory,
+		Runner:            s.runner,
 	})
 	if err != nil {
 		s.mcpMu.Lock()
 		s.mcpBridge = nil
 		s.mcpActiveConfig = cloneMCPConfig(cfg)
+		s.mcpActiveAuthority = authority
 		s.mcpErr = err
 		s.mcpMu.Unlock()
 		if s.logger != nil {
@@ -3157,6 +3198,7 @@ func (s *Court) startMCPBridgeAsyncLocked(parentCtx context.Context, cfg config.
 	}
 	s.mcpBridge = bridge
 	s.mcpActiveConfig = cloneMCPConfig(cfg)
+	s.mcpActiveAuthority = authority
 	s.mcpErr = nil
 	s.mcpBootCtx = bootCtx
 	s.mcpBootCancel = bootCancel
@@ -3212,6 +3254,7 @@ func (s *Court) stopMCPBridgeLocked(clearParent bool) error {
 		s.mcpBridge = nil
 	}
 	s.mcpActiveConfig = config.MCPConfig{}
+	s.mcpActiveAuthority = ""
 	s.mcpErr = nil
 	s.mcpMu.Unlock()
 

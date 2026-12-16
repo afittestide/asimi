@@ -155,9 +155,11 @@ func (s *Court) propagateMandate(m *config.Mandate) {
 	}
 	s.edictRunnersMu.Unlock()
 
-	// Align the stdio MCP bridge strictly with mandate-granted servers:
-	// RestrictiveMandate grants zero servers (fail closed), and ApplyMandate
-	// boots only servers explicitly granted via SeamMCPServer (edict 661).
+	// Align the stdio MCP bridge with the mandate just bound: nothing is dialed
+	// before a mandate exists (bind-then-boot), and once one does every
+	// configured server is dialed — MCP servers are not a seam and are not
+	// stripped, because their children run inside the sandbox the mandate
+	// governs (edict 1166).
 	s.applyMCPMandate(m)
 }
 
@@ -170,25 +172,16 @@ func (s *Court) projectSlug() string {
 }
 
 // recordRequestedConfigFromSession captures the sandbox section of the session
-// config as the requested set of grantable seams, preserving any requested MCP
-// server config recorded via SetMCPConfig so SessionSeams enumerates both
-// sandbox seams and SeamMCPServer entries.
+// config as the requested set of grantable seams. MCP server config is not
+// part of it: configured servers are not a seam (edict 1166).
 func (s *Court) recordRequestedConfigFromSession(sc *SessionConfig) {
 	if s == nil || sc == nil {
 		return
 	}
-	s.mcpMu.RLock()
-	mcpReq := cloneMCPConfig(s.mcpConfig)
-	s.mcpMu.RUnlock()
 
 	s.mandateMu.Lock()
 	req := &config.Config{}
 	req.Sandbox = sc.Sandbox
-	if len(mcpReq.Servers) > 0 {
-		req.MCP = mcpReq
-	} else if s.requestedConfig != nil {
-		req.MCP = cloneMCPConfig(s.requestedConfig.MCP)
-	}
 	s.requestedConfig = req
 	s.mandateMu.Unlock()
 }
