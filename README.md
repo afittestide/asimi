@@ -309,8 +309,18 @@ After first run the user's file is loaded with all the defaults.
   - JSON format: `{"access_token":"...", "refresh_token":"...", "expiry":"...", "provider":"anthropic"}`
   - Base64-encoded JSON (useful if copying from keychain)
 - **`ANTHROPIC_BASE_URL`** - Custom base URL for Anthropic API (e.g., for proxy or custom endpoint)
+- **`OPENAI_BASE_URL`** - Custom base URL for the OpenAI chat endpoint (host root; e.g., a proxy or self-hosted compatible endpoint)
+- **`GEMINI_BASE_URL`** - Custom base URL for the Gemini chat endpoint (host root); both the `googleai` and `gemini` provider keys resolve to it
+- **`OLLAMA_HOST`** - Address of the local Ollama daemon asimi probes for detection and model listing (default `http://localhost:11434`); this is not the chat endpoint
 - **`OPENAI_API_KEY`** - API key for OpenAI GPT models
 - **`GEMINI_API_KEY`** - API key for Google Gemini models
+
+Base URL notes:
+
+- A base URL is the **host root** — do not include `/v1`. Three normalizations apply automatically: a trailing slash, a trailing `/v1` (case-insensitive), and a missing `https://` scheme (which gets `https://` prepended).
+- Convention `<PROVIDER>_BASE_URL`: a non-standard provider key with `<PROVIDER>_BASE_URL` set is configured as a custom OpenAI-compatible provider, and you still choose `provider` and `model`.
+- `llm.base_url` in `asimi.conf` wins over `<PROVIDER>_BASE_URL` and its named equivalents. This does not apply to `OLLAMA_HOST`, which is not part of the chat-URL precedence chain.
+- Endpoints on a private network need `llm.allow_private_network = true`.
 
 **Vertex AI (Google Cloud) — via gcloud ADC:**
 - `GOOGLE_CLOUD_PROJECT` - GCP project ID (required for Vertex AI; falls back to `gcloud config get-value project`)

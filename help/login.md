@@ -60,6 +60,9 @@ You can also set API keys via environment variables instead of :login:
   OPENROUTER_API_KEY  - OpenRouter API key
   GOOGLE_CLOUD_PROJECT - GCP project ID for Vertex AI (gcloud ADC)
 
+For custom endpoints, see the base-URL rows (ANTHROPIC_BASE_URL, OPENAI_BASE_URL,
+GEMINI_BASE_URL, OLLAMA_HOST) in :help config.
+
 ## Logging Out
 
 Use :logout to clear stored credentials for the current provider:
