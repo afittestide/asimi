@@ -1409,6 +1409,50 @@ func TestConsentGateClearingAndCursorKeys(t *testing.T) {
 	}
 	assert.Equal(t, "consent-misc", prompt.ActiveAnsweringRequest(),
 		"the consent gate must still be armed")
+
+	// ctrl+n / ctrl+p still rotate between gates (§4: "unchanged") — and the
+	// rotation must not carry a pending choice across gates.
+	pair := NewPromptComponent(80, 10)
+	for _, id := range []string{"consent-one", "consent-two"} {
+		pair.HandleZhengmingPending(court.ZhengmingPendingMsg{
+			RequestID:  id,
+			MinisterID: "chancellor",
+			Kind:       storage.ZhengmingKindIntentApproval,
+			Questions: storage.ZhengmingQuestions{{
+				Text:    "Approve intent?",
+				Summary: "Approve intent?",
+				Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+			}},
+		})
+	}
+	_ = pair.View()
+	require.Equal(t, "consent-one", pair.ActiveAnsweringRequest())
+	_, cmd = pair.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	require.Nil(t, cmd)
+	require.Equal(t, "y", pair.answering.YesNoInput)
+	rotated, cmd := pair.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	require.Nil(t, cmd, "ctrl+n on a consent gate must rotate, not submit")
+	assert.Equal(t, "consent-two", rotated.ActiveAnsweringRequest(),
+		"ctrl+n must rotate to the next open gate")
+	// The newly shown gate is not answerable until drawn (R1), and it is a
+	// different gate, so it carries no pending choice of its own.
+	assert.Equal(t, "", rotated.answering.YesNoInput,
+		"gate two must not inherit gate one's pending choice")
+	rotated.View()
+	_, cmd = rotated.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Nil(t, cmd, "a bare Enter on the freshly drawn gate two must be refused")
+	back, cmd := rotated.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	require.Nil(t, cmd, "ctrl+p on a consent gate must rotate, not submit")
+	assert.Equal(t, "consent-one", back.ActiveAnsweringRequest(),
+		"ctrl+p must rotate back to the previous gate")
+	// Rotation preserves a gate's OWN pending choice (it belongs to that gate,
+	// not to the screen), and on return it must be legible in the caption so
+	// Enter cannot confirm a choice the Ruler cannot see.
+	back.View()
+	assert.Equal(t, "y", back.answering.YesNoInput,
+		"the gate's own pending choice survives rotation")
+	assert.Contains(t, flattenView(back.View()), "(y/n) y",
+		"the preserved pending choice must be visible in the caption on return")
 }
 
 // TestConsentUpperKeysAndEmptySummaryCaption covers the two consent affordances
@@ -1960,6 +2004,50 @@ func repeatLines(s string, n int) []string {
 		out[i] = s
 	}
 	return out
+}
+
+// TestConsentGateHeightMatchesRenderAcrossStatesAndGeometries walks the
+// consent gate across widths, screen heights, document lengths and the three
+// hint states (rest, refused bare Enter, pending choice) and asserts the
+// rendered content height always equals CalculateDesiredHeight. The hint block
+// is padded to its tallest state, so no state may grow or shrink the box.
+func TestConsentGateHeightMatchesRenderAcrossStatesAndGeometries(t *testing.T) {
+	for _, width := range []int{40, 60, 80, 100} {
+		for _, sh := range []int{20, 30, 40, 50} {
+			for _, qlen := range []int{3, 5, 8, 12} {
+				for _, state := range []int{0, 1, 2} { // rest, refused, pending-y
+					p := NewPromptComponent(width, 10)
+					p.SetScreenHeight(sh)
+					body := strings.Join(repeatLines("requirement line", qlen), "\n")
+					p.HandleZhengmingPending(court.ZhengmingPendingMsg{
+						RequestID:  "consent-scan",
+						MinisterID: "chancellor",
+						Kind:       storage.ZhengmingKindIntentApproval,
+						Questions: storage.ZhengmingQuestions{{
+							Text:    body,
+							Summary: "Approve intent for edict 7: short",
+							Options: []string{"Approve intent", "Cancel edict"},
+						}},
+					})
+					_ = p.View()
+					switch state {
+					case 1:
+						p, _ = p.Update(tea.KeyMsg{Type: tea.KeyEnter})
+					case 2:
+						p, _ = p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+					}
+					desired := p.CalculateDesiredHeight()
+					p.SetHeight(desired)
+					plain := stripANSI(p.View())
+					contentLines := strings.Count(plain, "\n") + 1 - 2 // minus borders
+					if contentLines != desired {
+						t.Errorf("w=%d sh=%d q=%d state=%d: contentLines %d != desired %d",
+							width, sh, qlen, state, contentLines, desired)
+					}
+				}
+			}
+		}
+	}
 }
 
 // TestEstablishAnsweringGeometryMatchesView pins the contract its own comment

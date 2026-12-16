@@ -296,7 +296,30 @@ func consentHint(a *AnsweringState, q *AnsweringQuestion, contentWidth int) stri
 	default:
 		hint = fmt.Sprintf("y = %s, n = %s — Enter confirms the chosen answer; Esc dismisses without answering", yes, no)
 	}
-	return wordwrap.String(hint, contentWidth)
+	// The hint block's height is priced at the tallest of the three states and
+	// the drawn hint is padded to it, so the block's line count is INDEPENDENT
+	// of the gate's state. A refused bare Enter swaps the default hint for the
+	// shorter refusal; without this the document budget would grow by a line
+	// and a document windowed at rest (with its tab copy written) would fit
+	// whole in the prompt — a duplicate (R5, e1146). Height, render and the
+	// GateShowsDocumentWhole probe all call this one function, so they agree by
+	// construction in every state.
+	worst := 0
+	for _, variant := range []string{
+		hint,
+		"This gate offers fewer than two answers — only Esc dismisses without answering",
+		"Choose y or n first, then Enter — Esc dismisses without answering",
+		fmt.Sprintf("y = %s, n = %s — Enter confirms the chosen answer; Esc dismisses without answering", yes, no),
+	} {
+		if n := countVisualLines(wordwrap.String(variant, contentWidth)); n > worst {
+			worst = n
+		}
+	}
+	wrapped := wordwrap.String(hint, contentWidth)
+	if lines := countVisualLines(wrapped); lines < worst {
+		wrapped += strings.Repeat("\n", worst-lines)
+	}
+	return wrapped
 }
 
 // answeringDocumentBudget returns the number of lines available to the

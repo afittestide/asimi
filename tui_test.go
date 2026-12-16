@@ -13161,6 +13161,51 @@ func TestZhengmingDialogRendersDocumentInFullExactlyOnce(t *testing.T) {
 			t.Fatal("the document's tail is rendered nowhere at rest")
 		}
 	})
+
+	// 4g. The same probe/render agreement must hold through the REFUSAL state.
+	//     The consent hint is wordwrapped and its length is state-dependent:
+	//     at rest it names y/n/Enter/Esc (2 lines at contentWidth 76), and
+	//     after a refused bare Enter it switches to the legible refusal (1
+	//     line). So a refused Enter GROWS the document budget by one line.
+	//     A document that was windowed (and whose tab copy was written) at
+	//     rest then fits whole in the prompt — and the tab copy still stands:
+	//     the document is rendered twice. The absence of a loss band is not
+	//     enough; the probe's verdict must match the render in every state the
+	//     gate draws (R5, e1146).
+	t.Run("a refused Enter must not turn a windowed document whole while its tab copy stands", func(t *testing.T) {
+		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
+			strings.Join(repeatLines("requirement line", 5), "\n") + "\n" + tail
+
+		model := newTestModel(t)
+		model.width = 80
+		model.height = 24 // MaxHeight 12: 2-line hint → budget 7, 1-line hint → 8
+		model.tabs.DismissWelcome()
+		model.addTab("e7", "ritual", "e7", nil)
+		model.tabs.SwitchToTarget("e7")
+
+		// Summary short enough to stay 1 line: the hint's 2→1 line swap is the
+		// only thing that changes.
+		presentZhengmingDialog(model, newGate(body))
+
+		inPrompt, inTab := render(model)
+		if inPrompt {
+			t.Fatalf("precondition failed: the document must be windowed at rest (inPrompt=%v inTab=%v)", inPrompt, inTab)
+		}
+
+		nm, _ := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter}) // bare Enter refused
+		updated := nm.(TUIModel)
+
+		inPrompt, inTab = render(&updated)
+		if inPrompt && inTab {
+			t.Fatal("the document is rendered twice after a refused bare Enter: " +
+				"the refusal hint (1 line) grew the document budget by a line, the prompt now " +
+				"shows the body whole, and the tab copy written at presentation still stands. " +
+				"The probe's verdict must agree with the render in the refusal state too")
+		}
+		if !inPrompt && !inTab {
+			t.Fatal("the document's tail is rendered nowhere after a refused bare Enter")
+		}
+	})
 }
 
 // TestZhengmingDialogKeepsEveryQuestionsBody is the multi-question half of R5's
