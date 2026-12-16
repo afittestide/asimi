@@ -120,7 +120,7 @@ Classifying → Planning → Forging → Judging → Reviewing → Sealed
                                               (or Cancelled)
 ```
 
-- `drafting` — Draft edict is reviewed by the Chancellor and then presented to the Ruler via a Zhengming approval gate (`request ruler intent approval`: Approve intent / Chat for revisions / Cancel edict) (`draft` → `intent-approved` via the `drafting` ritual; Earth rituals and Earth seals are guarded against `draft` edicts)
+- `drafting` — Draft edict is reviewed by the Chancellor and then presented to the Ruler via a YESNO consent gate (`request ruler intent approval`: `y`+Enter approves, `n`+Enter cancels the edict, `Esc` dismisses leaving the draft untouched; no Chat option — revisions come from the `$EDITOR` round-trip or from re-enacting `drafting` to raise a fresh gate) (`draft` → `intent-approved` via the `drafting` ritual; Earth rituals and Earth seals are guarded against `draft` edicts)
 - `planning` — War breaks down the work into Lings
 - `forging` — Forge implements the code changes
 - `judging` — Judge runs tests and validates changes

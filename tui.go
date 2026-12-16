@@ -1054,6 +1054,21 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	// Route a rendered consent gate's answer keys to the gate before any
+	// vi-mode handling. A consent gate is a YESNO question answered by y or n
+	// then Enter; in vi NORMAL mode the TUI would otherwise consume "enter"
+	// (submitting a chat prompt, or silently no-oping on an empty prompt) and
+	// swallow the confirming Enter, so y+Enter would never answer the gate.
+	// Deliver y, n and Enter to the prompt — the same early-return pattern as
+	// the esc guard above — without changing the vi mode. Scoped to a rendered
+	// consent gate: ordinary gates keep their existing vi behavior.
+	if m.prompt().RenderedConsentGate() &&
+		(keyStr == "enter" || keyStr == "y" || keyStr == "Y" || keyStr == "n" || keyStr == "N") {
+		var cmd tea.Cmd
+		*m.prompt(), cmd = m.prompt().Update(msg)
+		return m, cmd
+	}
+
 	// Handle escape key for vi mode transitions BEFORE other escape handling
 	// ESC in Insert mode -> Normal mode
 	if keyStr == "esc" && m.Mode == "insert" {
