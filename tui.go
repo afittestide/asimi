@@ -114,6 +114,14 @@ type TUIModel struct {
 	// Seal override confirmation state
 	pendingSealOverride *pendingSealOverride
 	pendingEdictCancel  *pendingEdictCancel
+	// pendingConsent is the RequestID of the intent-approval gate whose
+	// "Approve intent for edict N?" YESNO question is on the command line.
+	pendingConsent string
+	// pendingConsentQuestion is the exact question asked for pendingConsent. A
+	// response is the Ruler's answer to that gate only when it carries the same
+	// question: another YESNO taking over the command line, or handsoff's
+	// auto-answer (which names no question), must never approve an intent.
+	pendingConsentQuestion string
 	// Onboarding model selection confirmation state
 	pendingOnboarding bool
 	// pendingIsolatedHostApproval is set when the YESNO asks the Ruler to
@@ -374,6 +382,20 @@ func (m *TUIModel) enterYesNoOrAuto(question string, autoAnswer bool) tea.Cmd {
 		return func() tea.Msg { return yesNoResponseMsg{answer: autoAnswer} }
 	}
 	return m.commandLine.EnterYesNoMode(question)
+}
+
+// askConsent opens the command-line YESNO question of an intent-approval gate:
+// y approves the intent, n cancels the edict, Esc dismisses it. It calls
+// EnterYesNoMode directly, never enterYesNoOrAuto: handsoff mode must not be
+// able to grant a Ruler consent. It does nothing for any other gate, and while
+// another YESNO question is up (the dialog's Enter asks again afterwards).
+func (m *TUIModel) askConsent(msg court.ZhengmingPendingMsg) tea.Cmd {
+	if !msg.Kind.IsRulerConsent() || m.commandLine == nil || m.commandLine.IsInYesNoMode() {
+		return nil
+	}
+	m.pendingConsent = msg.RequestID
+	m.pendingConsentQuestion = fmt.Sprintf("Approve intent for edict %s?", storage.EdictIDLabel(msg.EdictKey.ID))
+	return m.commandLine.EnterYesNoMode(m.pendingConsentQuestion)
 }
 
 // NewTUIModel creates a new TUI model
@@ -1049,21 +1071,6 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// pressing esc would merely toggle vi mode while the gate stayed armed
 	// (e1138). While a gate is on screen, esc belongs to the gate.
 	if keyStr == "esc" && m.prompt().ActiveAnsweringRequest() != "" {
-		var cmd tea.Cmd
-		*m.prompt(), cmd = m.prompt().Update(msg)
-		return m, cmd
-	}
-
-	// Route a rendered consent gate's answer keys to the gate before any
-	// vi-mode handling. A consent gate is a YESNO question answered by y or n
-	// then Enter; in vi NORMAL mode the TUI would otherwise consume "enter"
-	// (submitting a chat prompt, or silently no-oping on an empty prompt) and
-	// swallow the confirming Enter, so y+Enter would never answer the gate.
-	// Deliver y, n and Enter to the prompt — the same early-return pattern as
-	// the esc guard above — without changing the vi mode. Scoped to a rendered
-	// consent gate: ordinary gates keep their existing vi behavior.
-	if m.prompt().RenderedConsentGate() &&
-		(keyStr == "enter" || keyStr == "y" || keyStr == "Y" || keyStr == "n" || keyStr == "N") {
 		var cmd tea.Cmd
 		*m.prompt(), cmd = m.prompt().Update(msg)
 		return m, cmd
@@ -3435,12 +3442,20 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// here (client side, visible by default) and, for daemon-delivered
 		// gates, on the row by the Court's delivery path.
 		presentZhengmingDialog(&m, msg)
+		askCmd := m.askConsent(msg)
 		slog.Info("zhengming gate presented to Ruler",
 			"request_id", msg.RequestID, "kind", string(msg.Kind), "minister_id", msg.MinisterID)
 		if n := m.prompt().PendingAnsweringCount(); n > 0 && m.commandLine != nil {
 			m.commandLine.AddToast(
 				fmt.Sprintf("%d more Ruler request(s) awaiting an answer (ctrl+n/ctrl+p to switch, :gates to list)", n),
 				"info", 5*time.Second)
+		}
+		return m, askCmd
+
+	case AnsweringAskMsg:
+		// Enter in an intent-approval dialog: ask the question again.
+		if gate, ok := m.presentedGates[msg.RequestID]; ok {
+			return m, m.askConsent(gate)
 		}
 		return m, nil
 
@@ -3632,6 +3647,33 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.enterYesNoOrAuto(onboardingPromptText(state), false)
 
 	case yesNoResponseMsg:
+		// The answer to an intent-approval gate's question. Only y and n answer
+		// it; Esc/ctrl+c dismiss it like esc in the dialog (the draft stays
+		// untouched), so they are never read as "n" and never cancel the edict.
+		if m.pendingConsent != "" && msg.question == m.pendingConsentQuestion {
+			requestID := m.pendingConsent
+			m.pendingConsent, m.pendingConsentQuestion = "", ""
+			if msg.dismissed {
+				// Dismiss only a gate that is still open: one answered or
+				// retired elsewhere (the :gates view) must not get a second answer.
+				for _, open := range m.prompt().OpenAnsweringRequests() {
+					if open == requestID {
+						return m.Update(AnsweringCancelMsg{RequestID: requestID})
+					}
+				}
+				return m, nil
+			}
+			answer := tools.AnswerCancelEdict
+			if msg.answer {
+				answer = tools.AnswerApproveIntent
+			}
+			cmd, ok := m.prompt().AnswerAskedGate(requestID, answer)
+			if !ok {
+				m.commandLine.AddToast("That approval is no longer waiting", "info", 3*time.Second)
+			}
+			return m, cmd
+		}
+
 		// Check if this is a response to the onboarding model selection prompt
 		if m.pendingOnboarding {
 			m.pendingOnboarding = false
@@ -5330,7 +5372,7 @@ func (m *TUIModel) reconcilePresentedGates() {
 // for a native dialog.
 func deliverGateDialog(m *TUIModel, msg court.ZhengmingPendingMsg) tea.Cmd {
 	presentZhengmingDialog(m, msg)
-	return nil
+	return m.askConsent(msg)
 }
 
 // resumeGateSession is the Ruler's amendment (2026-11-17, reworded e1087):

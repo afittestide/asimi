@@ -12505,17 +12505,6 @@ func TestGateClassSurvivesOptionReordering(t *testing.T) {
 	require.NotNil(t, updated.prompt().answering)
 	assert.True(t, updated.prompt().answering.Consent,
 		"a reordered intent gate must still be a consent gate")
-
-	// The YESNO mapping is bound to the KIND: y+Enter still approves on the
-	// reordered gate, n+Enter cancels — option position is never consulted.
-	_ = updated.prompt().View()
-	updated.prompt().Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-	_, cmd := updated.prompt().Update(tea.KeyMsg{Type: tea.KeyEnter})
-	require.NotNil(t, cmd, "y+Enter must approve on a reordered intent gate")
-	msg, ok := cmd().(AnsweredMsg)
-	require.True(t, ok)
-	assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers,
-		"approve must ride on y regardless of option order")
 }
 
 // TestEscCancelsRenderedGateInTUI is the acceptance test for BLOCKING 3
@@ -12553,203 +12542,6 @@ func TestEscCancelsRenderedGateInTUI(t *testing.T) {
 
 	// And the mode must not have been flipped to vi-normal by the esc.
 	assert.NotEqual(t, "normal", updated.Mode, "esc must not merely toggle vi mode while a gate is armed")
-}
-
-// TestConsentGateKeysDeliveredInViNormalMode is the acceptance test for §4's vi
-// guard: with Mode = "normal" and a rendered consent gate, y and n choose and
-// Enter confirms — the confirming Enter must never be swallowed by
-// handleViNormalMode (which would submit a chat prompt or silently no-op), and
-// neither key changes the vi mode.
-func TestConsentGateKeysDeliveredInViNormalMode(t *testing.T) {
-	newModelWithConsent := func(t *testing.T, options []string) *TUIModel {
-		t.Helper()
-		model := newTestModel(t)
-		model.tabs.DismissWelcome()
-		model.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
-			RequestID:  "vi-consent-gate",
-			MinisterID: "chancellor",
-			Kind:       storage.ZhengmingKindIntentApproval,
-			Questions: storage.ZhengmingQuestions{{
-				Text:    "Approve intent?",
-				Summary: "Approve intent?",
-				Options: options,
-			}},
-		})
-		_ = model.prompt().View() // render so it is answerable
-		model.Mode = "normal"
-		return model
-	}
-
-	t.Run("y+Enter approves in normal mode", func(t *testing.T) {
-		model := newModelWithConsent(t, []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict})
-		nm, cmd := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-		updated := nm.(TUIModel)
-		require.Nil(t, cmd, "y must not submit anything")
-		assert.Equal(t, "normal", updated.Mode, "y must not change the vi mode")
-		assert.Equal(t, "vi-consent-gate", updated.prompt().ActiveAnsweringRequest(),
-			"y must not dismiss the gate")
-		nm, cmd = updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter})
-		updated = nm.(TUIModel)
-		require.NotNil(t, cmd, "Enter must reach the gate in vi normal mode")
-		msg, ok := cmd().(AnsweredMsg)
-		require.True(t, ok, "Enter must yield an AnsweredMsg, not a chat submit")
-		assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
-		assert.Equal(t, "normal", updated.Mode, "Enter must not change the vi mode")
-	})
-
-	t.Run("n+Enter cancels the edict in normal mode", func(t *testing.T) {
-		model := newModelWithConsent(t, []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict})
-		nm, _ := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
-		nm, cmd := nm.(TUIModel).handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter})
-		updated := nm.(TUIModel)
-		require.NotNil(t, cmd)
-		msg, ok := cmd().(AnsweredMsg)
-		require.True(t, ok)
-		assert.Equal(t, []string{tools.AnswerCancelEdict}, msg.Answers)
-		assert.Equal(t, "normal", updated.Mode)
-	})
-
-	t.Run("uppercase Y and N map the same in normal mode", func(t *testing.T) {
-		model := newModelWithConsent(t, []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict})
-		nm, cmd := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Y'}})
-		updated := nm.(TUIModel)
-		require.Nil(t, cmd, "Y must not submit anything")
-		assert.Equal(t, "normal", updated.Mode, "Y must not change the vi mode")
-		nm, cmd = updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter})
-		updated = nm.(TUIModel)
-		require.NotNil(t, cmd, "Y+Enter must reach the gate in vi normal mode")
-		msg, ok := cmd().(AnsweredMsg)
-		require.True(t, ok)
-		assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
-		assert.Equal(t, "normal", updated.Mode)
-
-		model = newModelWithConsent(t, []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict})
-		nm, _ = model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'N'}})
-		nm, cmd = nm.(TUIModel).handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter})
-		updated = nm.(TUIModel)
-		require.NotNil(t, cmd)
-		msg, ok = cmd().(AnsweredMsg)
-		require.True(t, ok)
-		assert.Equal(t, []string{tools.AnswerCancelEdict}, msg.Answers)
-		assert.Equal(t, "normal", updated.Mode)
-	})
-
-	t.Run("an unrendered consent gate is not answered by the guard in normal mode", func(t *testing.T) {
-		model := newTestModel(t)
-		model.tabs.DismissWelcome()
-		model.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
-			RequestID:  "vi-unrendered-gate",
-			MinisterID: "chancellor",
-			Kind:       storage.ZhengmingKindIntentApproval,
-			Questions: storage.ZhengmingQuestions{{
-				Text:    "Approve intent?",
-				Summary: "Approve intent?",
-				Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
-			}},
-		})
-		// deliberately NO View(): the gate is armed but not drawn (R1).
-		model.Mode = "normal"
-		assert.False(t, model.prompt().RenderedConsentGate(),
-			"the guard must read the rendered latch, not just Consent")
-
-		nm, cmd := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-		updated := nm.(TUIModel)
-		assert.Nil(t, cmd, "y must not submit anything on an unrendered gate")
-		nm, cmd = updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter})
-		updated = nm.(TUIModel)
-		assert.Nil(t, cmd, "Enter must not answer an unrendered consent gate")
-		assert.Equal(t, "vi-unrendered-gate", updated.prompt().ActiveAnsweringRequest(),
-			"the unrendered gate must stay armed and unanswered")
-	})
-
-	t.Run("a locally-built NotARequest menu is not consent-class in normal mode", func(t *testing.T) {
-		model := newTestModel(t)
-		model.tabs.DismissWelcome()
-		model.court = &mockCourtClient{}
-		showEdictActionMenu(model, 42)
-		require.NotNil(t, model.prompt().answering)
-		_ = model.prompt().View()
-		model.Mode = "normal"
-		assert.False(t, model.prompt().RenderedConsentGate(),
-			"an edict action menu has no Consent bit and must never be consent-class")
-
-		nm, cmd := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-		updated := nm.(TUIModel)
-		assert.Nil(t, cmd, "y must not answer the edict action menu")
-		nm, cmd = updated.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter})
-		updated = nm.(TUIModel)
-		assert.Nil(t, cmd, "a bare Enter on the edict menu must not answer it")
-		require.NotNil(t, updated.prompt().answering,
-			"the menu must remain open (it keeps its ordinary, option-row behavior)")
-		assert.Equal(t, "edict-42", updated.prompt().answering.RequestID,
-			"the menu must remain the edict action menu")
-	})
-
-	t.Run("bare Enter in normal mode is refused, not a chat submit", func(t *testing.T) {
-		model := newModelWithConsent(t, []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict})
-		nm, cmd := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter})
-		updated := nm.(TUIModel)
-		assert.Nil(t, cmd, "a bare Enter on a consent gate must neither submit nor no-op a chat prompt")
-		assert.Equal(t, "vi-consent-gate", updated.prompt().ActiveAnsweringRequest(),
-			"the gate must remain armed")
-		assert.Contains(t, flattenView(updated.prompt().View()), "Choose y or n first",
-			"the refusal must be legible")
-		assert.Equal(t, "normal", updated.Mode)
-	})
-
-	t.Run("ordinary gate vi behavior is untouched", func(t *testing.T) {
-		model := newTestModel(t)
-		model.tabs.DismissWelcome()
-		model.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
-			RequestID:  "ordinary-vi-gate",
-			MinisterID: "secretary",
-			Kind:       storage.ZhengmingKindClarification,
-			Questions: storage.ZhengmingQuestions{{
-				Text:    "Proceed?",
-				Summary: "Proceed?",
-				Options: []string{"Yes", "No"},
-			}},
-		})
-		_ = model.prompt().View()
-		model.Mode = "normal"
-
-		// On an ordinary gate the guard does not apply: y is never routed to
-		// the gate as a YESNO choice, so the ordinary gate is not answered by
-		// y+Enter (in normal mode Enter is vi's own path, not the gate's).
-		nm, cmd := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-		updated := nm.(TUIModel)
-		assert.Equal(t, "normal", updated.Mode, "an ordinary gate must keep its vi behavior")
-		assert.Nil(t, cmd, "y must not answer an ordinary gate")
-		assert.Equal(t, "ordinary-vi-gate", updated.prompt().ActiveAnsweringRequest(),
-			"the ordinary gate must remain armed")
-	})
-}
-
-// TestCtrlCOnRenderedConsentGateReachesHandleCtrlC pins §5: ctrl+c while a
-// gate is on screen is unchanged — it reaches handleCtrlC and does not dismiss
-// or answer the gate.
-func TestCtrlCOnRenderedConsentGateReachesHandleCtrlC(t *testing.T) {
-	model := newTestModel(t)
-	model.tabs.DismissWelcome()
-	model.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
-		RequestID:  "ctrlc-gate",
-		MinisterID: "chancellor",
-		Kind:       storage.ZhengmingKindIntentApproval,
-		Questions: storage.ZhengmingQuestions{{
-			Text:    "Approve intent?",
-			Summary: "Approve intent?",
-			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
-		}},
-	})
-	_ = model.prompt().View()
-
-	before := model.ctrlCLastPress
-	nm, _ := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyCtrlC})
-	updated := nm.(TUIModel)
-	assert.False(t, updated.ctrlCLastPress.IsZero(), "ctrl+c must reach handleCtrlC")
-	assert.NotEqual(t, before, updated.ctrlCLastPress, "ctrl+c must be recorded by handleCtrlC")
-	assert.Equal(t, "ctrlc-gate", updated.prompt().ActiveAnsweringRequest(),
-		"ctrl+c must not dismiss the gate")
 }
 
 // TestZhengmingDialogRendersDocumentInFullExactlyOnce is the end-to-end half of
@@ -13074,138 +12866,6 @@ func TestZhengmingDialogRendersDocumentInFullExactlyOnce(t *testing.T) {
 				"establishAnsweringGeometry must sync geometry unconditionally, as View() does every frame")
 		}
 	})
-
-	// 4e. The pending choice of a consent gate is priced into the caption
-	//     (consentCaption carries "(y/n) <pending>"), so typing y or n can GROW
-	//     the caption by a wrapped line and turn a document that fitted whole at
-	//     rest into a windowed one. The tab-copy decision was already made at
-	//     presentation time (the probe, with an empty pending choice, said
-	//     whole and suppressed the tab copy), and the new key is delivered to
-	//     the prompt directly (tui.go handleKeyMsg), NOT through a re-size or a
-	//     tab switch — so nothing reconciles and the tail is rendered nowhere
-	//     while the prompt promises it in the tab. A gate's answer gesture must
-	//     never cost the Ruler a line of the document they are answering about
-	//     (R5, e1146).
-	t.Run("typing a pending choice must not window a document that fitted whole", func(t *testing.T) {
-		// A Summary long enough that "(y/n) " + pending choice ("y") wraps one
-		// extra line at contentWidth 76.
-		longSummary := strings.Repeat("s", 69)
-		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
-			strings.Join(repeatLines("requirement line", 4), "\n") + "\n" + tail
-
-		model := newTestModel(t)
-		model.width = 80
-		model.height = 24 // MaxHeight 12: the caption growth is decisive
-		model.tabs.DismissWelcome()
-		model.addTab("e7", "ritual", "e7", nil)
-		model.tabs.SwitchToTarget("e7")
-
-		gate := newGate(body)
-		gate.Questions[0].Summary = longSummary
-		presentZhengmingDialog(model, gate)
-
-		inPrompt, inTab := render(model)
-		if !inPrompt && !inTab {
-			t.Fatalf("precondition failed: the body must be shown at rest (inPrompt=%v inTab=%v)", inPrompt, inTab)
-		}
-
-		// The Ruler makes the first half of the consent gesture: y.
-		nm, _ := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-		updated := nm.(TUIModel)
-
-		inPrompt, inTab = render(&updated)
-		if !inPrompt && !inTab {
-			t.Fatal("the document's tail is rendered nowhere after pressing y on the consent gate: " +
-				"the pending choice grew the caption by a line, the dialog windowed the body, " +
-				"and the tab copy suppressed at presentation was never written. " +
-				"The probe's verdict must hold for the render with a pending choice too, " +
-				"or the decision must be reconciled on the key that changed it")
-		}
-	})
-
-	// 4f. The worst-case pricing that answers 4e must not buy "no loss" with
-	//     the opposite error: a probe that says WINDOWED for a render that
-	//     still shows the document whole at rest. GateShowsDocumentWhole now
-	//     prices the caption with a hypothetical pending "y" (2 lines), while
-	//     the render at rest has no pending choice (1 line). A document whose
-	//     body fits the 1-line caption but not the 2-line one sits in a band
-	//     where the probe writes the tab copy AND the prompt renders the body
-	//     whole — the document is rendered twice, which is the duplication R5's
-	//     "rendered in full exactly once" forbids. The verdict and the render
-	//     must agree at rest as well as mid-gesture (R5, e1146).
-	t.Run("worst-case caption pricing must not duplicate the document at rest", func(t *testing.T) {
-		longSummary := strings.Repeat("s", 69) // caption: 1 line empty, 2 lines with "y"
-		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
-			strings.Join(repeatLines("requirement line", 4), "\n") + "\n" + tail
-
-		model := newTestModel(t)
-		model.width = 80
-		model.height = 24 // MaxHeight 12: the caption's 1→2 line growth is decisive
-		model.tabs.DismissWelcome()
-		model.addTab("e7", "ritual", "e7", nil)
-		model.tabs.SwitchToTarget("e7")
-
-		gate := newGate(body)
-		gate.Questions[0].Summary = longSummary
-		presentZhengmingDialog(model, gate)
-
-		inPrompt, inTab := render(model)
-		if inPrompt && inTab {
-			t.Fatal("the document is rendered twice at rest: the probe priced the caption " +
-				"with a hypothetical pending 'y' (2 lines), said WINDOWED, and wrote the tab copy — " +
-				"while the render, with no pending choice, still shows the body whole (1-line caption). " +
-				"A probe that disagrees with the render in either direction breaks R5's " +
-				"\"rendered in full exactly once\"")
-		}
-		if !inPrompt && !inTab {
-			t.Fatal("the document's tail is rendered nowhere at rest")
-		}
-	})
-
-	// 4g. The same probe/render agreement must hold through the REFUSAL state.
-	//     The consent hint is wordwrapped and its length is state-dependent:
-	//     at rest it names y/n/Enter/Esc (2 lines at contentWidth 76), and
-	//     after a refused bare Enter it switches to the legible refusal (1
-	//     line). So a refused Enter GROWS the document budget by one line.
-	//     A document that was windowed (and whose tab copy was written) at
-	//     rest then fits whole in the prompt — and the tab copy still stands:
-	//     the document is rendered twice. The absence of a loss band is not
-	//     enough; the probe's verdict must match the render in every state the
-	//     gate draws (R5, e1146).
-	t.Run("a refused Enter must not turn a windowed document whole while its tab copy stands", func(t *testing.T) {
-		body := "📜 Edict 7 intent ready for Ruler approval\n\n" +
-			strings.Join(repeatLines("requirement line", 5), "\n") + "\n" + tail
-
-		model := newTestModel(t)
-		model.width = 80
-		model.height = 24 // MaxHeight 12: 2-line hint → budget 7, 1-line hint → 8
-		model.tabs.DismissWelcome()
-		model.addTab("e7", "ritual", "e7", nil)
-		model.tabs.SwitchToTarget("e7")
-
-		// Summary short enough to stay 1 line: the hint's 2→1 line swap is the
-		// only thing that changes.
-		presentZhengmingDialog(model, newGate(body))
-
-		inPrompt, inTab := render(model)
-		if inPrompt {
-			t.Fatalf("precondition failed: the document must be windowed at rest (inPrompt=%v inTab=%v)", inPrompt, inTab)
-		}
-
-		nm, _ := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter}) // bare Enter refused
-		updated := nm.(TUIModel)
-
-		inPrompt, inTab = render(&updated)
-		if inPrompt && inTab {
-			t.Fatal("the document is rendered twice after a refused bare Enter: " +
-				"the refusal hint (1 line) grew the document budget by a line, the prompt now " +
-				"shows the body whole, and the tab copy written at presentation still stands. " +
-				"The probe's verdict must agree with the render in the refusal state too")
-		}
-		if !inPrompt && !inTab {
-			t.Fatal("the document's tail is rendered nowhere after a refused bare Enter")
-		}
-	})
 }
 
 // TestZhengmingDialogKeepsEveryQuestionsBody is the multi-question half of R5's
@@ -13305,4 +12965,190 @@ func TestCommandProgressEmptyChannelRendersInActiveTab(t *testing.T) {
 
 	assert.Contains(t, model.tabs.Content().Chat.Viewport.View(), "12",
 		"`:!` progress (empty channel) must render in the active tab")
+}
+
+// consentTestModel presents an intent-approval gate for edict 7 on its ritual
+// tab and returns the model, with the gate rendered so it is answerable.
+func consentTestModel(t *testing.T, handsoff bool) (TUIModel, *mockCourtClient) {
+	t.Helper()
+	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
+	model.handsoff = handsoff
+	model.tabs.DismissWelcome()
+	model.tabs.Add("Ritual:e7", "ritual", "e7")
+	model.tabs.SwitchToTabType("ritual")
+	newModel, _ := model.handleCustomMessages(court.ZhengmingPendingMsg{
+		RequestID:  "consent-gate",
+		ChannelID:  "e7",
+		MinisterID: "secretary",
+		EdictKey:   storage.EdictKey{ID: 7},
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "# Intent\nthe document",
+			Summary: "Approve intent for edict 7",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	updated, ok := newModel.(TUIModel)
+	require.True(t, ok)
+	_ = updated.prompt().View()
+	return updated, mock
+}
+
+// drainCmd runs cmd and every command batched inside it.
+func drainCmd(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		var out []tea.Msg
+		for _, c := range batch {
+			out = append(out, drainCmd(c)...)
+		}
+		return out
+	}
+	return []tea.Msg{msg}
+}
+
+// typeKeys feeds keys to the model one by one and returns every message the
+// resulting commands produce, with the updated model.
+func typeKeys(m TUIModel, keys ...tea.KeyMsg) (TUIModel, []tea.Msg) {
+	var all []tea.Msg
+	for _, k := range keys {
+		next, cmd := m.Update(k)
+		m = next.(TUIModel)
+		all = append(all, drainCmd(cmd)...)
+	}
+	return m, all
+}
+
+func runeKey(r string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(r)} }
+
+// deliver feeds a message to the model and returns the messages its commands
+// produce.
+func deliver(m TUIModel, msg tea.Msg) (TUIModel, []tea.Msg) {
+	next, cmd := m.Update(msg)
+	return next.(TUIModel), drainCmd(cmd)
+}
+
+func findAnswered(msgs []tea.Msg) (AnsweredMsg, bool) {
+	for _, msg := range msgs {
+		if a, ok := msg.(AnsweredMsg); ok {
+			return a, true
+		}
+	}
+	return AnsweredMsg{}, false
+}
+
+func findYesNo(msgs []tea.Msg) (yesNoResponseMsg, bool) {
+	for _, msg := range msgs {
+		if r, ok := msg.(yesNoResponseMsg); ok {
+			return r, true
+		}
+	}
+	return yesNoResponseMsg{}, false
+}
+
+// TestIntentGateIsAskedOnTheCommandLine: an intent-approval gate asks
+// "Approve intent for edict N?" through the existing command-line YESNO; y then
+// Enter approves, n then Enter cancels the edict.
+func TestIntentGateIsAskedOnTheCommandLine(t *testing.T) {
+	for _, tc := range []struct{ key, want string }{
+		{"y", tools.AnswerApproveIntent},
+		{"n", tools.AnswerCancelEdict},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			model, _ := consentTestModel(t, false)
+			require.True(t, model.commandLine.IsInYesNoMode())
+			assert.Contains(t, stripANSI(model.commandLine.View()), "Approve intent for edict 7?")
+
+			model, msgs := typeKeys(model, runeKey(tc.key), tea.KeyMsg{Type: tea.KeyEnter})
+			resp, ok := findYesNo(msgs)
+			require.True(t, ok, "y/n then Enter must produce a YESNO response")
+			_, msgs = deliver(model, resp)
+			answered, ok := findAnswered(msgs)
+			require.True(t, ok, "the response must answer the gate")
+			assert.Equal(t, "consent-gate", answered.RequestID)
+			assert.Equal(t, []string{tc.want}, answered.Answers)
+		})
+	}
+}
+
+// TestIntentGateBareEnterAnswersNothing (R2): Enter without a y or n answers
+// nothing and leaves the question open.
+func TestIntentGateBareEnterAnswersNothing(t *testing.T) {
+	model, _ := consentTestModel(t, false)
+	model, msgs := typeKeys(model, tea.KeyMsg{Type: tea.KeyEnter})
+	_, answered := findYesNo(msgs)
+	assert.False(t, answered)
+	assert.True(t, model.commandLine.IsInYesNoMode(), "the question stays open")
+}
+
+// TestIntentGateEscDismissesAndNeverCancelsTheEdict: Esc leaves the draft
+// untouched (the gate is answered with Chat, as esc in the dialog does); it is
+// never read as the "n" that cancels the edict.
+func TestIntentGateEscDismissesAndNeverCancelsTheEdict(t *testing.T) {
+	for _, key := range []tea.KeyMsg{{Type: tea.KeyEsc}, {Type: tea.KeyCtrlC}} {
+		model, mock := consentTestModel(t, false)
+		model, msgs := typeKeys(model, key)
+		resp, ok := findYesNo(msgs)
+		require.True(t, ok)
+		assert.True(t, resp.dismissed)
+		_, _ = deliver(model, resp)
+		assert.Eventually(t, func() bool { return len(mock.getZhengmingResponses()) == 1 },
+			time.Second, 10*time.Millisecond)
+		for _, r := range mock.getZhengmingResponses() {
+			assert.NotEqual(t, tools.AnswerCancelEdict, r.answer, "dismissing must not cancel the edict")
+			assert.NotEqual(t, tools.AnswerApproveIntent, r.answer)
+		}
+	}
+}
+
+// TestHandsoffNeverGrantsConsent: handsoff auto-answers ordinary YESNO prompts
+// but must never approve an intent. The question is still asked, and an
+// auto-answer (which names no question) does not answer the gate.
+func TestHandsoffNeverGrantsConsent(t *testing.T) {
+	model, _ := consentTestModel(t, true)
+	require.True(t, model.commandLine.IsInYesNoMode(), "handsoff still asks the Ruler")
+	_, msgs := deliver(model, yesNoResponseMsg{answer: true})
+	_, answered := findAnswered(msgs)
+	assert.False(t, answered, "an auto-answer must not approve the intent")
+}
+
+// TestForeignYesNoDoesNotAnswerTheGate: another YESNO question's answer must not
+// reach a pending intent gate.
+func TestForeignYesNoDoesNotAnswerTheGate(t *testing.T) {
+	model, _ := consentTestModel(t, false)
+	_, msgs := deliver(model, yesNoResponseMsg{answer: true, question: "Allow `ls` to run?"})
+	_, answered := findAnswered(msgs)
+	assert.False(t, answered)
+	assert.Equal(t, "consent-gate", model.pendingConsent, "the gate's question is still pending")
+}
+
+// TestIntentGateWaitsForABusyCommandLineThenAsksAgain: an intent gate never
+// replaces another YESNO question; Enter in its dialog asks again afterwards.
+func TestIntentGateWaitsForABusyCommandLineThenAsksAgain(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{}
+	model.tabs.DismissWelcome()
+	model.tabs.Add("Ritual:e7", "ritual", "e7")
+	model.tabs.SwitchToTabType("ritual")
+	model.commandLine.EnterYesNoMode("Allow `ls` to run?")
+
+	gate := court.ZhengmingPendingMsg{
+		RequestID: "late-gate", ChannelID: "e7", MinisterID: "secretary",
+		EdictKey: storage.EdictKey{ID: 7}, Kind: storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{Text: "doc", Summary: "s", Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}}},
+	}
+	newModel, _ := model.handleCustomMessages(gate)
+	updated := newModel.(TUIModel)
+	assert.Contains(t, stripANSI(updated.commandLine.View()), "Allow `ls` to run?", "the busy question stays")
+	assert.Empty(t, updated.pendingConsent)
+
+	updated.commandLine.ExitYesNoMode()
+	updated, _ = deliver(updated, AnsweringAskMsg{RequestID: "late-gate"})
+	assert.True(t, updated.commandLine.IsInYesNoMode())
+	assert.Contains(t, stripANSI(updated.commandLine.View()), "Approve intent for edict 7?")
 }

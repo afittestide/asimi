@@ -113,9 +113,8 @@ half-heard.
 A gate is a question the Court cannot proceed without. Its class comes from its
 declared `kind` — never from an option's position, never from the question's
 wording. A consent gate cannot be answered by a keystroke the Ruler could press
-by accident: it is answered by an explicit two-step choice (y or n, then Enter),
-not by a modifier combo. And a prompt the Court retired (dismissed) must never
-be rendered as the Ruler having spoken — dismissal is not an answer.
+by accident. And a prompt the Court retired (dismissed) must never be rendered
+as the Ruler having spoken.
 
 ### 1.8 Power passes only through the mandate
 
@@ -182,9 +181,8 @@ Each obligation cites the principle it serves.
    mint distinct names for client-born ones. (§1.3)
 5. Track liveness per stream, not per channel: a channel is done only when
    every stream on it is done. (§1.5)
-6. Present every gate to the Ruler; answer a consent gate by an explicit y/n
-   choice confirmed by Enter; render a Court-side dismissal as exactly that.
-   (§1.7)
+6. Present every gate to the Ruler; answer consent only by a deliberate,
+   distinct gesture; render a Court-side dismissal as exactly that. (§1.7)
 7. Serve the Court's own requests (command approval, editor round-trip), or let
    them fail cleanly — the wire is symmetric. (§1.1, §4.8)
 8. On connection loss, determine *drop* versus *restart* before resending
@@ -372,36 +370,21 @@ Gates are the Ruler's sovereignty made operational. Four rules are normative.
 
 1. **Class comes from `kind`.** Never from option index, never from wording. A
    `.kind`-blind client once turned a bare Enter into a Ruler seal (e1138).
-2. **Consent is an explicit YESNO answer: y or n, then Enter.** A consent-class
-   gate — the `Consent` bit of a Court gate: `kind.IsRulerConsent()` or the
-   kind unspecified (fail closed); never an empty `Kind` on a locally-built
-   state — is answered by an explicit `y` or `n` choice confirmed by `Enter`.
-   A bare Enter MUST be refused, and the refusal MUST be legible ("choose y or
-   n first, then Enter — esc dismisses without answering"). The pending choice
-   MUST be visible before Enter is pressed, so what Enter will confirm is
-   legible at all times. The answer keys MUST reach the gate in vi normal mode
-   too: `Enter`, `y` and `n` are delivered to the gate before vi handling,
-   exactly as `esc` already is. `Esc` is a dismissal, not an answer (rule 4).
-   No new key combinations: `y`, `n`, `Enter`, `Esc` (and clearing the pending
-   choice with backspace/ctrl+h) are all existing keys. The former `ctrl+y`
-   rule is retired; `ctrl+y` answers nothing on a consent gate. The mapping is
-   bound to `kind`, never to option position: `y` approves the intent and `n`
-   cancels the edict for an intent-approval gate; for a gate of unspecified
-   kind, `y` commits its own `Options[0]` and `n` its own `Options[1]`.
-3. **"Chat" remains on ordinary gates; a consent gate has no in-prompt ask
-   path.** The TUI appends a *Chat* option to every ordinary (non-consent)
-   question at render time; it is not on the wire. Choosing it arms the next
+2. **Consent requires a deliberate answer.** An intent-approval gate is a
+   YESNO question: the TUI shows the document and asks "Approve intent for
+   edict N?" on the command line. `y` then Enter approves, `n` then Enter
+   cancels the edict, and Esc dismisses the question without answering. A bare
+   Enter MUST NOT answer it, and handsoff mode MUST NOT answer it. Any client
+   may choose another deliberate gesture; Enter alone is not one. A gate whose
+   `kind` is unspecified is not known to be binary: it keeps all its options and
+   is confirmed with ctrl+y, never a bare Enter.
+3. **"Chat" is a client-side option.** The TUI appends a *Chat* option to every
+   question at render time, except an intent-approval gate, which is a YESNO
+   question; it is not on the wire. Choosing it arms the next
    typed prompt as that gate's answer — the Ruler's question reaches the
    minister without answering. A client that does not reproduce this is still
    conforming, but it removes the Ruler's only way to ask what a gate means
-   before deciding. A consent gate carries **no** in-prompt ask path — no
-   *Chat* option — because it is answered by the two-key YESNO affordance (rule
-   2, no new key combinations). The revision route for an intent is therefore
-   (a) the `$EDITOR` round-trip that precedes any gate (a saved edit is
-   persisted verbatim and the loop returns to drafting/reviewing before a
-   second gate is raised), and (b) asking the Court to re-enact the `drafting`
-   ritual for the draft, which raises a fresh consent gate. A bare
-   `replace_edict` rewrites the intent and raises **no** gate.
+   before deciding.
 4. **Dismissal is not an answer.** Dismissing records that the *Court* retired
    the prompt. It must never surface as the Ruler having spoken. Likewise a
    reconnect-triage summary states dispositions written, not intentions.
@@ -444,8 +427,7 @@ the plugins.
 - [ ] Drop chunks for cancelled streams. (§1.5)
 - [ ] Distinguish a replayed terminal ritual event (stale execution identity)
       from the live tab's result. (§4.6)
-- [ ] Render gates by `kind`; refuse bare Enter on consent; answer consent by y
-      or n then Enter. (§5.3)
+- [ ] Render gates by `kind`; refuse bare Enter on consent. (§5.3)
 - [ ] Serve the approval and editor requests. (§4.8)
 - [ ] On reconnect, compare instance identity before resubmitting a prompt.
       (§5.2)

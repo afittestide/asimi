@@ -7,7 +7,6 @@ import (
 	"unicode"
 
 	"github.com/afittestide/asimi/court"
-	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/storage"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
@@ -74,6 +73,13 @@ type AnsweredMsg struct {
 	Answers   []string // option text or free-text per question
 }
 
+// AnsweringAskMsg asks the TUI to (re)open the command-line YESNO question of
+// an intent-approval gate, e.g. when Enter is pressed in its dialog after the
+// prompt was dismissed or was busy with another question.
+type AnsweringAskMsg struct {
+	RequestID string
+}
+
 // AnsweringCancelMsg is emitted when the user cancels answering
 type AnsweringCancelMsg struct {
 	RequestID string
@@ -93,18 +99,19 @@ type AnsweringState struct {
 	Questions []AnsweringQuestion
 	Answers   []string // collected answers
 	Current   int      // index of current question being answered
-	// Consent marks a Ruler consent gate (an intent approval, or a gate whose
-	// kind could not be established). Such a gate is a YESNO question: the
-	// Ruler chooses y or n and confirms with Enter. A bare Enter never answers
-	// it: consent cannot be given by accident (R2).
+	// Consent marks a Ruler consent gate (an intent approval). Such a gate is
+	// answered only by an explicit confirmation key (ctrl+y), never by a bare
+	// Enter: consent cannot be given by accident (R2, e1138).
 	Consent bool
 	// ConsentHint is set when the Ruler pressed a key a consent gate refuses
 	// (a bare Enter) so the prompt can say what deliberate consent looks like.
 	ConsentHint bool
-	// YesNoInput holds the pending y/n choice of a consent gate ("y", "n" or
-	// "" before a choice is made). It is shown on the caption line, so what
-	// Enter will confirm is legible before Enter is pressed.
-	YesNoInput string
+	// AskInCommandLine marks an intent-approval gate: the dialog shows the
+	// document and the TUI asks "Approve intent for edict N?" through the
+	// command line's YESNO prompt (y or n, then Enter). The dialog renders no
+	// option rows for it. Gates whose kind is unspecified keep their option
+	// rows and the ctrl+y confirmation, so every legacy option stays reachable.
+	AskInCommandLine bool
 	// NotARequest marks a local answering state that is not a Court
 	// zhengming request (the edict action menu): it is a UI affordance, not a
 	// decision awaiting the Ruler's answer. Such states are shown but never
@@ -133,16 +140,12 @@ type AnsweringState struct {
 // state (no "Chat" option, no Consent bit) is off by the lines those two cost
 // and produces a probe that disagrees with the dialog it predicts (e1146).
 func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
-	// The consent class comes from the kind, never from option position or
-	// wording (R6). Consent-class is the `Consent` bit set below: a Ruler
-	// consent gate is a YESNO question with no option rows, and it carries no
-	// in-prompt ask path (no client-side "Chat" option). Ordinary gates keep
-	// their option rows and the appended "Chat".
-	consent := msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified
+	askInCommandLine := msg.Kind.IsRulerConsent()
 	aq := make([]AnsweringQuestion, len(msg.Questions))
 	for i, q := range msg.Questions {
 		opts := q.Options
-		if !consent {
+		if !askInCommandLine {
+			// The YESNO gate has no option rows, so no "Chat" row either.
 			opts = append(append([]string{}, opts...), "Chat")
 		}
 		aq[i] = AnsweringQuestion{
@@ -161,11 +164,27 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 		// or a client on a daemon that predates the kind field — is treated as
 		// consent-requiring, so it can never be answered by an accidental keypress.
 		// This mirrors IsAutoAnswerable's failure to close on the empty kind.
-		// Only a Court gate built here ever gets the bit: a locally-constructed
-		// AnsweringState and a NotARequest menu are never consent-class.
-		Consent: consent,
-		Kind:    msg.Kind,
+		Consent:          msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified,
+		AskInCommandLine: askInCommandLine,
+		Kind:             msg.Kind,
 	}
+}
+
+// askInCommandLineHint is the dialog's one hint line for an intent-approval
+// gate: the question itself is asked on the command line below.
+const askInCommandLineHint = "⚖ Answer on the command line: y or n, then Enter — Esc dismisses, Enter asks again"
+
+// consentHintLines is how many lines the consent hint costs at contentWidth:
+// the wrapped YESNO hint for an intent-approval gate, one line for the ctrl+y
+// hint of an unspecified-kind gate, none for an ordinary gate.
+func consentHintLines(a *AnsweringState, contentWidth int) int {
+	switch {
+	case a.AskInCommandLine:
+		return countVisualLines(wordwrap.String(askInCommandLineHint, contentWidth))
+	case a.Consent:
+		return 1
+	}
+	return 0
 }
 
 // AnsweringQuestion holds a single question with selectable options
@@ -183,8 +202,6 @@ type AnsweringQuestion struct {
 // survives for operational gates only: a consent gate must show the document
 // it asks the Ruler to consent to, and so must a gate whose kind could not be
 // established (fail closed — a legacy row must not lose its body to a summary).
-// For a consent gate the summary is rendered as the YESNO caption ABOVE this
-// body (consentCaption), never in place of it.
 func answeringQuestionDisplay(a *AnsweringState, q *AnsweringQuestion, contentWidth int) string {
 	if a == nil {
 		// No state means no gate identity: fail closed and show the document.
@@ -219,109 +236,6 @@ func windowAnsweringDocument(a *AnsweringState, q *AnsweringQuestion, contentWid
 	return strings.Join(lines[:budget-1], "\n") + "\n… (full text in the tab)"
 }
 
-// consentYesNoLabels returns the two answers a consent gate's y and n commit.
-//
-// The mapping is bound to the gate's KIND, never to option position (R6): an
-// intent-approval gate approves on y and cancels the edict on n, even when its
-// options are listed in the opposite order. A gate whose kind could not be
-// established (fail-closed consent class) commits its own Options[0]/Options[1]
-// — never an invented wire constant, because the Court's persisted intent
-// handler keys on the effective kind. ok is false when such a gate offers fewer
-// than two options: then y/n commit nothing and only Esc is available.
-func consentYesNoLabels(a *AnsweringState, q *AnsweringQuestion) (yes, no string, ok bool) {
-	if a.Kind.IsRulerConsent() {
-		return tools.AnswerApproveIntent, tools.AnswerCancelEdict, true
-	}
-	if len(q.Options) >= 2 {
-		return q.Options[0], q.Options[1], true
-	}
-	return "", "", false
-}
-
-// consentAnswerFor maps a pending choice ("y" or "n") to the answer it commits.
-func consentAnswerFor(a *AnsweringState, q *AnsweringQuestion, choice string) (string, bool) {
-	yes, no, ok := consentYesNoLabels(a, q)
-	if !ok {
-		return "", false
-	}
-	switch choice {
-	case "y":
-		return yes, true
-	case "n":
-		return no, true
-	}
-	return "", false
-}
-
-// consentCaption is the YESNO question line of a consent gate: the question's
-// Summary when non-empty (the intent gate's Summary already reads "Approve
-// intent for edict N: <summary>"), followed by "(y/n) <pending>", mirroring the
-// command-line YESNO prompt. The pending choice is always visible, so what
-// Enter will confirm is legible before Enter is pressed. The summary is a
-// caption here and never replaces the document body below it.
-func consentCaption(q *AnsweringQuestion, pending string, contentWidth int) string {
-	// The pending suffix is reserved out of the wrap width and appended AFTER
-	// wrapping, so the caption's line count — and therefore its priced height —
-	// is the SAME whether or not the Ruler has chosen. This keeps
-	// GateShowsDocumentWhole (which prices the empty-choice state) in agreement
-	// with the dialog's verdict after y or n: choosing never turns a whole
-	// document windowed (R5, e1146), and the verdict is not "widened" by
-	// declaring whole renders windowed at rest.
-	const pendingSuffix = " y" // widest suffix: a space + one pending character
-	prefix := "(y/n)"
-	if q.Summary != "" {
-		prefix = q.Summary + " (y/n)"
-	}
-	wrapWidth := contentWidth - len(pendingSuffix)
-	if wrapWidth < 1 {
-		wrapWidth = 1
-	}
-	lines := strings.Split(wordwrap.String(prefix, wrapWidth), "\n")
-	lines[len(lines)-1] += " " + pending
-	return strings.Join(lines, "\n")
-}
-
-// consentHint is the single hint line of a consent gate. It names what y and n
-// do, says that Enter confirms, and says that Esc dismisses without answering.
-// Once a bare Enter was refused it switches to the legible refusal instead, so
-// the refusal is never a dead key.
-func consentHint(a *AnsweringState, q *AnsweringQuestion, contentWidth int) string {
-	yes, no, ok := consentYesNoLabels(a, q)
-	var hint string
-	switch {
-	case !ok:
-		hint = "This gate offers fewer than two answers — only Esc dismisses without answering"
-	case a.ConsentHint:
-		hint = "Choose y or n first, then Enter — Esc dismisses without answering"
-	default:
-		hint = fmt.Sprintf("y = %s, n = %s — Enter confirms the chosen answer; Esc dismisses without answering", yes, no)
-	}
-	// The hint block's height is priced at the tallest of the three states and
-	// the drawn hint is padded to it, so the block's line count is INDEPENDENT
-	// of the gate's state. A refused bare Enter swaps the default hint for the
-	// shorter refusal; without this the document budget would grow by a line
-	// and a document windowed at rest (with its tab copy written) would fit
-	// whole in the prompt — a duplicate (R5, e1146). Height, render and the
-	// GateShowsDocumentWhole probe all call this one function, so they agree by
-	// construction in every state.
-	worst := 0
-	for _, variant := range []string{
-		hint,
-		"This gate offers fewer than two answers — only Esc dismisses without answering",
-		"Choose y or n first, then Enter — Esc dismisses without answering",
-		fmt.Sprintf("y = %s, n = %s — Enter confirms the chosen answer; Esc dismisses without answering", yes, no),
-	} {
-		if n := countVisualLines(wordwrap.String(variant, contentWidth)); n > worst {
-			worst = n
-		}
-	}
-	wrapped := wordwrap.String(hint, contentWidth)
-	if lines := countVisualLines(wrapped); lines < worst {
-		wrapped += strings.Repeat("\n", worst-lines)
-	}
-	return wrapped
-}
-
 // answeringDocumentBudget returns the number of lines available to the
 // question text, or 0 when the dialog is unbounded.
 func answeringDocumentBudget(a *AnsweringState, q *AnsweringQuestion, contentWidth int) int {
@@ -332,18 +246,15 @@ func answeringDocumentBudget(a *AnsweringState, q *AnsweringQuestion, contentWid
 	if optionWidth <= 0 {
 		optionWidth = 1
 	}
-	// title + blank, then the caption, the hint, and — for an ordinary gate
-	// only — the option rows. A consent gate renders no option rows and appends
-	// no "Chat" option (it is a YESNO question), so those are not subtracted.
+	// title + blank, then the options (none for an intent-approval gate, which
+	// is asked on the command line), then the consent hint.
 	h := a.renderMax - 2
-	if a.Consent {
-		h -= countVisualLines(consentCaption(q, a.YesNoInput, contentWidth))
-		h -= countVisualLines(consentHint(a, q, contentWidth))
-	} else {
+	if !a.AskInCommandLine {
 		for _, opt := range q.Options {
 			h -= countVisualLines(wordwrap.String(opt, optionWidth))
 		}
 	}
+	h -= consentHintLines(a, contentWidth)
 	if h < 1 {
 		h = 1
 	}
@@ -364,10 +275,7 @@ func answeringDocumentBudget(a *AnsweringState, q *AnsweringQuestion, contentWid
 //
 // It prices answeringStateFromPending — the same constructor
 // HandleZhengmingPending uses — so the probe cannot disagree with the renderer
-// by omitting any line the render draws: the caption, the hint, and the option
-// rows present for that gate's class (a consent gate's YESNO caption and hint;
-// an ordinary gate's "Chat" option and option rows). A windowed document is
-// claimed whole only when it genuinely fits the render its class produces.
+// by omitting the "Chat" option or the Consent hint (both cost lines).
 //
 // When the dialog's geometry is not established (no MaxHeight yet) the answer is
 // false: unknown is not evidence that the document fits, so the tab keeps the
@@ -581,16 +489,15 @@ func (p *PromptComponent) CalculateDesiredHeight() int {
 		displayText := answeringQuestionDisplay(p.answering, &q, contentWidth)
 		h += countVisualLines(displayText)
 
-		if p.answering.Consent {
-			// A consent gate is a YESNO question: caption + hint, no option rows.
-			h += countVisualLines(consentCaption(&q, p.answering.YesNoInput, contentWidth))
-			h += countVisualLines(consentHint(p.answering, &q, contentWidth))
-		} else {
-			// Count visual lines for each option
+		// Count visual lines for each option (an intent-approval gate has none)
+		if !p.answering.AskInCommandLine {
 			for _, opt := range q.Options {
 				h += countVisualLines(wordwrap.String(opt, optionWidth))
 			}
 		}
+
+		// The consent hint, when the gate is a consent gate.
+		h += consentHintLines(p.answering, contentWidth)
 
 		if p.MaxHeight > 0 && h > p.MaxHeight {
 			return p.MaxHeight
@@ -822,16 +729,6 @@ func (p *PromptComponent) RotateAnswering(forward bool) bool {
 	p.viPendingOp = ""
 	p.syncAnsweringMode()
 	return true
-}
-
-// RenderedConsentGate reports whether the prompt is showing a rendered
-// consent-class gate (a Ruler YESNO question). The class comes from the state's
-// Consent bit — set only by answeringStateFromPending for a Court gate — never
-// from an empty Kind, so a locally-built state or a NotARequest menu is never
-// consent-class and keeps its option rows, plain-Enter answering and heights.
-// A gate counts only once rendered (R1).
-func (p *PromptComponent) RenderedConsentGate() bool {
-	return p.answering != nil && p.answering.RequestID == p.renderedAnsweringRequest && p.answering.Consent
 }
 
 // ActiveAnsweringRequest returns the Ruler request on screen, or "" when none is
@@ -1471,27 +1368,20 @@ func (p PromptComponent) viewAnswering() string {
 	}
 	b.WriteString(lipgloss.NewStyle().Bold(true).Render(title))
 	b.WriteByte('\n')
-
-	// A consent gate is a YESNO question: caption, then the document body, then
-	// the hint. Its option rows are not rendered and no Chat option exists
-	// (§3). An ordinary gate renders its question and option rows as before.
-	if a.Consent {
-		b.WriteString(consentCaption(&q, a.YesNoInput, contentWidth))
-		b.WriteByte('\n')
-		a.renderMax = p.MaxHeight
-		displayText := answeringQuestionDisplay(a, &q, contentWidth)
-		b.WriteString(displayText)
-		b.WriteByte('\n')
-		b.WriteString(lipgloss.NewStyle().Bold(true).Render(consentHint(a, &q, contentWidth)))
-		return p.Style.Render(b.String())
-	}
-
-	// Question text for an ordinary gate. A consent gate never reaches here —
-	// it returned above with its YESNO caption and document body.
+	// Question text. A consent gate shows the document it asks the Ruler to
+	// consent to, never its summary; a long document is windowed to the same
+	// budget the height calculation used (R5, e1146).
 	a.renderMax = p.MaxHeight
 	displayText := answeringQuestionDisplay(a, &q, contentWidth)
 	b.WriteString(displayText)
 	b.WriteByte('\n')
+
+	// An intent-approval gate has no option rows: the YESNO question is asked
+	// on the command line, and one hint line says so.
+	if a.AskInCommandLine {
+		b.WriteString(lipgloss.NewStyle().Bold(true).Render(wordwrap.String(askInCommandLineHint, contentWidth)))
+		return p.Style.Render(b.String())
+	}
 
 	// Render options
 	for i, opt := range q.Options {
@@ -1506,6 +1396,18 @@ func (p PromptComponent) viewAnswering() string {
 		}
 	}
 
+	// A consent gate names the deliberate key that gives consent, so the Ruler
+	// is never guessing which keystroke counts. Once a bare Enter has been
+	// refused, say so in the same line.
+	if a.Consent {
+		b.WriteByte('\n')
+		hint := "⚖ Consent gate: press ctrl+y to confirm — Enter does not answer"
+		if a.ConsentHint {
+			hint = "⚖ Enter refused: press ctrl+y to confirm your consent, or esc to cancel"
+		}
+		b.WriteString(lipgloss.NewStyle().Bold(true).Render(hint))
+	}
+
 	return p.Style.Render(b.String())
 }
 
@@ -1517,61 +1419,50 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 	}
 	q := &a.Questions[a.Current]
 
-	// Option selection mode
-	totalOptions := len(q.Options)
-	key := keyMsg.String()
-	// A consent gate is a YESNO question: y/n choose, Enter confirms, Esc
-	// dismisses. It renders no option rows, so the cursor keys (j/k/up/down)
-	// have nothing to move and stay inert — moving a cursor must never answer.
-	if a.Consent {
-		switch key {
-		case "y", "Y":
-			a.YesNoInput = "y"
-			a.ConsentHint = false
-			return p, nil
-		case "n", "N":
-			a.YesNoInput = "n"
-			a.ConsentHint = false
-			return p, nil
-		case "backspace", "ctrl+h":
-			a.YesNoInput = ""
-			return p, nil
+	// An intent-approval gate is answered by the command line's YESNO prompt,
+	// not by this dialog: ctrl+y is retired, there are no rows to move, and a
+	// bare Enter asks the question again (it never answers it).
+	if a.AskInCommandLine {
+		switch keyMsg.String() {
 		case "enter":
-			// A bare Enter never answers a consent gate: refuse it and say what
-			// is required, so the refusal is legible rather than a dead key.
-			if a.YesNoInput == "" {
-				a.ConsentHint = true
-				slog.Info("refused enter on consent gate without a pending choice", "request_id", a.RequestID)
-				return p, nil
-			}
-			answer, ok := consentAnswerFor(a, q, a.YesNoInput)
-			if !ok {
-				a.ConsentHint = true
-				return p, nil
-			}
-			slog.Info("consent gate answered", "request_id", a.RequestID, "answer", answer)
-			return p.advanceAnswer(answer)
+			return p, func() tea.Msg { return AnsweringAskMsg{RequestID: a.RequestID} }
 		case "esc":
 			return p, func() tea.Msg { return AnsweringCancelMsg{RequestID: a.RequestID} }
 		case "ctrl+n":
 			p.RotateAnswering(true)
-			return p, nil
 		case "ctrl+p":
 			p.RotateAnswering(false)
-			return p, nil
 		}
-		// ctrl+y is retired for consent gates and every other unbound key
-		// answers nothing.
 		return p, nil
 	}
 
-	switch key {
+	// Option selection mode
+	totalOptions := len(q.Options)
+	switch keyMsg.String() {
 	case "j", "down":
 		q.Selected = (q.Selected + 1) % totalOptions
 	case "k", "up":
 		q.Selected = (q.Selected - 1 + totalOptions) % totalOptions
 	case "enter":
+		// A consent gate is answered only by an explicit confirmation key. A
+		// bare Enter is the most incidental key on the keyboard and once became
+		// a Ruler seal meant for something else (e1138). Refuse it and say what
+		// is required, so the refusal is legible rather than a dead key.
+		if a.Consent {
+			a.ConsentHint = true
+			slog.Info("refused bare enter on consent gate", "request_id", a.RequestID, "selected", q.Selected)
+			return p, nil
+		}
 		slog.Info("User hit enter in answering", "selected", q.Selected, "len", len(q.Options))
+		return p.commitAnswer(a, q)
+	case "ctrl+y":
+		// Deliberate consent: only a key the Ruler cannot press by accident.
+		// On a non-consent gate, ctrl+y is not swallowed — fall through so it
+		// behaves as an unbound key rather than disappearing (e1138).
+		if !a.Consent {
+			break
+		}
+		slog.Info("consent gate confirmed explicitly", "request_id", a.RequestID, "selected", q.Selected)
 		return p.commitAnswer(a, q)
 	case "esc":
 		return p, func() tea.Msg { return AnsweringCancelMsg{RequestID: a.RequestID} }
@@ -1598,18 +1489,24 @@ func (p PromptComponent) commitAnswer(a *AnsweringState, q *AnsweringQuestion) (
 	return p.advanceAnswer(q.Options[q.Selected])
 }
 
+// AnswerAskedGate records answer for the intent-approval gate requestID, when
+// that gate is the one on screen, and returns the command that delivers it.
+// ok is false when the gate is gone (answered elsewhere, retired or parked).
+func (p *PromptComponent) AnswerAskedGate(requestID, answer string) (tea.Cmd, bool) {
+	a := p.answering
+	if a == nil || a.RequestID != requestID || !a.AskInCommandLine || a.Current >= len(a.Questions) {
+		return nil, false
+	}
+	var cmd tea.Cmd
+	*p, cmd = p.advanceAnswer(answer)
+	return cmd, true
+}
+
 // advanceAnswer records the answer and moves to the next question or completes
 func (p PromptComponent) advanceAnswer(answer string) (PromptComponent, tea.Cmd) {
 	a := p.answering
 	a.Answers[a.Current] = answer
 	a.Current++
-	// The pending choice and the refusal flag belong to the question they were
-	// made for: clearing them on advance keeps a consent gate's state
-	// per-question, so question 2 never inherits question 1's y (a bare Enter on
-	// it would otherwise commit a by-inheritance answer — the accident R2
-	// exists to prevent) and the caption shows no stale choice.
-	a.YesNoInput = ""
-	a.ConsentHint = false
 
 	if a.Current >= len(a.Questions) {
 		answers := make([]string, len(a.Answers))
