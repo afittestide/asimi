@@ -99,7 +99,9 @@ Default tabs are derived from `DefaultTabIDs` in `internal/ministers/constants.g
 - **Add(label, type, target)** — Create a new tab and switch to it; the label is uniquified via `UniqueLabel` (e.g. `Secretary` → `Secretary 2`) and the created `*Tab` is returned
 - **Close()** — Close active tab (refuses if last tab or currently streaming)
 - **StreamingChat()** — Returns the chat component of the active streaming tab (falls back to any streaming tab, then active tab)
-- **StreamingChatByTab(tabID)** — Returns the chat component for a specific streaming tab
+- **StreamingChatByTab(tabID)** — Returns the chat component for a specific streaming tab, or nil when that tab does not exist or is not streaming (never falls back to another tab)
+- **ChatByTab(tabID)** — Returns the chat component for the tab whose Target matches, or nil when no tab has that target; an empty tabID resolves to the active tab (the genuinely unaddressed case)
+- **ActiveChat()** — The active tab's chat, for callers that genuinely address no channel
 - **FlushDirtyChats()** — Calls `UpdateContent` on every dirty chat (used by the debounce tick to flush all streaming tabs)
 - **CancelTabByID(tabID)** — Cancels streaming on a specific tab and creates a fresh context
 - **CancelAllTabs()** — Cancels all streaming; Secretary gets a fresh context for future rituals
@@ -764,9 +766,20 @@ On the TUI side:
   which lings are live per channel, so one ling's completion does not stop the
   tab while its siblings still stream, and the last one still stops it and runs
   the completion callback (client contract §1.5, "Attribution is not routing").
-  Every handler resolves its tab with `TabByTarget`,
-  never `ChatByTab`: a terminal event for a closed channel must not fall back to
-  the active tab.
+  `ChatByTab` is strict: it returns nil for an unknown non-empty target and
+  never falls back to the active tab (an empty target is the unaddressed case
+  and resolves to the active tab). Every channel-addressed handler drops an
+  event whose channel has no tab instead of painting it onto the active tab,
+  and writes an attributable slog line for the drop — via `addressedChat`, or
+  via `logAddressedDrop` directly for stream handlers that also have to retire
+  per-channel bookkeeping. The failure class (failed minister, tool error, tool
+  abort) is additionally toasted as a warning naming its channel.
+  (`EventNotificationMsg` is the exception to that sentence: it treats
+  `ChannelID` as a correlation key, not an address, and still falls back to the
+  active tab — see its handler comment.) The one documented exception for a
+  *dropped* addressed event is the terminal-event guard for `RitualStepMsg`
+  (incident `6c763d82ec035aa6`): a terminal ritual status on a tabless channel
+  writes one channel-named line to the active tab.
 
 ### Message Flow
 

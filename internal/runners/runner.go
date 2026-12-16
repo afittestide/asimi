@@ -21,9 +21,13 @@ type Input struct {
 	Description    string `json:"description"`
 	BypassApproval bool   `json:"-"` // Internal field, not included in JSON
 	// ChannelID attributes live progress (CommandProgressMsg) to the session
-	// tab that issued the command. Internal: set from the tool-call context,
-	// never over the wire. Empty for user-typed `:!` commands, which render
-	// in the active tab.
+	// tab that issued the command. It is internal to the tool parameter
+	// schema (excluded from JSON with `json:"-"`), but it DOES cross the
+	// client↔court RPC as part of RunShellCommand's Input (msgpack serialises
+	// untagged fields by name), so the daemon's runner can attribute
+	// CommandProgressMsg to the submitting tab. Set from the tool-call context
+	// for agent calls, and from the submitting tab's target for user-typed
+	// `:!` commands.
 	ChannelID string `json:"-"`
 }
 

@@ -310,6 +310,11 @@ type shellCommandResultMsg struct {
 	output   string
 	exitCode string
 	err      error
+	// target is the submitting tab's Target, captured when the `:!` command
+	// was submitted. The result is rendered on that tab even if the Ruler
+	// switched tabs while the command ran — a completed command must never
+	// straddle two tabs.
+	target string
 }
 
 // commandTimerTickMsg re-renders the status bar while a shell command is in
@@ -2496,6 +2501,11 @@ func (m TUIModel) handleShellCommand(command string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// The submitting tab is captured once, at submit time: the `$ command`
+	// line, live progress and the eventual result all belong to this tab, even
+	// if the Ruler switches tabs while the command runs.
+	submitTarget := m.tabs.ActiveTab().Target
+
 	m.tabs.Content().Chat.AddToRawHistory("SHELL_COMMAND", shellCmd)
 
 	// Make session active so chat is visible (not welcome screen)
@@ -2516,11 +2526,14 @@ func (m TUIModel) handleShellCommand(command string) (tea.Model, tea.Cmd) {
 	court := m.court
 	// Execute the shell command using the current shell runner (sandbox or host)
 	run := func() tea.Msg {
-		// User-initiated commands never need approval
+		// User-initiated commands never need approval. ChannelID routes the
+		// live CommandProgressMsg to the submitting tab, exactly like an
+		// agent tool call's progress.
 		params := runners.Input{
 			Command:        shellCmd,
 			Description:    "User shell command",
 			BypassApproval: true, // User explicitly requested this command
+			ChannelID:      submitTarget,
 		}
 
 		output, err := court.RunShellCommand(cmdCtx, params)
@@ -2539,6 +2552,7 @@ func (m TUIModel) handleShellCommand(command string) (tea.Model, tea.Cmd) {
 			output:   output.Output,
 			exitCode: output.ExitCode,
 			err:      err,
+			target:   submitTarget,
 		}
 	}
 
@@ -2687,26 +2701,39 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case runners.ToolCallScheduledMsg:
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "ToolCallScheduledMsg", msg.ToolName)
+		if !ok {
+			return m, nil
+		}
 		chat.AddToRawHistory("TOOL_SCHEDULED", fmt.Sprintf("%s with input: %s", msg.ToolName, msg.Input))
 		chat.HandleToolCallScheduled(msg)
 		return m, m.maybeScheduleRenderTick(chat)
 
 	case runners.ToolCallExecutingMsg:
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "ToolCallExecutingMsg", msg.ToolName)
+		if !ok {
+			return m, nil
+		}
 		chat.AddToRawHistory("TOOL_EXECUTING", fmt.Sprintf("%s with input: %s", msg.ToolName, msg.Input))
 		chat.HandleToolCallExecuting(msg)
 		return m, m.maybeScheduleRenderTick(chat)
 
 	case runners.ToolCallSuccessMsg:
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "ToolCallSuccessMsg", msg.ToolName)
+		if !ok {
+			return m, nil
+		}
 		chat.AddToRawHistory("TOOL_SUCCESS", fmt.Sprintf("%s\nInput: %s\nOutput: %s", msg.ToolName, msg.Input, msg.Result))
 		chat.HandleToolCallSuccess(msg)
 		m.repoInfo.RefreshDiffWithTTL(500 * time.Millisecond)
 		return m, m.maybeScheduleRenderTick(chat)
 
 	case runners.ToolCallErrorMsg:
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "ToolCallErrorMsg", msg.ToolName+": "+msg.Error)
+		if !ok {
+			m.toastDroppedFailure(msg.ChannelID, fmt.Sprintf("tool %s failed: %s", msg.ToolName, msg.Error))
+			return m, nil
+		}
 		chat.AddToRawHistory("TOOL_ERROR", fmt.Sprintf("%s\nInput: %s\nError: %v", msg.ToolName, msg.Input, msg.Error))
 		chat.HandleToolCallError(msg)
 		return m, m.maybeScheduleRenderTick(chat)
@@ -2714,13 +2741,20 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case court.RulerRevisionMsg:
 		// The Ruler's revision settles the scheduled tool call it interrupted:
 		// the 📋 line becomes the ✎ revision notice.
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "RulerRevisionMsg", msg.Message)
+		if !ok {
+			return m, nil
+		}
 		chat.AddToRawHistory("RULER_REVISION", msg.Message)
 		chat.HandleRulerRevision(msg)
 		return m, m.maybeScheduleRenderTick(chat)
 
 	case runners.ToolCallAbortedMsg:
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "ToolCallAbortedMsg", msg.ToolName+": "+msg.Reason)
+		if !ok {
+			m.toastDroppedFailure(msg.ChannelID, fmt.Sprintf("tool %s aborted: %s", msg.ToolName, msg.Reason))
+			return m, nil
+		}
 		chat.AddToRawHistory("TOOL_ABORTED", fmt.Sprintf("%s\nInput: %s\nReason: %s", msg.ToolName, msg.Input, msg.Reason))
 		chat.HandleToolCallAborted(msg)
 		return m, m.maybeScheduleRenderTick(chat)
@@ -2734,6 +2768,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// A start can outlive its tab (the ruler closed it mid-stream).
 		// Ignore it: SetStreamingTabByTab would otherwise mark the active tab.
 		if m.tabs.TabByTarget(msg.ChannelID) == nil {
+			if msg.ChannelID != "" {
+				logAddressedDrop(msg.ChannelID, "StreamStartMsg", "")
+			}
 			return m, nil
 		}
 		// Streaming has started — capture edict ID for multi-turn
@@ -2750,7 +2787,11 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case court.StreamCompleteMsg:
 		tab := m.tabs.TabByTarget(msg.ChannelID)
 		if tab == nil {
-			// The tab is gone; only drop this channel's bookkeeping.
+			// The tab is gone; only drop this channel's bookkeeping — the
+			// addressed event still leaves its record.
+			if msg.ChannelID != "" {
+				logAddressedDrop(msg.ChannelID, "StreamCompleteMsg", msg.LingID)
+			}
 			m.forgetLings(msg.ChannelID, false)
 			if !m.tabs.AnyStreaming() {
 				m.stopWaitingForResponse()
@@ -2808,6 +2849,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		tab := m.tabs.TabByTarget(msg.ChannelID)
 		if tab == nil {
 			// Closed mid-stream: drop bookkeeping only, never the active tab's.
+			if msg.ChannelID != "" {
+				logAddressedDrop(msg.ChannelID, "StreamInterruptedMsg", msg.LingID)
+			}
 			m.forgetLings(msg.ChannelID, true)
 			if !m.tabs.AnyStreaming() {
 				m.stopWaitingForResponse()
@@ -2851,6 +2895,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// recoverable, and we show an actionable hint instead of SetError.
 		tab := m.tabs.TabByTarget(msg.ChannelID)
 		if tab == nil {
+			if msg.ChannelID != "" {
+				logAddressedDrop(msg.ChannelID, "StreamContextOverflowMsg", msg.LingID)
+			}
 			m.forgetLings(msg.ChannelID, true)
 			if !m.tabs.AnyStreaming() {
 				m.stopWaitingForResponse()
@@ -2888,6 +2935,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// streaming so the retried response renders in place.
 		tab := m.tabs.TabByTarget(msg.ChannelID)
 		if tab == nil {
+			if msg.ChannelID != "" {
+				logAddressedDrop(msg.ChannelID, "StreamRetryWarnMsg", msg.LingID)
+			}
 			return m, nil
 		}
 		chat := tab.Content.Chat
@@ -2904,6 +2954,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// The tab was closed mid-stream (a cancel reports back as an
 			// error). Drop this channel's bookkeeping and never render into
 			// another channel's conversation.
+			if msg.ChannelID != "" {
+				logAddressedDrop(msg.ChannelID, "StreamErrorMsg", fmt.Sprintf("%v", msg.Err))
+			}
 			m.forgetLings(msg.ChannelID, true)
 			if !m.tabs.AnyStreaming() {
 				m.stopWaitingForResponse()
@@ -2965,6 +3018,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Max tokens reached, mark session as inactive and show warning
 		tab := m.tabs.TabByTarget(msg.ChannelID)
 		if tab == nil {
+			if msg.ChannelID != "" {
+				logAddressedDrop(msg.ChannelID, "StreamMaxTokensReachedMsg", msg.LingID)
+			}
 			m.forgetLings(msg.ChannelID, false)
 			if !m.tabs.AnyStreaming() {
 				m.stopWaitingForResponse()
@@ -3001,6 +3057,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// callers); it keeps routing to the active tab as it always did.
 		tab := m.tabs.TabByTarget(msg.ChannelID)
 		if tab == nil && msg.ChannelID != "" {
+			logAddressedDrop(msg.ChannelID, "StreamChunkMsg", msg.LingID)
 			return m, nil
 		}
 		// Drop chunks for tabs the ruler already cancelled; the daemon may
@@ -3051,7 +3108,10 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.tabs.FlushDirtyChats()
 
 	case court.MinisterInvokingMsg:
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "MinisterInvokingMsg", msg.MinisterID)
+		if !ok {
+			return m, nil
+		}
 		chat.AddToRawHistory("MINISTER_INVOKING",
 			fmt.Sprintf("Minister %s invoked for edict %d", msg.MinisterID, msg.EdictKey.ID))
 		taskPreview := msg.Task
@@ -3063,7 +3123,14 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case court.MinisterCompletedMsg:
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "MinisterCompletedMsg", msg.MinisterID)
+		if !ok {
+			if msg.Error != nil {
+				m.toastDroppedFailure(msg.ChannelID, fmt.Sprintf("minister %s failed: %v", msg.MinisterID, msg.Error))
+			}
+			m.clearStreamingTab(msg.ChannelID)
+			return m, nil
+		}
 		if msg.Error != nil {
 			chat.AddToRawHistory("MINISTER_FAILED",
 				fmt.Sprintf("Minister %s failed: %v", msg.MinisterID, msg.Error))
@@ -3113,12 +3180,19 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if isRitualChannel(msg.ChannelID) {
 			m.addTab(ritualTabLabel(msg.ChannelID), "ritual", msg.ChannelID, nil)
 		}
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		// A non-terminal step for a channel with no tab (e.g. "rites") is
+		// dropped with a slog record — never painted into the active tab.
+		chat, ok := m.addressedChat(msg.ChannelID, "RitualStepMsg", msg.RitualName+"/"+msg.Status)
+		if !ok {
+			return m, nil
+		}
 		chat.AddToRawHistory("RITUAL_STEP",
 			fmt.Sprintf("Ritual %s step %s [%d/%d] %s",
 				msg.RitualName, msg.StepName, msg.StepIndex+1, msg.TotalSteps, msg.Status))
 		switch msg.Status {
-		// TODO: remove this and use a different Msg type
+		// The status-string switch here is a pending Msg-type refactor: tracked
+		// as ling 28c7117530f074f0, deliberately not folded into this routing
+		// change.
 		case "info":
 			chat.AddMessage(fmt.Sprintf("  %s", msg.Message))
 		case "queued":
@@ -3248,7 +3322,18 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case court.EventNotificationMsg:
+		// Court-wide notifications carry an edict's channel as a correlation
+		// key, not as an address: the edict-created prompt must fire for an
+		// edict that has no tab yet, and seal/gate notices belong on whatever
+		// the Ruler is looking at. This handler is therefore deliberately NOT
+		// converted to per-channel drop routing in edict 1167 — it lands on
+		// the channel's own tab when one exists and on the active tab
+		// otherwise, as it always has. The TODO marker at the intent-truncation
+		// below stays out of scope for the same reason.
 		chat := m.tabs.ChatByTab(msg.ChannelID)
+		if chat == nil {
+			chat = m.tabs.ActiveChat()
+		}
 		var cmds []tea.Cmd
 
 		switch msg.EventType {
@@ -3423,10 +3508,19 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case court.StreamDoneMsg:
+		// Pure bookkeeping sentinel: it carries no displayable content and is
+		// consumed by the Court's own streaming lifecycle, so there is nothing
+		// to render and nothing dropped to record — this handler's sole job is
+		// to let the message pass without noise. The user-visible end of a
+		// stream is StreamCompleteMsg, which does record a dropped tabless
+		// channel (see above).
 		return m, nil
 
 	case court.EventsDrainedMsg:
-		chat := m.tabs.ChatByTab(msg.ChannelID)
+		chat, ok := m.addressedChat(msg.ChannelID, "EventsDrainedMsg", fmt.Sprintf("%d event(s)", len(msg.Events)))
+		if !ok {
+			return m, nil
+		}
 		chat.AddMessage(fmt.Sprintf("%sRecovered %d event(s) from previous session:", systemPrefix, len(msg.Events)))
 		for _, ev := range msg.Events {
 			detail := fmt.Sprintf("%s  %s", systemPrefix, ev.EventType)
@@ -4398,7 +4492,16 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			msg.exitCode = "130"
 			msg.output = "Command cancelled"
 		}
-		m.tabs.Content().Chat.AddShellCommandResult(msg)
+		// Render the result on the tab that submitted the command. target is
+		// empty only for synthesised messages (tests, local callers), which
+		// keep the active-tab behaviour.
+		chat, ok := m.addressedChat(msg.target, "shellCommandResultMsg", msg.command)
+		if !ok {
+			m.repoInfo.RefreshDiff()
+			m.prompt().Focus()
+			return m, nil
+		}
+		chat.AddShellCommandResult(msg)
 		m.repoInfo.RefreshDiff()
 		m.prompt().Focus()
 		return m, nil
@@ -4408,19 +4511,16 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// agent tool call both stream it over the runner channel, so the
 		// ruler sees progress instead of silent waiting.
 		//
-		// Route by channel. An empty ChannelID is a user-typed `:!`
-		// command (it never traverses the scheduler, and only one may run
-		// at a time), so it renders in the active tab. A non-empty channel
+		// Route by channel. A `:!` command carries the submitting tab's
+		// target (captured at submit time), so it routes like any other
+		// progress instead of relying on the active tab. A non-empty channel
 		// with no matching tab is stale — the tab closed mid-command — and
-		// is dropped rather than painted onto whichever tab is active.
-		if msg.ChannelID == "" {
-			m.tabs.Content().Chat.AppendShellProgress(msg.Command, msg.Chunk)
+		// is dropped with a record rather than painted onto the active tab.
+		chat, ok := m.addressedChat(msg.ChannelID, "CommandProgressMsg", msg.Command)
+		if !ok {
 			return m, nil
 		}
-		if m.tabs.TabByTarget(msg.ChannelID) == nil {
-			return m, nil
-		}
-		m.tabs.ChatByTab(msg.ChannelID).AppendShellProgress(msg.Command, msg.Chunk)
+		chat.AppendShellProgress(msg.Command, msg.Chunk)
 		return m, nil
 
 	case commandTimerTickMsg:
@@ -4439,8 +4539,11 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// restore still resubmits them, and re-arm the watcher rather
 		// than giving up permanently.
 		for tabTarget := range m.connDropPendingRetry {
-			chat := m.tabs.ChatByTab(tabTarget)
-			chat.AddMessage(fmt.Sprintf("%s❌ Daemon unreachable — still trying to reconnect…", systemPrefix))
+			// The tab may have been closed while the connection was down;
+			// ChatByTab is strict now, so a closed tab yields nil.
+			if chat := m.tabs.ChatByTab(tabTarget); chat != nil {
+				chat.AddMessage(fmt.Sprintf("%s❌ Daemon unreachable — still trying to reconnect…", systemPrefix))
+			}
 		}
 		m.commandLine.AddToast("Daemon unreachable — still trying to reconnect…", "error", time.Second*10)
 		m.status.SetError()
@@ -4932,6 +5035,47 @@ func (m *TUIModel) forgetLing(channel, lingID string, asFailure bool) bool {
 	return remaining
 }
 
+// logAddressedDrop records a channel-addressed event that reached no tab. This
+// slog line is the drop's record: toasts are transient and only the newest
+// renders, so without the log a dropped event would vanish.
+func logAddressedDrop(channel, msgType, detail string) {
+	slog.Info("dropped addressed event: channel has no tab",
+		"channel", channel, "message_type", msgType, "detail", detail)
+}
+
+// addressedChat resolves the chat a channel-addressed event belongs to, or
+// reports the drop. A non-empty channel with no tab is NEVER re-addressed to
+// the active tab: the event is recorded in slog (channel, message type and the
+// identifying content), and failure-bearing events additionally raise a
+// channel-named warning toast. An empty channel is the genuinely unaddressed
+// case (local callers, tests) and keeps routing to the active tab.
+//
+// It returns (chat, true) when the event may be rendered, (nil, false) when it
+// was dropped. Callers must not write to any chat on the false branch.
+func (m *TUIModel) addressedChat(channel, msgType, detail string) (*ChatComponent, bool) {
+	if channel == "" {
+		return m.tabs.ActiveChat(), true
+	}
+	if chat := m.tabs.ChatByTab(channel); chat != nil {
+		return chat, true
+	}
+	logAddressedDrop(channel, msgType, detail)
+	return nil, false
+}
+
+// toastDroppedFailure raises the channel-named warning toast that accompanies
+// a dropped failure-bearing event (the failure class: a failed minister, a
+// tool error or a tool abort). The channel name leads the toast because the
+// command line truncates to its width; the slog line from addressedChat is the
+// record, this toast is the notice. Nil-guarded: many models in tests carry no
+// command line.
+func (m *TUIModel) toastDroppedFailure(channel, summary string) {
+	if m.commandLine == nil {
+		return
+	}
+	m.commandLine.AddToast(fmt.Sprintf("%s: %s", channel, summary), "warning", 6*time.Second)
+}
+
 // clearStreamingTab resets UI streaming state for a tab without touching its
 // context. Use this when the session has already stopped itself (interrupted,
 // errored, max-tokens) — cancelling again only creates feedback loops.
@@ -5067,8 +5211,10 @@ func (m TUIModel) handleConnectionRestored() (tea.Model, tea.Cmd) {
 	}
 
 	for tabTarget, retry := range m.connDropPendingRetry {
-		chat := m.tabs.ChatByTab(tabTarget)
-		chat.AddMessage(fmt.Sprintf("%s✓ Reconnected — retrying your message…", systemPrefix))
+		// The tab may have been closed while the connection was down.
+		if chat := m.tabs.ChatByTab(tabTarget); chat != nil {
+			chat.AddMessage(fmt.Sprintf("%s✓ Reconnected — retrying your message…", systemPrefix))
+		}
 
 		ctx := context.Background()
 		if tab := m.tabs.TabByTarget(tabTarget); tab != nil {
@@ -5099,9 +5245,11 @@ func (m TUIModel) handleConnectionRestored() (tea.Model, tea.Cmd) {
 func (m TUIModel) handleDaemonRestarted(cmds []tea.Cmd) (tea.Model, tea.Cmd) {
 	const notice = "⚠️  Daemon restarted — your message was not retried; re-send"
 	for tabTarget := range m.connDropPendingRetry {
-		chat := m.tabs.ChatByTab(tabTarget)
-		chat.AddMessage(fmt.Sprintf("%s%s", systemPrefix, notice))
-		chat.AddToRawHistory("CONN_RESTARTED", "daemon restarted; pending retry abandoned")
+		// The tab may have been closed while the connection was down.
+		if chat := m.tabs.ChatByTab(tabTarget); chat != nil {
+			chat.AddMessage(fmt.Sprintf("%s%s", systemPrefix, notice))
+			chat.AddToRawHistory("CONN_RESTARTED", "daemon restarted; pending retry abandoned")
+		}
 	}
 	m.connDropPendingRetry = nil
 	m.commandLine.AddToast(notice, "warning", time.Second*10)
