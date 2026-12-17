@@ -2,7 +2,6 @@ package court
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -451,6 +450,7 @@ func (rg *RitualGuard) startRitual(ritualName string, key storage.EdictKey, inpu
 			rg.logger.Warn("failed to start ritual", "ritual", ritualName, "error", err)
 			if rg.notify != nil {
 				rg.notify(RitualStepMsg{
+					ChannelID:  ritualChannelID(key.ID),
 					EdictID:    key.ID,
 					RitualName: ritualName,
 					Status:     "ritual_failed",
@@ -852,126 +852,9 @@ func (rg *RitualGuard) buildEventNotification(event Event) EventNotificationMsg 
 	return msg
 }
 
-// HealthCheckResult contains structured health check diagnostics
-type HealthCheckResult struct {
-	OK          bool              `json:"ok"`
-	ModelOK     bool              `json:"model_ok,omitempty"`
-	SandboxOK   bool              `json:"sandbox_ok,omitempty"`
-	VersionOK   bool              `json:"version_ok,omitempty"`
-	Failures    []string          `json:"failures,omitempty"`
-	Remediation map[string]string `json:"remediation,omitempty"`
-}
-
 // Subscribe registers a handler for an event type.
 func (rg *RitualGuard) Subscribe(eventType storage.CourtEvent, handler EventHandler) {
 	rg.eventRegistry.Subscribe(eventType, handler)
-}
-
-// RunHealthCheck performs startup health checks and returns the result
-func (rg *RitualGuard) RunHealthCheck(event Event) *HealthCheckResult {
-	result := &HealthCheckResult{
-		OK:          true,
-		Remediation: make(map[string]string),
-	}
-
-	info := func(text string) {
-		rg.notify(MinisterCompletedMsg{
-			MinisterID: "ritual_guard",
-			Output:     text,
-		})
-	}
-	fail := func(text string) {
-		result.OK = false
-		result.Failures = append(result.Failures, text)
-		rg.notify(MinisterCompletedMsg{
-			MinisterID: "ritual_guard",
-			Error:      errors.New(text),
-		})
-	}
-
-	latest, _ := event.Payload["latest_version"].(string)
-	hasUpdate, _ := event.Payload["has_update"].(bool)
-	current, _ := event.Payload["current_version"].(string)
-
-	// Check 1: Version
-	if hasUpdate && latest != "" {
-		result.VersionOK = false
-		result.Remediation["version"] = "Run `:update` to upgrade to " + latest
-		info(fmt.Sprintf("Asimi Update available: %s\n\tRun `:update` to get it", latest))
-	} else {
-		result.VersionOK = true
-		info(fmt.Sprintf("Running latest Asimi version %s", current))
-	}
-
-	// Check 2: Model - Verify LLM connectivity with actual ping
-	if rg.getMinister != nil {
-		secretary := rg.getMinister("secretary")
-		if secretary != nil {
-			if secretary.Model() == nil {
-				result.ModelOK = false
-				result.Remediation["model"] = "Configure LLM model in settings"
-				fail("✗ LLM model not configured")
-			} else if !rg.pingLLM(secretary) {
-				result.ModelOK = false
-				result.Remediation["model"] = "Check LLM API endpoint and credentials"
-				fail("✗ LLM model not responsive")
-			} else {
-				result.ModelOK = true
-				info("✓ Model connectivity check passed")
-			}
-		}
-	}
-
-	// Check 3: Sandbox - Verify sandbox image exists using actual runner image name
-	imageName := rg.getSandboxImageName()
-	if imageName == "" {
-		result.SandboxOK = false
-		result.Remediation["sandbox"] = "No sandbox runner available; run `just build-sandbox` to create the image"
-		fail("✗ Sandbox image not available (no PodmanRunner configured)")
-	} else if !runners.IsPodmanAvailable(imageName) {
-		result.SandboxOK = false
-		result.Remediation["sandbox"] = "Run `just build-sandbox` to create the image"
-		fail(fmt.Sprintf("Sandbox image not found: %s", imageName))
-	} else {
-		result.SandboxOK = true
-		info("✓ Sandbox image check passed")
-	}
-
-	return result
-}
-
-// pingLLM creates a session and sends a ping to verify LLM connectivity
-func (rg *RitualGuard) pingLLM(minister Minister) bool {
-	client := minister.Model()
-	if client == nil {
-		return false
-	}
-
-	// Create a minimal session for ping test
-	config := &SessionConfig{
-		LLM:        minister.GetConfig(),
-		WorkingDir: minister.RepoInfo().ProjectRoot,
-	}
-
-	sess, err := CreateSession(rg, client, config, nil, "health_check")
-	if err != nil {
-		rg.logger.Debug("health check: failed to create session for ping", "error", err)
-		return false
-	}
-
-	// Send a simple ping prompt with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Use a simple ping message
-	_, err = sess.AskWithStreaming(ctx, "Respond with just the word: PONG", nil)
-	if err != nil {
-		rg.logger.Debug("health check: LLM ping failed", "error", err)
-		return false
-	}
-
-	rg.logger.Debug("health check: LLM ping successful")
-	return true
 }
 
 // getSandboxImageName returns the sandbox image name from the runner

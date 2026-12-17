@@ -426,6 +426,81 @@ func TestRunThenStep_Bash(t *testing.T) {
 	}
 }
 
+// TestBashStepProgressCarriesExecChannel pins e1171: a bash given/then step
+// whose runner is wired to a message channel must emit CommandProgressMsg
+// carrying exec.ChannelID(), not "". Otherwise live progress paints whichever
+// tab the Ruler happens to be looking at.
+func TestBashStepProgressCarriesExecChannel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(r *RitualRunner, exec *RitualExecution, entry StepDefEntry) error
+	}{
+		{"given", func(r *RitualRunner, exec *RitualExecution, entry StepDefEntry) error {
+			_, err := r.runGivenStep(context.Background(), exec, entry)
+			return err
+		}},
+		{"then", func(r *RitualRunner, exec *RitualExecution, entry StepDefEntry) error {
+			return r.runThenStep(context.Background(), exec, entry)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRitualTestDB(t)
+			registry := NewRitualRegistry()
+
+			hostRunner := runners.NewHostRunner(0, t.TempDir())
+			msgChan := make(chan runners.Msg, 16)
+			hostRunner.SetMessageChannel(msgChan)
+
+			runner := NewRitualRunner(registry, nil, nil, db, hostRunner, slog.Default(), repo.RepoInfo{HasVCS: true})
+			exec := &RitualExecution{ID: "test-exec", RitualName: "test", EdictID: 42}
+			entry := StepDefEntry{Kind: StepDefBash, Key: "echo", Command: "echo progress-line"}
+
+			done := make(chan error, 1)
+			go func() { done <- tc.run(runner, exec, entry) }()
+
+			// No fixed sleep: poll the message channel until a progress chunk
+			// arrives or the step finishes and its buffered chunks are drained.
+			deadline := time.After(10 * time.Second)
+			sawProgress := false
+			for !sawProgress {
+				select {
+				case msg := <-msgChan:
+					progress, ok := msg.(runners.CommandProgressMsg)
+					if !ok {
+						continue
+					}
+					sawProgress = true
+					require.Equal(t, exec.ChannelID(), progress.ChannelID,
+						"bash %s progress must be addressed to the edict channel, got %q", tc.name, progress.ChannelID)
+					require.NotEmpty(t, progress.ChannelID)
+				case err := <-done:
+					require.NoError(t, err)
+					// Drain whatever landed before completion.
+					for {
+						select {
+						case msg := <-msgChan:
+							progress, ok := msg.(runners.CommandProgressMsg)
+							if !ok {
+								continue
+							}
+							require.Equal(t, exec.ChannelID(), progress.ChannelID)
+							sawProgress = true
+						default:
+							if !sawProgress {
+								t.Fatalf("%s bash step emitted no CommandProgressMsg", tc.name)
+							}
+							return
+						}
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for %s bash step progress", tc.name)
+				}
+			}
+			require.NoError(t, <-done)
+		})
+	}
+}
+
 func TestRunThenStep_Multiple(t *testing.T) {
 	db := setupRitualTestDB(t)
 

@@ -199,6 +199,7 @@ func (r *RitualRunner) commitStagedWork(ctx context.Context, exec *RitualExecuti
 		Command:        prefix + "diff --cached --quiet",
 		Description:    "check for staged work in the worktree",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to inspect the index: %w", err)
@@ -215,6 +216,7 @@ func (r *RitualRunner) commitStagedWork(ctx context.Context, exec *RitualExecuti
 		Command:        prefix + "commit -m " + shellescape.Quote(summary),
 		Description:    "commit staged work in the worktree",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to commit staged work: %w", err)
@@ -596,6 +598,7 @@ func (r *RitualRunner) getHeavenSnapshot(ctx context.Context, exec *RitualExecut
 		Command:        fmt.Sprintf("git log -1 --format='%%H' origin/%s", branch),
 		Description:    "get latest commit on upstream branch",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	}, repoInfo.ProjectRoot)
 	latestCommit := ""
 	if err == nil {
@@ -611,6 +614,7 @@ func (r *RitualRunner) getHeavenSnapshot(ctx context.Context, exec *RitualExecut
 		Command:        fmt.Sprintf("git log -1 --format='%%cr' origin/%s", branch),
 		Description:    "get age of upstream commit",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	}, repoInfo.ProjectRoot)
 	if err == nil {
 		ageStr = strings.TrimSpace(output2.Output)
@@ -853,6 +857,7 @@ func (r *RitualRunner) getEarthStatus(ctx context.Context, exec *RitualExecution
 		output, err := exec.runner.Run(ctx, runners.Input{
 			Command:     cmd,
 			Description: desc,
+			ChannelID:   exec.ChannelID(),
 		})
 		if err == nil {
 			return output.Output
@@ -885,6 +890,7 @@ func (r *RitualRunner) getBorderlands(ctx context.Context, exec *RitualExecution
 		Command:        "git diff",
 		Description:    "get borderlands (git diff)",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	}, exec.repoInfo.ProjectRoot)
 	if err == nil {
 		result["borderlands:changes"] = diff.Output
@@ -893,6 +899,7 @@ func (r *RitualRunner) getBorderlands(ctx context.Context, exec *RitualExecution
 		Command:        "git ls-files --others --exclude-standard",
 		Description:    "get borderlands (untracked files)",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	}, exec.repoInfo.ProjectRoot)
 	if err == nil {
 		result["borderlands:untracked"] = untracked.Output
@@ -924,6 +931,7 @@ func (r *RitualRunner) createBorderlandManifests(ctx context.Context, exec *Ritu
 			Command:        "git diff --name-only",
 			Description:    "list borderland changed files",
 			BypassApproval: true,
+			ChannelID:      exec.ChannelID(),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("git diff --name-only: %w", err)
@@ -1139,6 +1147,7 @@ func (r *RitualRunner) buildSandbox(ctx context.Context, exec *RitualExecution) 
 		Command:        "just build-sandbox",
 		Description:    "build the sandbox",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	}, buildTarget.ProjectRoot)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build the sandbox image: %w", err)
@@ -1179,6 +1188,7 @@ func (r *RitualRunner) verifySandboxUp(ctx context.Context, exec *RitualExecutio
 		Command:        "echo $container",
 		Description:    "print podman if in a sandbox",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	})
 	if err != nil {
 		return map[string]string{
@@ -1264,6 +1274,7 @@ func (r *RitualRunner) verifySandboxReady(ctx context.Context, exec *RitualExecu
 		Command:        "uname",
 		Description:    "smoke test the sandbox",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	})
 	if err == nil && output.ExitCode != "0" {
 		r.logger.Warn("sandbox smoke test failed", "exit_code", output.ExitCode, "output", output.Output)
@@ -1287,6 +1298,7 @@ func (r *RitualRunner) verifySandboxReady(ctx context.Context, exec *RitualExecu
 		Command:        "just install",
 		Description:    "install dependencies in sandbox",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	})
 	if installErr == nil && installOutput.ExitCode != "0" {
 		r.logger.Error("just install failed",
@@ -1310,6 +1322,7 @@ func (r *RitualRunner) verifySandboxReady(ctx context.Context, exec *RitualExecu
 		Command:        "just build",
 		Description:    "verify sandbox by building inside container",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	})
 	if err == nil && output.ExitCode != "0" {
 		r.logger.Warn("just build failed", "exit_code", output.ExitCode, "output", output.Output)
@@ -1327,6 +1340,7 @@ func (r *RitualRunner) verifySandboxReady(ctx context.Context, exec *RitualExecu
 		Command:        "just test",
 		Description:    "smoke test: verify tests run in sandbox",
 		BypassApproval: true,
+		ChannelID:      exec.ChannelID(),
 	})
 	if testErr == nil && testOutput.ExitCode != "0" {
 		r.logger.Warn("just test failed (non-blocking)",
@@ -1441,6 +1455,7 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 			Command:        "git add " + strings.Join(paths, " "),
 			Description:    "stage infrastructure files",
 			BypassApproval: true,
+			ChannelID:      exec.ChannelID(),
 		}, exec.repoInfo.ProjectRoot)
 		if err != nil {
 			return fmt.Errorf("failed to stage infrastructure: %w", err)
@@ -1525,6 +1540,7 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 			Command:        "git add -A",
 			Description:    "stage all changes (Borderlands → Middle Kingdom)",
 			BypassApproval: true,
+			ChannelID:      exec.ChannelID(),
 		})
 		if err != nil {
 			return fmt.Errorf("failed to stage changes: %w", err)
@@ -1567,6 +1583,7 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 				Command:        cmd,
 				Description:    "stage manifest files",
 				BypassApproval: true,
+				ChannelID:      exec.ChannelID(),
 			})
 			if err != nil {
 				return fmt.Errorf("failed to stage manifests: %w", err)
@@ -2151,6 +2168,7 @@ func (r *RitualRunner) runGivenStep(ctx context.Context, exec *RitualExecution, 
 			Command:        cmd,
 			Description:    fmt.Sprintf("given: %s", entry.Command),
 			BypassApproval: true,
+			ChannelID:      exec.ChannelID(),
 		})
 		exec.Notify(RitualStepMsg{
 			StepName: entry.Key,
@@ -2202,6 +2220,7 @@ func (r *RitualRunner) runThenStep(ctx context.Context, exec *RitualExecution, e
 			Command:        cmd,
 			Description:    fmt.Sprintf("then: %s", entry.Command),
 			BypassApproval: true,
+			ChannelID:      exec.ChannelID(),
 		})
 		exec.Notify(RitualStepMsg{
 			StepName: entry.Key,
