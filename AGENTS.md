@@ -12,6 +12,12 @@
 - **Commit message **: start with "fix:", "feat:" or "chore:", follow by short description and end with "e123" for edict 123
 - **Few testfiles**: don't start a new test file if the there's an exisiting file that can host your tests
 
+## Pull Requests
+
+- **Prefer PRs that delete code over ones that add it**: fewer lines means fewer bugs. Before adding a mechanism, search for the existing one and reuse it.
+- **Comments explain why, never what changed**: no "no more X", "now does Y", "replaced Z". Git history records changes.
+- **Read your own diff before asking for a review**: check the net line count and look for history-style comments.
+
 ## Reserved Edict IDs
 
 **Edict 1** was reserved for **Court Infrastructure** operations. This
