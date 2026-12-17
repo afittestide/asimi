@@ -200,6 +200,7 @@ type Bridge struct {
 	stopping        bool
 	manager         MCPClientManager
 	cancel          context.CancelFunc
+	hostChildToken  string // marker tag of the current dial's host-spawned children
 	servers         map[string]*ServerStatus
 	registeredTools map[string]registeredToolInfo // registered tool names owned by this bridge
 	discovered      map[toolKey]discoveredTool
@@ -342,6 +343,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 	// PodmanRunner creates its container lazily and a missing binary would
 	// otherwise present as a silently empty server (edict 1166).
 	streamer, sandboxed, streamerErr := sandboxStreamer(runner)
+	hostChildToken := ""
 	switch {
 	case streamerErr != nil:
 		// A runner that reports podman but cannot stream into its sandbox fails
@@ -360,7 +362,19 @@ func (b *Bridge) Start(ctx context.Context) error {
 		}
 		bifrostCfg = sandboxCfg
 		b.prewarmSandboxedServers(bridgeCtx, streamer, sandboxCfg.ClientConfigs)
+	default:
+		// Host spawn: the child is a process tree (gopls forks go-list workers
+		// and a detached telemetry child) whose descendants outlive the
+		// transport's Close on the direct child. Tag this dial so Stop can reap
+		// the whole tree before returning (edict 1172).
+		if len(bifrostCfg.ClientConfigs) > 0 {
+			hostChildToken = uuid.NewString()
+			bifrostCfg = hostDialConfig(bifrostCfg, hostChildToken)
+		}
 	}
+	b.mu.Lock()
+	b.hostChildToken = hostChildToken
+	b.mu.Unlock()
 
 	var (
 		mgr MCPClientManager
@@ -376,6 +390,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 		b.mu.Lock()
 		b.started = false
 		b.cancel = nil
+		b.hostChildToken = ""
 		b.mu.Unlock()
 		return fmt.Errorf("start mcp manager: %w", err)
 	}
@@ -385,6 +400,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 	if !b.started {
 		b.mu.Unlock()
 		_ = mgr.Cleanup()
+		_ = reapHostChildren(hostChildToken)
 		return nil
 	}
 	b.manager = mgr
@@ -434,10 +450,12 @@ func (b *Bridge) Stop() error {
 	}
 	cancel := b.cancel
 	mgr := b.manager
+	hostChildToken := b.hostChildToken
 	b.started = false
 	b.stopping = true
 	b.cancel = nil
 	b.manager = nil
+	b.hostChildToken = ""
 	inFlightCancels := make([]context.CancelFunc, 0, len(b.inFlight))
 	for _, run := range b.inFlight {
 		if run != nil && run.cancel != nil {
@@ -485,9 +503,18 @@ func (b *Bridge) Stop() error {
 	}
 
 	if mgr != nil {
-		return mgr.Cleanup()
+		if err := mgr.Cleanup(); err != nil {
+			// Cleanup still closes what it can; reap the rest before
+			// reporting the failure so no child outlives the bridge.
+			_ = reapHostChildren(hostChildToken)
+			return err
+		}
 	}
-	return nil
+	// The manager's Cleanup closes the direct child only. A host-spawned server
+	// is a process tree, so reap the rest before declaring the bridge stopped:
+	// a headless run must not return while a child is still alive and writing
+	// (edict 1172).
+	return reapHostChildren(hostChildToken)
 }
 
 // Status returns a wire-safe snapshot of all configured MCP servers and their

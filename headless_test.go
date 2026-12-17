@@ -22,6 +22,7 @@ import (
 	gologger "gorm.io/gorm/logger"
 
 	"github.com/afittestide/asimi/court"
+	courtmcp "github.com/afittestide/asimi/court/mcp"
 	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/repo"
@@ -1469,6 +1470,34 @@ func TestHeadlessEventMode_PullRequestSynchronizeTriggersReviewContribution(t *t
 	combined := stdout + stderr
 	require.Contains(t, combined, "review-contribution",
 		"the synchronize delivery must enact review-contribution")
+}
+
+// TestHeadlessEventMode_NoHostMCPChildOutlivesTheRun is the acceptance check
+// for edict 1172: the invariant is over the run, not over the test's HOME. A
+// headless event run must not return while a host-spawned MCP child (or its
+// detached descendants — gopls forks `go list` workers and a setsid telemetry
+// child) is still alive.
+//
+// It fails on the pre-fix tree: Bridge.Stop closed only the direct child, so
+// gopls's grandchildren were still running when runEventHeadless returned and
+// still writing into $HOME/.cache/go-build — the CI `TempDir RemoveAll:
+// directory not empty` signature. Moving HOME or GOCACHE around the race does
+// not satisfy this: only finishing the child does.
+func TestHeadlessEventMode_NoHostMCPChildOutlivesTheRun(t *testing.T) {
+	setupIsolatedEventEnv(t)
+
+	raw := `{"provider":"github","event_type":"pull_request","delivery_id":"d-pr-2","received_at":"2026-11-25T15:21:09Z","payload":{"action":"synchronize","number":42,"pull_request":{"number":42,"title":"Bump deps"}}}`
+	_, stdout, stderr := runEventHeadless(t, raw)
+
+	combined := stdout + stderr
+	require.Contains(t, combined, "review-contribution",
+		"the synchronize delivery must enact review-contribution")
+
+	// The run returned: nothing it spawned on the host may still be there.
+	// Scoped to this run's HOME so a sibling test's marked child cannot be
+	// mistaken for this run's breach.
+	require.Empty(t, courtmcp.LiveHostChildrenUnder(os.Getenv("HOME")),
+		"a headless event run returned while a host-spawned MCP child (or a descendant) was still alive")
 }
 
 // TestHeadlessEventMode_PullRequestClosedNoMatch verifies actions outside
