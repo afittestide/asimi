@@ -73,15 +73,14 @@ type AnsweredMsg struct {
 	Answers   []string // option text or free-text per question
 }
 
-// AnsweringAskMsg asks the TUI to (re)open the command-line YESNO question of
-// an intent-approval gate, e.g. when Enter is pressed in its dialog after the
-// prompt was dismissed or was busy with another question.
-type AnsweringAskMsg struct {
+// AnsweringCancelMsg is emitted when the user cancels answering
+type AnsweringCancelMsg struct {
 	RequestID string
 }
 
-// AnsweringCancelMsg is emitted when the user cancels answering
-type AnsweringCancelMsg struct {
+// AnsweringAskMsg is emitted when Enter is pressed on a gate that has no options
+// and is answered on the command line.
+type AnsweringAskMsg struct {
 	RequestID string
 }
 
@@ -106,12 +105,6 @@ type AnsweringState struct {
 	// ConsentHint is set when the Ruler pressed a key a consent gate refuses
 	// (a bare Enter) so the prompt can say what deliberate consent looks like.
 	ConsentHint bool
-	// AskInCommandLine marks an intent-approval gate: the dialog shows the
-	// document and the TUI asks "Approve intent for edict N?" through the
-	// command line's YESNO prompt (y or n, then Enter). The dialog renders no
-	// option rows for it. Gates whose kind is unspecified keep their option
-	// rows and the ctrl+y confirmation, so every legacy option stays reachable.
-	AskInCommandLine bool
 	// NotARequest marks a local answering state that is not a Court
 	// zhengming request (the edict action menu): it is a UI affordance, not a
 	// decision awaiting the Ruler's answer. Such states are shown but never
@@ -140,18 +133,15 @@ type AnsweringState struct {
 // state (no "Chat" option, no Consent bit) is off by the lines those two cost
 // and produces a probe that disagrees with the dialog it predicts (e1146).
 func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
-	askInCommandLine := msg.Kind.IsRulerConsent()
 	aq := make([]AnsweringQuestion, len(msg.Questions))
 	for i, q := range msg.Questions {
-		opts := q.Options
-		if !askInCommandLine {
-			// The YESNO gate has no option rows, so no "Chat" row either.
-			opts = append(append([]string{}, opts...), "Chat")
-		}
 		aq[i] = AnsweringQuestion{
 			Text:    q.Text,
 			Summary: q.Summary,
-			Options: opts,
+			Options: append(q.Options, "Chat"),
+		}
+		if msg.Kind.IsRulerConsent() {
+			aq[i].Options = nil // the command line asks it, see TUIModel.askConsent
 		}
 	}
 	return &AnsweringState{
@@ -164,27 +154,9 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 		// or a client on a daemon that predates the kind field — is treated as
 		// consent-requiring, so it can never be answered by an accidental keypress.
 		// This mirrors IsAutoAnswerable's failure to close on the empty kind.
-		Consent:          msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified,
-		AskInCommandLine: askInCommandLine,
-		Kind:             msg.Kind,
+		Consent: msg.Kind == storage.ZhengmingKindUnspecified,
+		Kind:    msg.Kind,
 	}
-}
-
-// askInCommandLineHint is the dialog's one hint line for an intent-approval
-// gate: the question itself is asked on the command line below.
-const askInCommandLineHint = "⚖ Answer on the command line: y or n, then Enter — Esc dismisses, Enter asks again"
-
-// consentHintLines is how many lines the consent hint costs at contentWidth:
-// the wrapped YESNO hint for an intent-approval gate, one line for the ctrl+y
-// hint of an unspecified-kind gate, none for an ordinary gate.
-func consentHintLines(a *AnsweringState, contentWidth int) int {
-	switch {
-	case a.AskInCommandLine:
-		return countVisualLines(wordwrap.String(askInCommandLineHint, contentWidth))
-	case a.Consent:
-		return 1
-	}
-	return 0
 }
 
 // AnsweringQuestion holds a single question with selectable options
@@ -246,15 +218,14 @@ func answeringDocumentBudget(a *AnsweringState, q *AnsweringQuestion, contentWid
 	if optionWidth <= 0 {
 		optionWidth = 1
 	}
-	// title + blank, then the options (none for an intent-approval gate, which
-	// is asked on the command line), then the consent hint.
+	// title + blank, then the options, then the consent hint.
 	h := a.renderMax - 2
-	if !a.AskInCommandLine {
-		for _, opt := range q.Options {
-			h -= countVisualLines(wordwrap.String(opt, optionWidth))
-		}
+	for _, opt := range q.Options {
+		h -= countVisualLines(wordwrap.String(opt, optionWidth))
 	}
-	h -= consentHintLines(a, contentWidth)
+	if a.Consent {
+		h--
+	}
 	if h < 1 {
 		h = 1
 	}
@@ -489,15 +460,15 @@ func (p *PromptComponent) CalculateDesiredHeight() int {
 		displayText := answeringQuestionDisplay(p.answering, &q, contentWidth)
 		h += countVisualLines(displayText)
 
-		// Count visual lines for each option (an intent-approval gate has none)
-		if !p.answering.AskInCommandLine {
-			for _, opt := range q.Options {
-				h += countVisualLines(wordwrap.String(opt, optionWidth))
-			}
+		// Count visual lines for each option
+		for _, opt := range q.Options {
+			h += countVisualLines(wordwrap.String(opt, optionWidth))
 		}
 
-		// The consent hint, when the gate is a consent gate.
-		h += consentHintLines(p.answering, contentWidth)
+		// The consent hint line, when the gate is a consent gate.
+		if p.answering.Consent {
+			h++
+		}
 
 		if p.MaxHeight > 0 && h > p.MaxHeight {
 			return p.MaxHeight
@@ -1376,13 +1347,6 @@ func (p PromptComponent) viewAnswering() string {
 	b.WriteString(displayText)
 	b.WriteByte('\n')
 
-	// An intent-approval gate has no option rows: the YESNO question is asked
-	// on the command line, and one hint line says so.
-	if a.AskInCommandLine {
-		b.WriteString(lipgloss.NewStyle().Bold(true).Render(wordwrap.String(askInCommandLineHint, contentWidth)))
-		return p.Style.Render(b.String())
-	}
-
 	// Render options
 	for i, opt := range q.Options {
 		wrappedOpt := wordwrap.String(opt, optionWidth)
@@ -1419,25 +1383,16 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 	}
 	q := &a.Questions[a.Current]
 
-	// An intent-approval gate is answered by the command line's YESNO prompt,
-	// not by this dialog: ctrl+y is retired, there are no rows to move, and a
-	// bare Enter asks the question again (it never answers it).
-	if a.AskInCommandLine {
+	// Option selection mode
+	totalOptions := len(q.Options)
+	if totalOptions == 0 {
 		switch keyMsg.String() {
 		case "enter":
 			return p, func() tea.Msg { return AnsweringAskMsg{RequestID: a.RequestID} }
-		case "esc":
-			return p, func() tea.Msg { return AnsweringCancelMsg{RequestID: a.RequestID} }
-		case "ctrl+n":
-			p.RotateAnswering(true)
-		case "ctrl+p":
-			p.RotateAnswering(false)
+		case "j", "k", "up", "down":
+			return p, nil
 		}
-		return p, nil
 	}
-
-	// Option selection mode
-	totalOptions := len(q.Options)
 	switch keyMsg.String() {
 	case "j", "down":
 		q.Selected = (q.Selected + 1) % totalOptions
@@ -1487,19 +1442,6 @@ func (p PromptComponent) commitAnswer(a *AnsweringState, q *AnsweringQuestion) (
 		}
 	}
 	return p.advanceAnswer(q.Options[q.Selected])
-}
-
-// AnswerAskedGate records answer for the intent-approval gate requestID, when
-// that gate is the one on screen, and returns the command that delivers it.
-// ok is false when the gate is gone (answered elsewhere, retired or parked).
-func (p *PromptComponent) AnswerAskedGate(requestID, answer string) (tea.Cmd, bool) {
-	a := p.answering
-	if a == nil || a.RequestID != requestID || !a.AskInCommandLine || a.Current >= len(a.Questions) {
-		return nil, false
-	}
-	var cmd tea.Cmd
-	*p, cmd = p.advanceAnswer(answer)
-	return cmd, true
 }
 
 // advanceAnswer records the answer and moves to the next question or completes

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Approving an intent is a YESNO question on the command line** — the Ruler answers `y` or `n`, then Enter; Esc dismisses it and ctrl+y is retired for intent approval (e4, issue #200)
+- **Intent approval is a YESNO question on the command line** — answer `y` or `n`, then Enter; Esc cancels the edict, and ctrl+y no longer approves an intent (issue #200)
 - **`:export` speaks the court's vocabulary** — the exported conversation no longer says `### User` / `### Assistant`. Every user turn is headed `### Ruler`, and assistant turns carry the owning minister's English title (`### Forge`, `### Chancellor`), matching the TUI's tab labels; a session whose minister title cannot be resolved falls back to `### Assistant`. The label crosses the daemon wire as `assistant_label` (e1161, issue #175)
 - **Toolchain moves to Go 1.27.4** — the vendored provider bump below requires it: bifrost/core v1.20.0's `go.mod` declares `go 1.27.4`. `go.mod`, the root `Dockerfile` builder, both `go-version:` pins and the podman smoke image in `.github/workflows/ci.yml`, and the `README.md` prerequisite move together, and a new test (`TestCIGoVersionPinsMatchGoMod`, `TestCIDockerImagesMatchGoMod`) now fails when the CI pins drift from `go.mod` — the `ciGoVersions` helper that existed for that check but was never called is wired up. The GO-2026-6809 floor (1.26.10) stays satisfied (e1156)
 

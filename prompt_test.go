@@ -1203,7 +1203,7 @@ func TestGateNotAnswerableUntilRendered(t *testing.T) {
 	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
 		RequestID:  "invisible-gate",
 		MinisterID: "chancellor",
-		Kind:       storage.ZhengmingKindIntentApproval,
+		Kind:       storage.ZhengmingKindUnspecified,
 		Questions: storage.ZhengmingQuestions{{
 			Text:    "Approve intent?",
 			Summary: "Approve intent?",
@@ -1220,28 +1220,25 @@ func TestGateNotAnswerableUntilRendered(t *testing.T) {
 	assert.Contains(t, answered.OpenAnsweringRequests(), "invisible-gate",
 		"the gate must still be open and unanswered")
 
-	// Once rendered, it is answerable — an intent gate through the command-line
-	// YESNO (AnswerAskedGate); neither Enter nor the retired ctrl+y answers it.
+	// Once rendered, it becomes answerable — but only by the deliberate key for
+	// a consent gate (R2).
 	_ = answered.View()
 	_, ctrlY := answered.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
-	assert.Nil(t, ctrlY, "ctrl+y is retired for intent approval")
-	cmd, ok := answered.AnswerAskedGate("invisible-gate", tools.AnswerApproveIntent)
+	require.NotNil(t, ctrlY, "a rendered consent gate must be answerable by ctrl+y")
+	msg, ok := ctrlY().(AnsweredMsg)
 	require.True(t, ok)
-	require.NotNil(t, cmd)
-	msg, isAnswer := cmd().(AnsweredMsg)
-	require.True(t, isAnswer)
 	assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
 }
 
 // TestConsentGateRefusesBareEnter is the acceptance test for R2 (e1138): an
-// intent-consent gate is not answerable by a bare Enter. Enter asks the
-// command-line question again; only y or n there answers it.
+// intent-consent gate is not answerable by a bare Enter. Only the explicit
+// consent key answers it.
 func TestConsentGateRefusesBareEnter(t *testing.T) {
 	prompt := NewPromptComponent(80, 10)
 	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
 		RequestID:  "consent-enter",
 		MinisterID: "chancellor",
-		Kind:       storage.ZhengmingKindIntentApproval,
+		Kind:       storage.ZhengmingKindUnspecified,
 		Questions: storage.ZhengmingQuestions{{
 			Text:    "Approve intent?",
 			Summary: "Approve intent?",
@@ -1251,92 +1248,18 @@ func TestConsentGateRefusesBareEnter(t *testing.T) {
 	_ = prompt.View() // render it so it is answerable at all
 
 	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	require.NotNil(t, cmd, "Enter asks the question again")
-	_, answered := cmd().(AnsweredMsg)
-	assert.False(t, answered, "a bare Enter must not answer a consent gate")
-	assert.Equal(t, AnsweringAskMsg{RequestID: "consent-enter"}, cmd())
+	assert.Nil(t, cmd, "a bare Enter must not answer a consent gate")
 
-	// The dialog says where the question is asked.
+	// The refusal is legible: the prompt says what consent requires.
 	view := stripANSI(prompt.View())
-	assert.Contains(t, view, "command line")
-	assert.NotContains(t, view, "ctrl+y", "ctrl+y is retired for intent approval")
-}
+	assert.Contains(t, view, "ctrl+y", "the consent gate must name the deliberate key")
 
-// TestIntentGateHasNoOptionRowsAndSummaryCannotGrowIt: an intent-approval gate
-// renders the document and one hint, never option rows or a Chat row, and a long
-// summary is not rendered at all, so it cannot push the dialog past its height.
-func TestIntentGateHasNoOptionRowsAndSummaryCannotGrowIt(t *testing.T) {
-	render := func(summary string) (string, int) {
-		prompt := NewPromptComponent(60, 10)
-		prompt.SetScreenHeight(24)
-		prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
-			RequestID:  "intent-long",
-			MinisterID: "secretary",
-			Kind:       storage.ZhengmingKindIntentApproval,
-			Questions: storage.ZhengmingQuestions{{
-				Text:    strings.Repeat("intent document line\n", 60),
-				Summary: summary,
-				Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
-			}},
-		})
-		return stripANSI(prompt.View()), prompt.CalculateDesiredHeight()
-	}
-	short, shortDesired := render("Approve intent")
-	long, longDesired := render(strings.Repeat("a long summary of the intent ", 30))
-
-	assert.NotContains(t, short, "▶", "no option rows")
-	assert.NotContains(t, short, "Chat")
-	assert.Contains(t, short, "command line")
-	assert.NotContains(t, long, "a long summary", "the summary is not rendered")
-	assert.Equal(t, countVisualLines(short), countVisualLines(long))
-	assert.Equal(t, shortDesired, longDesired)
-}
-
-// TestUnspecifiedGateKeepsEveryOption: a gate whose kind could not be
-// established is not known to be binary. It keeps all of its option rows and
-// still needs the deliberate ctrl+y, never a bare Enter.
-func TestUnspecifiedGateKeepsEveryOption(t *testing.T) {
-	prompt := NewPromptComponent(80, 10)
-	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
-		RequestID:  "legacy-three",
-		MinisterID: "chancellor",
-		Questions: storage.ZhengmingQuestions{{
-			Text:    "Pick one",
-			Summary: "Pick one",
-			Options: []string{"A", "B", "C"},
-		}},
-	})
-	view := stripANSI(prompt.View())
-	for _, opt := range []string{"A", "B", "C"} {
-		assert.Contains(t, view, opt)
-	}
-
-	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	assert.Nil(t, cmd, "a bare Enter must not answer an unspecified-kind gate")
-
-	prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
-	prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	// The explicit key does answer it.
 	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
-	require.NotNil(t, cmd, "ctrl+y confirms the selected option")
+	require.NotNil(t, cmd)
 	msg, ok := cmd().(AnsweredMsg)
 	require.True(t, ok)
-	assert.Equal(t, []string{"C"}, msg.Answers, "the third option must be reachable")
-}
-
-// TestAnswerAskedGateOnlyAnswersTheGateOnScreen guards the command-line answer
-// path: it answers an intent gate that is on screen and nothing else.
-func TestAnswerAskedGateOnlyAnswersTheGateOnScreen(t *testing.T) {
-	prompt := NewPromptComponent(80, 10)
-	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
-		RequestID:  "ordinary",
-		MinisterID: "secretary",
-		Kind:       storage.ZhengmingKindClarification,
-		Questions:  storage.ZhengmingQuestions{{Text: "Proceed?", Options: []string{"Yes", "No"}}},
-	})
-	_, ok := prompt.AnswerAskedGate("ordinary", "Yes")
-	assert.False(t, ok, "an ordinary gate is not answered through the YESNO path")
-	_, ok = prompt.AnswerAskedGate("elsewhere", tools.AnswerApproveIntent)
-	assert.False(t, ok, "a gate that is not on screen is not answered")
+	assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
 }
 
 // TestNonConsentGateStillAnswersWithEnter guards against over-reach: an ordinary

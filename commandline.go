@@ -23,19 +23,16 @@ type Toast struct {
 type (
 	commandReadyMsg       struct{ command string }
 	commandCancelledMsg   struct{}
-	commandTextChangedMsg struct{}                // Signals completion update needed
-	navigateCompletionMsg struct{ direction int } // -1 for up, +1 for down
-	acceptCompletionMsg   struct{}                // Tab pressed
-	navigateHistoryMsg    struct{ direction int } // For completion or history
-	yesNoResponseMsg      struct {
-		answer, dismissed bool
-		question          string
-	} // answer: true for yes, false for no; dismissed: esc/ctrl+c left the question unanswered
-	inputResponseMsg     struct{ text string }     // response from free text input mode
-	apiKeyPromptMsg      struct{ provider string } // request API key input for a provider
-	apiKeySavedMsg       struct{ provider string } // API key saved to keyring for a provider
-	enterModelNameMsg    struct{ provider string } // request manual model name entry for a provider
-	enterModelNameRawMsg struct{}                  // request manual "provider/model" entry (pinned picker row)
+	commandTextChangedMsg struct{}                  // Signals completion update needed
+	navigateCompletionMsg struct{ direction int }   // -1 for up, +1 for down
+	acceptCompletionMsg   struct{}                  // Tab pressed
+	navigateHistoryMsg    struct{ direction int }   // For completion or history
+	yesNoResponseMsg      struct{ answer bool }     // true for yes, false for no
+	inputResponseMsg      struct{ text string }     // response from free text input mode
+	apiKeyPromptMsg       struct{ provider string } // request API key input for a provider
+	apiKeySavedMsg        struct{ provider string } // API key saved to keyring for a provider
+	enterModelNameMsg     struct{ provider string } // request manual model name entry for a provider
+	enterModelNameRawMsg  struct{}                  // request manual "provider/model" entry (pinned picker row)
 
 	// Search messages
 	searchExecutedMsg struct {
@@ -481,18 +478,15 @@ func (cl *CommandLineComponent) HandleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 			cl.yesNoInput = "n"
 			return nil, true
 		case "enter":
-			// The response names the question it answers, so a handler that
-			// owns one specific question can tell it from any other YESNO.
-			question := cl.yesNoQuestion
 			if cl.yesNoInput == "y" {
 				return tea.Batch(
 					cl.ExitYesNoMode(),
-					func() tea.Msg { return yesNoResponseMsg{answer: true, question: question} },
+					func() tea.Msg { return yesNoResponseMsg{answer: true} },
 				), true
 			} else if cl.yesNoInput != "" {
 				return tea.Batch(
 					cl.ExitYesNoMode(),
-					func() tea.Msg { return yesNoResponseMsg{answer: false, question: question} },
+					func() tea.Msg { return yesNoResponseMsg{answer: false} },
 				), true
 			}
 			// No answer typed yet, ignore enter
@@ -503,11 +497,10 @@ func (cl *CommandLineComponent) HandleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 		case "esc", "ctrl+c":
 			// CTRL-C must behave like esc in YESNO mode (issue #138):
 			// exit the prompt and clear the line.
-			question := cl.yesNoQuestion
 			exitCmd := cl.ExitYesNoMode()
 			return tea.Batch(
 				exitCmd,
-				func() tea.Msg { return yesNoResponseMsg{answer: false, dismissed: true, question: question} },
+				func() tea.Msg { return yesNoResponseMsg{answer: false} },
 			), true
 		}
 		// Ignore other keys in yes/no mode

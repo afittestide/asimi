@@ -370,17 +370,11 @@ Gates are the Ruler's sovereignty made operational. Four rules are normative.
 
 1. **Class comes from `kind`.** Never from option index, never from wording. A
    `.kind`-blind client once turned a bare Enter into a Ruler seal (e1138).
-2. **Consent requires a deliberate answer.** An intent-approval gate is a
-   YESNO question: the TUI shows the document and asks "Approve intent for
-   edict N?" on the command line. `y` then Enter approves, `n` then Enter
-   cancels the edict, and Esc dismisses the question without answering. A bare
-   Enter MUST NOT answer it, and handsoff mode MUST NOT answer it. Any client
-   may choose another deliberate gesture; Enter alone is not one. A gate whose
-   `kind` is unspecified is not known to be binary: it keeps all its options and
-   is confirmed with ctrl+y, never a bare Enter.
+2. **Consent requires a deliberate answer.** An intent-approval gate is a YESNO
+   question (the TUI asks it on the command line): `y` or `n`, then Enter. A
+   bare Enter MUST NOT answer it.
 3. **"Chat" is a client-side option.** The TUI appends a *Chat* option to every
-   question at render time, except an intent-approval gate, which is a YESNO
-   question; it is not on the wire. Choosing it arms the next
+   question but an intent-approval gate's at render time; it is not on the wire. Choosing it arms the next
    typed prompt as that gate's answer — the Ruler's question reaches the
    minister without answering. A client that does not reproduce this is still
    conforming, but it removes the Ruler's only way to ask what a gate means
