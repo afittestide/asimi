@@ -447,6 +447,11 @@ func (s *headlessSink) handle(msg any) {
 	case court.RitualStepMsg:
 		s.handleRitualStep(m)
 
+	case court.RulerRevisionMsg:
+		// The Ruler's revision is a decision, not a failure: print the notice
+		// without any ✗ marker.
+		fmt.Fprintf(s.out(), "  %s %s\n", court.RulerRevisionPrefix, m.Message)
+
 	case court.MinisterInvokingMsg:
 		fmt.Printf("\n[%s] ", m.MinisterID)
 
@@ -591,7 +596,19 @@ func (s *headlessSink) handleRitualStep(msg court.RitualStepMsg) {
 		} else if msg.ForkItem != "" {
 			fmt.Fprintf(s.out(), "\n  %s [%s]: %s\n", msg.StepName, msg.ForkItem, msg.Message)
 		} else if msg.TotalSteps > 1 {
-			fmt.Fprintf(s.out(), "\n  step %d/%d: %s\n", msg.StepIndex+1, msg.TotalSteps, msg.StepName)
+			label := ""
+			if msg.RevisionPass {
+				label = " (revision pass)"
+			}
+			fmt.Fprintf(s.out(), "\n  step %d/%d: %s%s\n", msg.StepIndex+1, msg.TotalSteps, msg.StepName, label)
+		} else {
+			// A single-step ritual is still a pass, so a revision pass label
+			// must not depend on there being more than one step.
+			label := ""
+			if msg.RevisionPass {
+				label = " (revision pass)"
+			}
+			fmt.Fprintf(s.out(), "\n  step: %s%s\n", msg.StepName, label)
 		}
 	case "info":
 		fmt.Fprintln(s.out(), msg.Message)
@@ -600,7 +617,16 @@ func (s *headlessSink) handleRitualStep(msg court.RitualStepMsg) {
 			fmt.Fprintf(s.out(), "  ✓ %s\n", msg.Message)
 		}
 	case "failed":
-		fmt.Fprintf(s.out(), "  ✗ Failed: %s\n", msg.StepName)
+		text := fmt.Sprintf("  ✗ Failed: %s", msg.StepName)
+		if msg.Message != "" {
+			text += " - " + msg.Message
+		}
+		fmt.Fprintln(s.out(), text)
+	case "revised":
+		// A Ruler revision is a decision, not a failure, and the ✎ notice that
+		// settles the scheduled call (RulerRevisionMsg) already printed it: no
+		// second line, and certainly no ✗.
+
 	case "ritual_completed":
 		fmt.Fprintf(s.out(), "\n[ritual %s completed in %s]\n", msg.RitualName, msg.Message)
 		if s.eventMode {

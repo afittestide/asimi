@@ -13,6 +13,7 @@ Asimi looks for configuration in this order:
 [llm]
 provider = "anthropic"           # AI provider
 model = "claude-sonnet-4-20250514"  # Model name
+base_url = ""                    # Chat endpoint host root (overrides <PROVIDER>_BASE_URL)
 max_turns = 50                   # Max conversation turns
 max_thinking_tokens = 10000      # Max thinking tokens for extended reasoning
 max_tool_output = 50000          # Max tool output size in bytes
@@ -48,8 +49,19 @@ Supported providers:
   ANTHROPIC_API_KEY         - Anthropic API key
   ANTHROPIC_OAUTH_TOKEN     - Anthropic OAuth token (priority over keyring)
   ANTHROPIC_BASE_URL        - Custom Anthropic endpoint
+  OPENAI_BASE_URL           - Custom OpenAI chat endpoint (host root)
+  GEMINI_BASE_URL           - Custom Gemini chat endpoint (host root); `googleai` and `gemini` both resolve to it
+  OLLAMA_HOST               - Local Ollama daemon address probed for detection and model listing (default http://localhost:11434); not the chat endpoint
   OPENAI_API_KEY            - OpenAI API key
   GEMINI_API_KEY            - Google Gemini API key
+
+  Base URLs are the host root (no /v1). A trailing slash, a trailing /v1
+  (case-insensitive), and a missing https:// scheme are normalized. The
+  convention <PROVIDER>_BASE_URL makes a non-standard provider key a custom
+  OpenAI-compatible provider; you still choose provider and model. llm.base_url
+  in asimi.conf wins over <PROVIDER>_BASE_URL and its named equivalents (not
+  OLLAMA_HOST, which is not part of the chat-URL precedence chain). Private-
+  network endpoints need llm.allow_private_network = true.
 
 ### Vertex AI (Google Cloud)
   No VERTEX_API_KEY is used.

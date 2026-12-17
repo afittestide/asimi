@@ -3,6 +3,7 @@ package utils
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -93,6 +94,24 @@ func (b *MsgBlockBuilder) String() string {
 	result.WriteString(lines[len(lines)-1])
 
 	return result.String()
+}
+
+// GroupDigits renders n with thousands separators ("21,386") so a byte count
+// is readable at a glance in a frame line or a ledger cell.
+func GroupDigits(n int) string {
+	s := strconv.Itoa(n)
+	sign := ""
+	if strings.HasPrefix(s, "-") {
+		sign, s = "-", s[1:]
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte(s[i])
+	}
+	return sign + b.String()
 }
 
 // SanitizeUTF8 replaces each run of invalid UTF-8 bytes in s with U+FFFD so

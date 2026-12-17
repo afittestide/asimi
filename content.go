@@ -210,30 +210,43 @@ func (tm *TabManager) StreamingChat() *ChatComponent {
 	return tm.tabs[tm.activeTab].Content.Chat
 }
 
-// StreamingChatByTab returns the ChatComponent for a specific tab.
-// Matches by tab.Target == tabID && tab.Streaming.
-// Falls back to StreamingChat() if no match is found.
+// StreamingChatByTab returns the ChatComponent for a specific tab, when that
+// tab exists and is streaming. It returns nil otherwise: a chunk addressed to
+// one channel must never resolve to another tab's chat.
 func (tm *TabManager) StreamingChatByTab(tabID string) *ChatComponent {
-	if tabID != "" {
-		for i := range tm.tabs {
-			if tm.tabs[i].Target == tabID && tm.tabs[i].Streaming {
-				return tm.tabs[i].Content.Chat
-			}
+	if tabID == "" {
+		return nil
+	}
+	for i := range tm.tabs {
+		if tm.tabs[i].Target == tabID && tm.tabs[i].Streaming {
+			return tm.tabs[i].Content.Chat
 		}
 	}
-	return tm.StreamingChat()
+	return nil
 }
 
-// ChatByTab returns the ChatComponent for the tab matching target.
-// Falls back to active tab if no match.
+// ChatByTab returns the ChatComponent for the tab whose Target matches tabID,
+// or nil when no tab has that target. An empty tabID is the genuinely
+// unaddressed case and resolves to the active tab.
+//
+// It is strict on purpose: a channel-addressed event whose channel has no tab
+// must be dropped by its handler (with a record), never silently re-addressed
+// to whichever tab happens to be in front.
 func (tm *TabManager) ChatByTab(tabID string) *ChatComponent {
-	if tabID != "" {
-		for i := range tm.tabs {
-			if tm.tabs[i].Target == tabID {
-				return tm.tabs[i].Content.Chat
-			}
+	if tabID == "" {
+		return tm.ActiveChat()
+	}
+	for i := range tm.tabs {
+		if tm.tabs[i].Target == tabID {
+			return tm.tabs[i].Content.Chat
 		}
 	}
+	return nil
+}
+
+// ActiveChat returns the active tab's chat. It is the explicit accessor for
+// callers that genuinely address nothing (local actions, tests).
+func (tm *TabManager) ActiveChat() *ChatComponent {
 	return tm.tabs[tm.activeTab].Content.Chat
 }
 

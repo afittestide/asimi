@@ -23,7 +23,7 @@ A committed file may **request** a seam; it may never grant one.
 | 6 | **Host network** | `internal/runners/podman.go` — `s.NetNS = {NSMode: Host}` | **entire host network namespace**; localhost services reachable | implicit, unconditional — **NOT GATED** |
 | 7 | Host runner / `run_on_host` | `court/tool_dispatch.go`, `court/tools/shell.go` | commands run **on the host**, unsandboxed | **GATED**: a `run_on_host`/`safe_run_on_host` pattern is only a *request*; execution requires the mandate's explicit `SeamHostExec` grant, checked in `Court.CheckHostCommand`. No grant (the no-dialog case) → typed refusal |
 | 8 | `--isolated-host` | `court/court.go`, `headless.go` | bypasses the sandbox entirely | CLI flag — **NOT GATED, deliberately**: an operator's explicit command-line choice, outside the mandate's reach. No seam row corresponds to it and the dialog never implies it is covered |
-| 9 | MCP servers (`[[mcp.servers]]`) | `court/mcp/bridge.go`, `internal/config/mandate.go` | `stdio` subprocesses spawned **on the host**, unsandboxed, with host env access | **GATED**: `[[mcp.servers]]` is only a *request*; spawning requires a `SeamMCPServer` grant, either by ticking its own row (`Selections.MCPServers[id]`) or via "Allow all" (which grants every requested seam *except* host execution). Off by default, stripped by `BuildMandate` when ungranted, fail-closed (zero servers) under `RestrictiveMandate` |
+| 9 | MCP servers (`[[mcp.servers]]`) | `court/mcp/bridge.go`, `court/mcp/relay.go`, `internal/runners/sandbox_stream.go` | `stdio` children spawned **inside the sandbox**, executed through the project runner (an asimi relay execs the binary in the container) | **NOT A SEAM (edict 1166)**: the child runs inside the sandbox, so it exercises only the authority the sandbox already governs — the mounts and passthrough env the Ruler granted, and the host-execution grant they did not. No dialog row, no `Selections` key, no stripping: `BuildMandate` and `RestrictiveMandate` (headless / no-dialog) keep every configured server. The dial still requires a **bound mandate** (bind-then-boot) so the container is never created under the raw requested config, and the container records the granted authority (`asimi.authority`) so a changed grant recreates it |
 
 ## What edict 1036 scoped
 
@@ -97,22 +97,29 @@ only *requests* a writable bind; the Ruler must still open it in the dialog).
 
   Changing the flag's behaviour is explicitly out of scope: it stays a
   deliberate operator act.
-- **Seam 9 — MCP servers (`[[mcp.servers]]`)**: **gated (edict 661).** Bifrost's
-  `stdio` transport spawns each configured command directly on the host outside
-  the podman sandbox and can forward host environment variables (`env`). Under
-  edict 1036's invariant (*"A committed file may request a seam; it may never
-  grant one"*):
-  - **vocabulary** — `config.SeamMCPServer` (`"mcp_server"`) enumerates each
-    configured `[[mcp.servers]]` entry in `config.SessionSeams(cfg)` showing
-    its `id`, `command`, and `env`.
-  - **no blanket host execution** — MCP servers start **off by default** and are
-    admitted either by ticking their own row (`Selections.MCPServers[id] =
-    true`) or via "Allow all", which grants every requested seam *except* host
-    execution (`SeamHostExec` — the only seam `ToggleAllowAll` skips).
-  - **stripping & fail closed** — `BuildMandate` strips every ungranted server
-    from `Mandate.Config.MCP.Servers` and records auditable `Grant` entries.
-    `RestrictiveMandate` (no-dialog / headless) grants zero servers and spawns
-    no MCP subprocesses.
+- **MCP servers (`[[mcp.servers]]`) — not a seam (edict 1166).** Bifrost's
+  `stdio` transport spawns a child, and that child is an asimi relay which execs
+  the configured command **inside the podman sandbox**, through the same project
+  runner that serves shell commands; its `env` is resolved from the container,
+  not from the host. Because the child runs in the sandbox, it requests no
+  authority beyond what the sandbox already withholds or grants, so edict 1166
+  took it out of the trust dialog:
+  - **no dialog row, no selection key** — `config.SessionSeams(cfg)` no longer
+    enumerates `[[mcp.servers]]`, and `config.SeamKind` has no `mcp_server`
+    value: there is nothing for the Ruler to grant or deny.
+  - **no stripping** — `BuildMandate` does not narrow `MCP.Servers`, so every
+    configured server is dialable under every mandate. `RestrictiveMandate`
+    (no-dialog / headless) keeps them too: they add no authority it withholds.
+  - **bind-then-boot** — nothing is dialed before a mandate is bound. The dial
+    creates the sandbox container, and a container must never be created under
+    the raw requested config (`Court` holds the request until `ApplyMandate` or
+    `ApplyRestrictiveMandate` publishes a mandate).
+  - **the grant still reaches the container** — the container carries an
+    `asimi.authority` label fingerprinting the granted mounts/env, so a mandate
+    re-bound with a different grant recreates it and the bridge re-dials. Without
+    this, the first `startMCPBridgeAsync` would create the container before the
+    Ruler answered (baking in the ungranted mounts), and the later grant would
+    never land.
   - **user-vs-project pre-classification isolation** — repo-level
     `default_permissions` and `[[mcp.servers.tools]]` overrides in
     `.agents/asimi.conf` are stripped at config load. Only user config
@@ -141,21 +148,23 @@ set. That stripped config *is* the mandate (`config.Mandate`):
   it (see `MandateVoidError` and the sandbox janitor).
 
 A mandate is **read-only by default**. The only widening path is an explicit
-Ruler grant. Reach *into* the sandbox (mounts, env — seams 2-3) is separate
-from unsandboxed host execution (host runner — seam 7, `Selections.HostExec`;
-and MCP `stdio` servers — seam 9, `Selections.MCPServers`). "Allow all" covers
-in-sandbox assets and, for MCP servers, admits them too — but it never grants
-host execution (`SeamHostExec` is only ever granted by its own row).
+Ruler grant. Unsandboxed host execution is seam 7 only (host runner —
+`Selections.HostExec`). MCP `stdio` servers are not in that group at all: their
+children run inside the sandbox through the project runner (edict 1166), so
+they request no authority beyond the sandbox the Ruler answered for. "Allow
+all" covers the in-sandbox assets and never grants host execution
+(`SeamHostExec` is only ever granted by its own row).
 
 ## The no-dialog default
 
 When no trust dialog is presented (headless `-p`, a daemon with no TUI,
 handsoff mode), the mandate is the **most restrictive** reading: no additional
-host mounts, no passthrough env vars, **no host execution**, and **zero MCP
-servers**. The committed config still records the *request*, but a request is
-not a grant — so a repository that asks for `run_on_host` gets a typed refusal
-(`court.HostExecRefusedError`), and requested `[[mcp.servers]]` are stripped
-and never spawned.
+host mounts, no passthrough env vars, and **no host execution**. The committed
+config still records the *request*, but a request is not a grant — so a
+repository that asks for `run_on_host` gets a typed refusal
+(`court.HostExecRefusedError`). Configured `[[mcp.servers]]` are not stripped:
+their children run inside that same most-restrictive sandbox, so they add no
+authority it withholds.
 
 ## e838 reconciliation
 

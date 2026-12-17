@@ -99,13 +99,21 @@ Custom host:
   GOOGLE_APPLICATION_CREDENTIALS - Service-account JSON path or JSON (optional)
 
 ### Base URLs (for custom endpoints)
-  ANTHROPIC_BASE_URL    - Custom Anthropic endpoint
-  OLLAMA_HOST           - Ollama server URL
+  ANTHROPIC_BASE_URL    - Custom Anthropic chat endpoint (host root)
+  OPENAI_BASE_URL       - Custom OpenAI chat endpoint (host root)
+  GEMINI_BASE_URL       - Custom Gemini chat endpoint (host root); `googleai` and `gemini` both resolve to it
+  OLLAMA_HOST           - Local Ollama daemon address probed for detection and model listing (default http://localhost:11434); not the chat endpoint
 
 Base URLs are the **host root** and must NOT include `/v1` — asimi passes the
 URL to the provider SDK, which appends `/v1/chat/completions` itself. A `/v1`
 suffix would be doubled and return a misleading `404 Not Found`. A trailing
-slash and a missing `https://` scheme are normalized automatically.
+slash, a trailing `/v1` (case-insensitive), and a missing `https://` scheme are
+normalized automatically. The convention `<PROVIDER>_BASE_URL` configures a
+non-standard provider key as a custom OpenAI-compatible provider; you still
+choose `provider` and `model`. `llm.base_url` wins over `<PROVIDER>_BASE_URL`
+and its named equivalents (not `OLLAMA_HOST`, which is not part of the
+chat-URL precedence chain). Endpoints on a private network need
+`llm.allow_private_network = true`.
 
 ### OAuth Tokens (Advanced)
   ANTHROPIC_OAUTH_TOKEN - Override stored OAuth token

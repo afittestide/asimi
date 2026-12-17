@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/afittestide/asimi/court"
 	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/internal/utils"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -140,6 +142,10 @@ const (
 	edictPrefix    = "📜  "  // Edict received
 	ministerPrefix = "🔱  "  // Minister invoked
 	ritualPrefix   = "⛩️  " // Ritual enacted
+
+	// revisionPassPrefix labels the pass a Ruler revision opened, so a return
+	// to drafting reads as a revision pass rather than the ritual resetting.
+	revisionPassPrefix = "✎ revision pass:"
 )
 
 // LingLabel assigns (on first sight) and returns the compact per-tab ordinal
@@ -736,8 +742,13 @@ func (c *ChatComponent) AddShellCommandResult(msg shellCommandResultMsg) {
 
 	var lines []string
 
+	// The output is cleaned here, at insertion, BEFORE the per-line tree
+	// prefixes are attached: collapsing a CR-bearing line after a prefix was
+	// written would take the prefix with the discarded segments. The
+	// UpdateContent seam still cleans the finished message — idempotently —
+	// but this message type is only ever built from clean lines.
 	if msg.output != "" {
-		lines = append(lines, splitShellLines(msg.output)...)
+		lines = append(lines, splitShellLines(sanitizeMessageContent(msg.output))...)
 	}
 
 	if len(lines) == 0 {
@@ -780,6 +791,106 @@ func splitShellLines(text string) []string {
 		lines = lines[:len(lines)-1]
 	}
 	return lines
+}
+
+// sanitizeMessageContent cleans message content at the boundary where it
+// enters the rendering pipeline, so no command, tool or model can steer the
+// frame with terminal control characters.
+//
+// Order matters: CRLF is normalised first, so a remaining CR inside a line
+// means "return to column 0" and the line's CR-separated segments collapse to
+// the one a terminal would have shown once the redraw settled — the last
+// non-empty segment. Line structure is preserved (only within a line do
+// earlier segments disappear), the collapse is computed over the whole
+// content, and the result is idempotent: cleaning an already-clean string
+// returns it unchanged.
+//
+// Edge: a line made only of CRs (e.g. "\r\r") settles to "", since every
+// segment is empty.
+func sanitizeMessageContent(text string) string {
+	if text == "" {
+		return text
+	}
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	changed := normalized != text
+	for i, line := range lines {
+		if j := strings.LastIndexByte(line, '\r'); j >= 0 {
+			// Collapse to the last non-empty segment: "a\rb" shows "b", and a
+			// trailing CR ("a\r") leaves "a" visible, as a terminal would.
+			segments := strings.Split(line, "\r")
+			for k := len(segments) - 1; k >= 0; k-- {
+				if segments[k] != "" {
+					line = segments[k]
+					break
+				}
+				line = ""
+			}
+			changed = true
+		}
+		stripped := stripTerminalControls(line)
+		if stripped != line {
+			line = stripped
+			changed = true
+		}
+		lines[i] = line
+	}
+	if !changed {
+		return text
+	}
+	return strings.Join(lines, "\n")
+}
+
+// stripTerminalControls removes every terminal control character except tab
+// and newline, and removes the escape sequences (CSI, OSC and two-byte
+// escapes) that an ESC introduces. Tab and newline are layout, not control.
+func stripTerminalControls(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			i = skipEscapeSequence(s, i)
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r < 0x20 && r != '\t') || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			i += size
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
+// skipEscapeSequence returns the index just past the escape sequence starting
+// at s[i] (an ESC byte). An unterminated sequence runs to the end of the
+// string — there is no safe way to resume mid-sequence.
+func skipEscapeSequence(s string, i int) int {
+	if i+1 >= len(s) {
+		return len(s)
+	}
+	switch s[i+1] {
+	case '[': // CSI: parameter/intermediate bytes then a final byte 0x40–0x7E
+		for j := i + 2; j < len(s); j++ {
+			if s[j] >= 0x40 && s[j] <= 0x7e {
+				return j + 1
+			}
+		}
+		return len(s)
+	case ']', 'P', 'X', '^', '_': // OSC, DCS, SOS, PM, APC: run to BEL or ST
+		for j := i + 2; j < len(s); j++ {
+			if s[j] == 0x07 {
+				return j + 1
+			}
+			if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+				return j + 2
+			}
+		}
+		return len(s)
+	default:
+		return i + 2
+	}
 }
 
 func renderShellLines(lines []string) string {
@@ -947,10 +1058,21 @@ func (c *ChatComponent) UpdateContent() {
 
 		if msg.Table != nil {
 			// Re-lay-out the table from its raw cells at the live width so it
-			// reflows on resize, and refresh the cached rendering.
-			rendered = c.renderTableMessage(msg.Table, msg.Owner)
+			// reflows on resize, and refresh the cached rendering. The raw
+			// Title/Columns/Rows/Fallback strings are cleaned first, at the
+			// same content boundary as every other message — they are
+			// tool-controlled (tian_ledger's detail column carries ritual step
+			// output) and never pass through renderSystemMessage.
+			rendered = c.renderTableMessage(sanitizeTableMessage(msg.Table), msg.Owner)
 			c.Messages[msgIdx].Content = rendered
 		} else {
+			// The content boundary: whatever produced this message — shell
+			// output, a tool result, a streamed chunk — is cleaned here, once,
+			// before any renderer or wordwrap sees it. The collapse runs over
+			// the WHOLE accumulated content (never per chunk) and is idempotent,
+			// and the stored Content is left raw so a CR that ends chunk N can
+			// still settle against the redraw that opens chunk N+1.
+			message = sanitizeMessageContent(message)
 			rendered = c.renderSystemMessage(message, msg.Type, msg.Owner)
 		}
 
@@ -1170,6 +1292,30 @@ func (c *ChatComponent) formatToolResult(msg runners.ToolCallSuccessMsg) (string
 	}
 	table := &tableMessage{Env: env, Fallback: checkPrefix + " " + msg.Formatted}
 	return c.renderTableMessage(table, msg.LingID), table
+}
+
+// sanitizeTableMessage returns a copy of tm whose raw strings are cleaned at
+// the content boundary, before any renderer sees them. A table envelope is
+// tool-controlled data (tian_ledger's detail column carries ritual step
+// output) and never passes through renderSystemMessage, so it needs its own
+// pass through sanitizeMessageContent. The stored envelope is left untouched
+// so a later render re-cleans idempotently from the same raw cells.
+func sanitizeTableMessage(tm *tableMessage) *tableMessage {
+	clean := *tm
+	clean.Fallback = sanitizeMessageContent(tm.Fallback)
+	clean.Env.Title = sanitizeMessageContent(tm.Env.Title)
+	clean.Env.Columns = make([]string, len(tm.Env.Columns))
+	for i, c := range tm.Env.Columns {
+		clean.Env.Columns[i] = sanitizeMessageContent(c)
+	}
+	clean.Env.Rows = make([][]string, len(tm.Env.Rows))
+	for i, row := range tm.Env.Rows {
+		clean.Env.Rows[i] = make([]string, len(row))
+		for j, cell := range row {
+			clean.Env.Rows[i][j] = sanitizeMessageContent(cell)
+		}
+	}
+	return &clean
 }
 
 // renderTableMessage renders a retained table envelope at the live component
@@ -1611,28 +1757,62 @@ func (c *ChatComponent) HandleToolCallSuccess(msg runners.ToolCallSuccessMsg) {
 	}
 }
 
-// HandleToolCallError handles a failed tool call message
+// HandleToolCallError handles a failed tool call message. The stated reason is
+// rendered on the line: a failed call whose error is invisible tells the Ruler
+// nothing about what went wrong.
 func (c *ChatComponent) HandleToolCallError(msg runners.ToolCallErrorMsg) {
 	icon := "⁉️"
 	if strings.Contains(msg.Error, "command denied by user") {
 		icon = "⛔︎"
 	}
-	formatted := icon + " " + msg.Formatted
+	c.setToolCallLine(msg.CallID, msg.LingID, msg.MinisterID, icon+" "+withReason(msg.Formatted, msg.Error))
+}
+
+// HandleRulerRevision settles the scheduled tool call a Ruler revision
+// interrupted with the ✎ revision notice: the Ruler decided, the call did not
+// fail.
+func (c *ChatComponent) HandleRulerRevision(msg court.RulerRevisionMsg) {
+	c.setToolCallLine(msg.CallID, "", "", court.RulerRevisionPrefix+" "+msg.Message)
+}
+
+// reasonChatLimit bounds what withReason appends to the chat line. A failed
+// tool call's error can carry the whole input verbatim (the failed `given` path
+// formats an elided line but reports "given %q failed: …"), so appending it
+// unbounded would undo that elision and flood the frame with a heredoc. The
+// full text stays in msg.Error/msg.Input for the raw history; only the rendered
+// line is bounded.
+const reasonChatLimit = 200
+
+// withReason appends a tool call's stated error to its formatted line, unless
+// the formatted text already carries it. The appended reason is bounded with
+// TruncateMiddle — head and tail both survive, so a cause at the end of a long
+// error is still readable.
+func withReason(formatted, reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || strings.Contains(formatted, reason) {
+		return formatted
+	}
+	return formatted + ": " + utils.TruncateMiddle(reason, reasonChatLimit)
+}
+
+// setToolCallLine replaces an already-scheduled tool call line with formatted,
+// or appends it when the call was never scheduled here.
+func (c *ChatComponent) setToolCallLine(callID, lingID, ministerID, formatted string) {
 	// Update the existing message if we have its index
-	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
+	if idx, exists := c.GetToolCallMessageIndex(callID); exists && idx < len(c.Messages) {
 		c.Messages[idx].Content = formatted
-		if msg.LingID != "" {
-			c.Messages[idx].Owner = msg.LingID
-			c.Messages[idx].OwnerMinister = msg.MinisterID
+		if lingID != "" {
+			c.Messages[idx].Owner = lingID
+			c.Messages[idx].OwnerMinister = ministerID
 		}
 		c.contentDirty = true
 		// Clean up the index mapping
-		c.DeleteToolCallMessageIndex(msg.CallID)
+		c.DeleteToolCallMessageIndex(callID)
 	} else {
 		// Fallback: add a new message if we don't have the index
 		c.AppendToolCallMessage(formatted)
-		c.Messages[len(c.Messages)-1].Owner = msg.LingID
-		c.Messages[len(c.Messages)-1].OwnerMinister = msg.MinisterID
+		c.Messages[len(c.Messages)-1].Owner = lingID
+		c.Messages[len(c.Messages)-1].OwnerMinister = ministerID
 	}
 }
 

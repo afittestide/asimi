@@ -380,6 +380,63 @@ func TestHeadlessSink_RitualStepStarted_NoFinish(t *testing.T) {
 	}
 }
 
+// TestHeadlessSink_RulerRevisionIsADecision asserts headless parity with the
+// TUI: the Ruler's revision prints the ✎ line and no ✗ Failed line, the pass
+// that follows is labelled a revision pass, and a genuine step failure still
+// reads as a failure with its stated reason.
+func TestHeadlessSink_RulerRevisionIsADecision(t *testing.T) {
+	sink := newHeadlessSink(nil)
+	var out bytes.Buffer
+	sink.stdout = &out
+
+	// The ✎ notice settles the scheduled call; the step notification that
+	// follows only releases streaming, so the act prints once.
+	sink.handle(court.RulerRevisionMsg{
+		CallID:  "tc-gate",
+		Message: "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	})
+	sink.handleRitualStep(court.RitualStepMsg{
+		RitualName: "drafting", StepName: "reviewing", StepIndex: 1, TotalSteps: 2,
+		Status:  "revised",
+		Message: "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	})
+	sink.handleRitualStep(court.RitualStepMsg{
+		RitualName: "drafting", StepName: "drafting", StepIndex: 0, TotalSteps: 2,
+		Status: "started", RevisionPass: true,
+	})
+	sink.handleRitualStep(court.RitualStepMsg{
+		RitualName: "drafting", StepName: "reviewing", StepIndex: 1, TotalSteps: 2,
+		Status: "started", RevisionPass: true,
+	})
+
+	text := out.String()
+	assert.Equal(t, 1, strings.Count(text, "Ruler revised the intent"),
+		"the revision must be printed exactly once, not once per event")
+	assert.Contains(t, text, "✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor")
+	assert.NotContains(t, text, "✗ Failed", "a Ruler revision must print no failure line")
+	assert.Contains(t, text, "step 1/2: drafting (revision pass)")
+	assert.Contains(t, text, "step 2/2: reviewing (revision pass)")
+
+	// A single-step ritual is still a pass: the label must not depend on there
+	// being more than one step.
+	out.Reset()
+	sink.handleRitualStep(court.RitualStepMsg{
+		RitualName: "one-step", StepName: "solo", StepIndex: 0, TotalSteps: 1,
+		Status: "started", RevisionPass: true,
+	})
+	assert.Contains(t, out.String(), "step: solo (revision pass)")
+
+	// A genuine failure is unaffected: it still reads as a failure, now with
+	// the reason it was told.
+	out.Reset()
+	sink.handleRitualStep(court.RitualStepMsg{
+		RitualName: "swift-strike", StepName: "forging",
+		Status:  "failed",
+		Message: "cancelled by ruler",
+	})
+	assert.Contains(t, out.String(), "✗ Failed: forging - cancelled by ruler")
+}
+
 // TestHeadlessContextParams verifies that headlessContextParams builds
 // SetContextParams from repo info, and that a committed [court] project has no
 // effect: scope is derived from the checkout (edict 1005).

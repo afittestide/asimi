@@ -63,6 +63,10 @@ func TestNotificationPipeline(t *testing.T) {
 		court.ZhengmingPendingMsg{RequestID: "z-1", MinisterID: "chancellor", ChannelID: "e42", EdictKey: storage.EdictKey{ID: 9}},
 		court.ZhengmingAnsweredMsg{RequestID: "z-1", Answer: "yes"},
 		court.RitualStepMsg{ChannelID: "ruling", RitualName: "swift-strike", StepIndex: 1, TotalSteps: 3, Status: "ok"},
+		// A revision-pass step: the flag must survive the wire, so a mistaken
+		// msgpack tag cannot silently drop the label on the Chancellor's step.
+		court.RitualStepMsg{ChannelID: "e1168", RitualName: "drafting", StepName: "drafting",
+			StepIndex: 0, TotalSteps: 2, Status: "started", RevisionPass: true},
 		runners.ContainerLaunchedMsg{Message: "up", ContainerID: "abc123"},
 		court.StreamDoneMsg{ChannelID: "ruling"},
 		runners.ToolCallScheduledMsg{ChannelID: "ruling", CallID: "tc1", ToolName: "read_file", Input: "test.go", Status: "scheduled", Formatted: "read_file: test.go"},
@@ -71,6 +75,7 @@ func TestNotificationPipeline(t *testing.T) {
 		runners.ToolCallErrorMsg{ChannelID: "ruling", CallID: "tc2", ToolName: "bad_tool", Input: "x", Status: "error", Error: "boom", Formatted: "bad_tool: boom"},
 		runners.ToolCallAbortedMsg{ChannelID: "ruling", CallID: "tc3", ToolName: "slow_tool", Input: "y", Status: "aborted", Reason: "restart", Formatted: "slow_tool: restart"},
 		runners.CommandProgressMsg{Command: "go test ./...", Chunk: "ok  internal/runners 1.2s", ChannelID: "ruling"},
+		court.RulerRevisionMsg{ChannelID: "ruling", CallID: "tc4", Message: "Ruler revised the intent — back with the Chancellor"},
 	}
 
 	for _, m := range want {
@@ -186,6 +191,9 @@ func comparableEqual(a, b any) bool {
 		return ok && at == bt
 	case court.RitualStepMsg:
 		bt, ok := b.(court.RitualStepMsg)
+		return ok && at == bt
+	case court.RulerRevisionMsg:
+		bt, ok := b.(court.RulerRevisionMsg)
 		return ok && at == bt
 	case runners.ContainerLaunchedMsg:
 		bt, ok := b.(runners.ContainerLaunchedMsg)

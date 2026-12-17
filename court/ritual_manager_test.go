@@ -383,6 +383,199 @@ func TestStartRitualFailureNotifies(t *testing.T) {
 	}
 }
 
+// TestStartRitualStartErrorNotifiesAddressed pins e1171: when
+// ritualRunner.Start itself fails (here: an unknown ritual name, so Start
+// bails before an execution exists), the emitted ritual_failed notification
+// must carry the edict's channel, not "". An empty channel is genuinely
+// unaddressed and paints whatever tab the Ruler is looking at, making the
+// failure unauditable.
+func TestStartRitualStartErrorNotifiesAddressed(t *testing.T) {
+	db := setupEventTestDB(t)
+
+	registry := NewRitualRegistry()
+	mockRunner := &mockCallCountRunner{}
+	rg := &RitualGuard{
+		MinisterBase:   NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil),
+		ritualRegistry: registry,
+		ritualRunner: NewRitualRunner(
+			registry,
+			func(id string) Minister { return nil },
+			nil,
+			db, mockRunner, slog.Default(), repo.RepoInfo{},
+		),
+		streamingCtx: func(string) context.Context { return context.Background() },
+	}
+
+	var notified []RitualStepMsg
+	var mu sync.Mutex
+	rg.SetNotify(func(msg any) {
+		if stepMsg, ok := msg.(RitualStepMsg); ok {
+			mu.Lock()
+			notified = append(notified, stepMsg)
+			mu.Unlock()
+		}
+	})
+
+	// No ritual is registered under this name, so RitualRunner.Start fails.
+	key := storage.EdictKey{ID: 99, Username: "testuser", Project: "testproject"}
+	rg.startRitual("no-such-ritual", key, nil)
+
+	var failedMsg *RitualStepMsg
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		for i := range notified {
+			if notified[i].Status == "ritual_failed" {
+				failedMsg = &notified[i]
+				break
+			}
+		}
+		mu.Unlock()
+		if failedMsg != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for a start-failure ritual_failed notification, got: %+v", notified)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if failedMsg.ChannelID != "e99" {
+		t.Errorf("start-failure ritual_failed must be addressed to the edict channel: got ChannelID %q, want \"e99\"", failedMsg.ChannelID)
+	}
+	if failedMsg.EdictID != 99 {
+		t.Errorf("expected EdictID 99, got %d", failedMsg.EdictID)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for !rg.edictLockFree(99) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the startRitual goroutine to finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// stripWhitespace removes all whitespace so a guard can match a literal
+// expression regardless of gofmt's field alignment.
+func stripWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), "")
+}
+
+// scanLiterals returns every brace-balanced occurrence of needle in src as
+// (offset, block) pairs, where block runs from needle to its closing "}".
+func scanLiterals(src, needle string) (blocks []string) {
+	for i := 0; ; {
+		idx := strings.Index(src[i:], needle)
+		if idx < 0 {
+			return blocks
+		}
+		off := i + idx + len(needle) - 1 // index of the opening "{"
+		depth := 0
+		end := -1
+		for j := off; j < len(src); j++ {
+			switch src[j] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					end = j
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return blocks
+		}
+		blocks = append(blocks, src[i+idx:end+1])
+		i = end + 1
+	}
+}
+
+// TestRitualNotifyEmittersCarryChannel is e1171's audit guard: every
+// channel-carrying notification the ritual guard sends directly must set
+// ChannelID deliberately. exec.Notify fills it automatically, so only the
+// direct `rg.notify(RitualStepMsg{...})` literals are scanned here. The two
+// known empty-channel court-wide cases are EventsDrainedMsg and
+// ZhengmingTriageMsg; neither is emitted by this file, and neither carries
+// the RitualStepMsg type.
+func TestRitualNotifyEmittersCarryChannel(t *testing.T) {
+	src, err := os.ReadFile("ritual_manager.go")
+	require.NoError(t, err)
+	text := string(src)
+
+	blocks := scanLiterals(text, "rg.notify(RitualStepMsg{")
+	require.NotEmpty(t, blocks, "guard found no rg.notify(RitualStepMsg{...}) calls; the scan needle is stale")
+	for _, block := range blocks {
+		// Require the ritual channel expression itself, not just the field:
+		// `ChannelID: ""` is the empty channel this edict exists to remove.
+		if !strings.Contains(block, "ritualChannelID(") {
+			t.Errorf("RitualStepMsg emitted by the ritual guard without ritualChannelID(…):\n%s", block)
+		}
+	}
+}
+
+// TestRitualAuditKnownEmptyEmitters pins e1171's audit finding: the only
+// non-test producers of a channel-carrying notification that still omit
+// ChannelID are the four TUI SubmitPrompt failure paths in tui.go
+// (StreamErrorMsg at 2132, 2183, 2219, 2231). They predate e1167 and are out
+// of this edict's scope — recorded here so a fifth unaddressed producer
+// fails loudly instead of slipping through as a "no findings" claim. A lower
+// count is accepted: a later edict may fix them.
+func TestRitualAuditKnownEmptyEmitters(t *testing.T) {
+	src, err := os.ReadFile("../tui.go")
+	require.NoError(t, err)
+	blocks := scanLiterals(string(src), "court.StreamErrorMsg{")
+	require.NotEmpty(t, blocks, "guard found no court.StreamErrorMsg literals in tui.go; the scan needle is stale")
+	unaddressed := 0
+	for _, block := range blocks {
+		if !strings.Contains(stripWhitespace(block), "ChannelID:") {
+			unaddressed++
+		}
+	}
+	// A decrease is fine (a future edict fixing them); an increase is a new
+	// unaddressed producer and must not pass silently.
+	if unaddressed > 4 {
+		t.Errorf("tui.go has %d unaddressed StreamErrorMsg producers; e1171 recorded 4 (2132, 2183, 2219, 2231) — a new one must set its channel", unaddressed)
+	}
+}
+
+// TestRitualGuardEmitsNoMinisterCompleted is a companion assertion: the dead
+// health-check notify path (e1171) must stay retired. MinisterCompletedMsg is
+// channel-carrying, so any resurrection here would bring back an unaddressed
+// emitter.
+func TestRitualGuardEmitsNoMinisterCompleted(t *testing.T) {
+	src, err := os.ReadFile("ritual_manager.go")
+	require.NoError(t, err)
+	if strings.Contains(string(src), "MinisterCompletedMsg{") {
+		t.Error("ritual_manager.go emits MinisterCompletedMsg again; it must carry a channel if revived")
+	}
+}
+
+// TestRitualExpressionInputsCarryChannel pins e1171's rule for the ritual
+// bash steps: every runners.Input constructed in ritual_expressions.go must
+// carry ChannelID from exec.ChannelID(), so live CommandProgressMsg chunks
+// land on the edict's tab instead of the active one. A site left out is a
+// future leak the moment its runner gains a message channel.
+func TestRitualExpressionInputsCarryChannel(t *testing.T) {
+	src, err := os.ReadFile("ritual_expressions.go")
+	require.NoError(t, err)
+	text := string(src)
+
+	blocks := scanLiterals(text, "runners.Input{")
+	require.NotEmpty(t, blocks, "guard found no runners.Input literals; the scan needle is stale")
+	for _, block := range blocks {
+		// Require the executing channel expression itself, not just the field:
+		// `ChannelID: ""` or an invented name is the leak this edict closes.
+		if !strings.Contains(stripWhitespace(block), "ChannelID:exec.ChannelID(),") {
+			t.Errorf("runners.Input in ritual_expressions.go without ChannelID: exec.ChannelID():\n%s", block)
+		}
+	}
+
+}
+
 // TestStartRitualIdleTimeoutSingleFailedNotification is e1060's
 // idle-timeout companion to TestStartRitualFailureNotifies: a cancellation
 // whose cause is the step idle-timeout sentinel (the "step cancelled: idle
@@ -2195,6 +2388,77 @@ func mergeWorktreeGuard(t *testing.T, db *gorm.DB) *RitualGuard {
 	return rg
 }
 
+// awaitRitualQuiescence blocks until no ritual of edictID is still running.
+// startRitual spawns a goroutine (ritual_manager.go:422) which takes the
+// per-edict lock (:426) and holds it until its deferred Unlock (:446) when
+// the run unwinds, so a free lock means that run's goroutine has returned
+// and its last write is done. The lock is NOT taken before DispatchEvent
+// returns, so call this only after asserting the ritual has started (its
+// execution row, or its step output). Without it, t.TempDir's RemoveAll can
+// race a ritual recreating event_test.db-journal (ENOTEMPTY).
+// Limits: ritualRunningFor does not consult queuedCount, so a queued ritual
+// is not covered; and the lock is acquired inside the spawned goroutine
+// (:422-:426), so a ritual whose goroutine has not yet reached it is
+// vacuously not running — hence the assert-then-barrier order.
+func awaitRitualQuiescence(t *testing.T, rg *RitualGuard, edictID uint) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return !rg.ritualRunningFor(edictID)
+	}, 3*time.Second, 10*time.Millisecond, "ritual of edict %d must unwind before the test returns", edictID)
+}
+
+// TestAwaitRitualQuiescence_HoldsForTheLock pins the barrier to the thing it
+// claims to measure: it must not return while the edict's ritual lock is held,
+// and must return once that lock is released. Without this test the helper can
+// be gutted to a no-op and every test it repairs still passes — a wait nothing
+// checks is a comment, not a barrier.
+//
+// The goroutine below is not where failures are asserted. The helper ends in
+// require.Eventually, whose timeout calls t.FailNow (runtime.Goexit) on
+// whatever goroutine runs it; a timeout inside that goroutine still records the
+// test red, but Goexit unwinds it and its deferred close(done) makes the first
+// select look like "returned while the lock was held". The helper's 3s budget
+// is an order of magnitude above the 250ms windows proved here, so that path is
+// accepted — it only muddies the message. Every t.Fatal below runs on the test
+// goroutine.
+func TestAwaitRitualQuiescence_HoldsForTheLock(t *testing.T) {
+	db := setupEventTestDB(t)
+	rg := mergeWorktreeGuard(t, db)
+
+	lock := rg.edictRitualLock(611)
+	lock.Lock()
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			lock.Unlock()
+		}
+	}
+	// Always release, so the spawned goroutine's helper can only block while
+	// the test deliberately holds the lock.
+	defer release()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		awaitRitualQuiescence(t, rg, 611)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("awaitRitualQuiescence returned while the edict's ritual lock was held")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	release()
+
+	select {
+	case <-done:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("awaitRitualQuiescence did not return after the edict's ritual lock was released")
+	}
+}
+
 // TestDispatchEvent_RulerSealStartsMergeWorktree: a seal_granted from the ruler
 // starts the merge-worktree ritual.
 func TestDispatchEvent_RulerSealStartsMergeWorktree(t *testing.T) {
@@ -2212,6 +2476,7 @@ func TestDispatchEvent_RulerSealStartsMergeWorktree(t *testing.T) {
 		db.Model(&RitualExecution{}).Where("ritual_name = ?", mergeWorktreeRitual).Count(&n)
 		return n > 0
 	}, 3*time.Second, 10*time.Millisecond, "the ruler's seal must start merge-worktree")
+	awaitRitualQuiescence(t, rg, 42)
 }
 
 // TestDispatchEvent_JudgeSealDoesNotStartMergeWorktree: a mid-run judge seal
@@ -3182,11 +3447,9 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 
 	var mu sync.Mutex
 	var infoMessages []string
-	var allMessages []RitualStepMsg
 	rg.SetNotify(func(msg any) {
 		if step, ok := msg.(RitualStepMsg); ok {
 			mu.Lock()
-			allMessages = append(allMessages, step)
 			if step.Status == "info" {
 				infoMessages = append(infoMessages, step.Message)
 			}
@@ -3195,7 +3458,9 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 	})
 
 	dispatch := func(payload map[string]interface{}, want string) {
+		mu.Lock()
 		infoMessages = nil
+		mu.Unlock()
 		rg.DispatchEvent(Event{
 			Type:     storage.EventWebhook,
 			EdictKey: storage.EdictKey{ID: 0, Username: "testuser", Project: "testproject"},
@@ -3206,6 +3471,10 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 			defer mu.Unlock()
 			return strings.Contains(strings.Join(infoMessages, "\n"), want)
 		}, 3*time.Second, 10*time.Millisecond, "expected ritual output %q", want)
+		// The output assertion above is what proves the spawned goroutine
+		// reached the per-edict lock; only then does a free lock mean the run
+		// has unwound. Barrier before the lock, and it can pass vacuously.
+		awaitRitualQuiescence(t, rg, 0)
 	}
 
 	opened := map[string]interface{}{
@@ -3215,7 +3484,9 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 	dispatch(opened, "review pr=42")
 
 	for _, action := range []string{"closed", "reopened", "edited"} {
+		mu.Lock()
 		infoMessages = nil
+		mu.Unlock()
 		rg.DispatchEvent(Event{
 			Type:     storage.EventWebhook,
 			EdictKey: storage.EdictKey{ID: 0, Username: "testuser", Project: "testproject"},
@@ -3224,12 +3495,14 @@ func TestDispatchEvent_PullRequestTriggersReviewContribution(t *testing.T) {
 				"provider": "github", "github_delivery": "d", "body": "{}", "event_json": "{}",
 			},
 		})
-		// Give the dispatch loop a beat to (not) fire, then assert absence.
-		require.Eventually(t, func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			return len(allMessages) > 0
-		}, 3*time.Second, 10*time.Millisecond, "the guard should still emit its own messages")
+		// Same dispatch-then-barrier sequence as the helper, kept for symmetry
+		// so no site relies on "the next statement happens to wait". All three
+		// barriers here are vacuous: these actions do not fire, and the edict-0
+		// ritual from the opened dispatch above was already settled by the
+		// helper's own barrier. The NotContains below is sound because of that
+		// earlier barrier, and because both infoMessages resets are taken under
+		// mu, so no late `review pr=42` append can cross a reset.
+		awaitRitualQuiescence(t, rg, 0)
 		mu.Lock()
 		combined := strings.Join(infoMessages, "\n")
 		mu.Unlock()

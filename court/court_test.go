@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -5469,7 +5470,7 @@ func TestCourt_reconcileSandboxOrphans_PreservesLiveOwner(t *testing.T) {
 	}
 	s := NewCourt(db, config.DefaultCourtConfig(), runner, slog.Default())
 
-	s.reconcileSandboxOrphans(context.Background())
+	s.reconcileSandboxOrphans(context.Background(), runner)
 	assert.Empty(t, runner.removedIDs(), "a container whose owner is live must be preserved")
 }
 
@@ -5478,7 +5479,7 @@ func TestCourt_reconcileSandboxOrphans_PreservesLiveOwner(t *testing.T) {
 func TestCourt_reconcileSandboxOrphans_NoJanitorIsSafe(t *testing.T) {
 	db := setupCourtTestDB(t)
 	s := NewCourt(db, config.DefaultCourtConfig(), &trackingRunner{label: "plain"}, slog.Default())
-	s.reconcileSandboxOrphans(context.Background())
+	s.reconcileSandboxOrphans(context.Background(), s.GetRunner())
 }
 
 // TestRunLing_AttributesChunksForMultiLingEdict verifies the output
@@ -7984,8 +7985,8 @@ func TestCourt_SetMCPConfigAndMCPStatus(t *testing.T) {
 		return mgr1, nil
 	}
 
-	// SetMCPConfig records requested config for SessionSeams; ungranted servers
-	// must NOT boot until ApplyMandate grants them (RestrictiveMandate spawns 0).
+	// MCP servers are not a trust-dialog seam: SessionSeams has no row for them
+	// (edict 1166).
 	s.SetMCPConfig(config.MCPConfig{
 		Servers: []config.MCPServerConfig{
 			{
@@ -7997,24 +7998,20 @@ func TestCourt_SetMCPConfigAndMCPStatus(t *testing.T) {
 	})
 	seams, err := s.SessionSeams()
 	require.NoError(t, err)
-	require.Len(t, seams, 1)
-	assert.Equal(t, config.SeamMCPServer, seams[0].Kind)
-	assert.Equal(t, "envoy-one", seams[0].MCPServer.ID)
+	assert.Empty(t, seams, "configured MCP servers must not be trust-dialog rows")
 
 	require.NoError(t, s.Start(context.Background()))
 	defer func() { require.NoError(t, s.Stop()) }()
 
-	// Fail-closed under RestrictiveMandate: zero servers spawned.
-	s.ApplyRestrictiveMandate()
+	// Bind-then-boot: before any mandate is bound nothing is dialed, because the
+	// dial creates the sandbox container and it must be created under a mandate.
 	status, err = s.MCPStatus()
 	require.NoError(t, err)
-	assert.Nil(t, status, "RestrictiveMandate must spawn zero MCP servers")
+	assert.Nil(t, status, "no MCP server may be dialed before a mandate is bound")
 
-	// Grant envoy-one via ApplyMandate -> boots asynchronously.
-	require.NoError(t, s.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"envoy-one": true, "envoy-two": true, "bad-envoy": true},
-	}))
-
+	// RestrictiveMandate does not strip MCP servers (their children run inside
+	// the sandbox), so binding it dials every configured server.
+	s.ApplyRestrictiveMandate()
 	require.Eventually(t, func() bool {
 		st, stErr := s.MCPStatus()
 		return stErr == nil && len(st) == 1 && st[0].ID == "envoy-one" &&
@@ -8032,7 +8029,8 @@ func TestCourt_SetMCPConfigAndMCPStatus(t *testing.T) {
 	assert.Equal(t, "r--------", status[0].Tools[0].Permissions)
 	assert.True(t, status[0].Tools[0].Registered)
 
-	// Updating SetMCPConfig while running requires mandate grant for the new server.
+	// A config update while running re-dials immediately: no grant is needed
+	// because no server is gated.
 	s.SetMCPConfig(config.MCPConfig{
 		Servers: []config.MCPServerConfig{
 			{
@@ -8042,9 +8040,6 @@ func TestCourt_SetMCPConfigAndMCPStatus(t *testing.T) {
 			},
 		},
 	})
-	require.NoError(t, s.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"envoy-two": true},
-	}))
 	assert.Equal(t, 1, mgr1.CleanupCount(), "replacing MCP config must clean up previous manager")
 
 	require.Eventually(t, func() bool {
@@ -8067,9 +8062,6 @@ func TestCourt_SetMCPConfigAndMCPStatus(t *testing.T) {
 			},
 		},
 	})
-	require.NoError(t, s.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"bad-envoy": true},
-	}))
 	status, err = s.MCPStatus()
 	assert.Nil(t, status)
 	assert.Error(t, err)
@@ -8109,9 +8101,7 @@ func TestCourt_TakeSnapshot_MCPStatus(t *testing.T) {
 	})
 	require.NoError(t, s.Start(context.Background()))
 	defer func() { require.NoError(t, s.Stop()) }()
-	require.NoError(t, s.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"term-envoy": true},
-	}))
+	require.NoError(t, s.ApplyMandate(config.Selections{}))
 
 	require.Eventually(t, func() bool {
 		st, err := s.MCPStatus()
@@ -8170,9 +8160,7 @@ func TestCourt_Stop_MCPTeardown(t *testing.T) {
 	forge.(interface{ SetSession(*Session, ...string) }).SetSession(forgeSess, "forge")
 
 	require.NoError(t, s.Start(context.Background()))
-	require.NoError(t, s.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"stop-envoy": true},
-	}))
+	require.NoError(t, s.ApplyMandate(config.Selections{}))
 
 	require.Eventually(t, func() bool {
 		return sessionHasTool(forgeSess, "stop-envoy-inspect")
@@ -8256,9 +8244,7 @@ func TestCourt_LiveSessionToolRefreshAndPermissions(t *testing.T) {
 	})
 	require.NoError(t, s.Start(context.Background()))
 	defer func() { require.NoError(t, s.Stop()) }()
-	require.NoError(t, s.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"live-srv": true},
-	}))
+	require.NoError(t, s.ApplyMandate(config.Selections{}))
 
 	// Live sessions refresh automatically via OnRegistryChanged -> refreshMinisterSessionTools -> ReplaceCourtTools.
 	require.Eventually(t, func() bool {
@@ -8337,9 +8323,7 @@ func TestCourt_MCPClassification_RetryOnConfigureModel(t *testing.T) {
 	// Start BEFORE ConfigureModel: must not block, and tool remains unclassified/withheld.
 	require.NoError(t, s.Start(context.Background()))
 	defer func() { require.NoError(t, s.Stop()) }()
-	require.NoError(t, s.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"classify-srv": true},
-	}))
+	require.NoError(t, s.ApplyMandate(config.Selections{}))
 
 	require.Eventually(t, func() bool {
 		st, err := s.MCPStatus()
@@ -8826,9 +8810,7 @@ func TestCourt_AllDiscoveredProposed_RecognizesRejected(t *testing.T) {
 
 	require.NoError(t, s.Start(context.Background()))
 	defer func() { require.NoError(t, s.Stop()) }()
-	require.NoError(t, s.ApplyMandate(config.Selections{
-		MCPServers: map[string]bool{"ht": true},
-	}))
+	require.NoError(t, s.ApplyMandate(config.Selections{}))
 
 	bridge := s.currentMCPBridge()
 	require.NotNil(t, bridge)
@@ -8919,4 +8901,255 @@ func TestCourtWiresIntentGateEditorSeams(t *testing.T) {
 	require.NoError(t, storage.NewSealService(db).GrantSeal(key, "ruler", "intent", nil))
 	assert.Error(t, runner.updateDraftIntent(key, "too late"),
 		"the injected persister must refuse a non-draft target, exactly as UpdateDraftEdict does")
+}
+
+// sandboxMCPRunner is a Runner + courtmcp.SandboxStreamer used to prove the
+// Court's MCP wiring reaches the sandbox without a podman daemon (edict 1166).
+// It records which container it was asked about and what it exec'd, so a test
+// can assert the production seam rather than a bridge-internal detail.
+type sandboxMCPRunner struct {
+	container string
+	mu        sync.Mutex
+	execArgv  [][]string
+	ensure    int
+}
+
+func (r *sandboxMCPRunner) Run(context.Context, runners.Input) (runners.Output, error) {
+	return runners.Output{}, nil
+}
+func (r *sandboxMCPRunner) Restart(context.Context) error        { return nil }
+func (r *sandboxMCPRunner) Close(context.Context) error          { return nil }
+func (r *sandboxMCPRunner) AllowFallback(bool)                   {}
+func (r *sandboxMCPRunner) RunnerType() string                   { return "podman" }
+func (r *sandboxMCPRunner) GetOS() string                        { return "linux" }
+func (r *sandboxMCPRunner) SetMessageChannel(chan<- runners.Msg) {}
+func (r *sandboxMCPRunner) HealthCheck(context.Context) error    { return nil }
+
+func (r *sandboxMCPRunner) SandboxTarget() runners.SandboxTarget {
+	return runners.SandboxTarget{Container: r.container, Workdir: "/work"}
+}
+func (r *sandboxMCPRunner) EnsureContainer(context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ensure++
+	return nil
+}
+func (r *sandboxMCPRunner) ContainerLookPath(context.Context, string) (string, error) {
+	return "/go/bin/ht-mcp", nil
+}
+func (r *sandboxMCPRunner) ContainerEnv(context.Context, []string) (map[string]string, error) {
+	return nil, nil
+}
+func (r *sandboxMCPRunner) ExecStream(_ context.Context, spec runners.ExecStreamSpec) (int, error) {
+	r.mu.Lock()
+	r.execArgv = append(r.execArgv, append([]string(nil), spec.Argv...))
+	r.mu.Unlock()
+	return 0, nil
+}
+
+func (r *sandboxMCPRunner) execCalls() [][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([][]string, len(r.execArgv))
+	copy(out, r.execArgv)
+	return out
+}
+
+// TestCourt_MCPBootWaitsForAMandateAndRedialsOnAChangedGrant pins edict 1166's
+// bind-then-boot rule at the Court seam: the dial creates the sandbox
+// container, so nothing may be dialed before a mandate is bound, and when the
+// Ruler's grant changes the container's mounts/env the bridge is re-dialed —
+// its children cannot stay bound to a container that was replaced.
+func TestCourt_MCPBootWaitsForAMandateAndRedialsOnAChangedGrant(t *testing.T) {
+	db := setupCourtTestDB(t)
+	runner := &sandboxMCPRunner{container: "asimi-shell-test-mcp-boot-1234"}
+	s := NewCourt(db, &config.CourtConfig{Project: "test/mcp-boot"}, runner, slog.Default())
+
+	var dials atomic.Int32
+	s.mcpManagerFactory = func(context.Context, schemas.MCPConfig) (courtmcp.MCPClientManager, error) {
+		dials.Add(1)
+		return &fakeCourtMCPManager{}, nil
+	}
+	// The committed config requests a mount the Ruler has not granted yet, so
+	// the restrictive mandate leaves it out and a later grant changes the
+	// container's authority.
+	requested := &config.Config{}
+	requested.Sandbox.AdditionalMounts = []config.Mount{
+		{Source: t.TempDir(), Destination: "/granted", ReadOnly: true},
+	}
+	s.SetRequestedConfig(requested)
+	s.SetMCPConfig(config.MCPConfig{
+		Servers: []config.MCPServerConfig{{ID: "ht", Command: []string{"ht-mcp"}}},
+	})
+	require.NoError(t, s.Start(context.Background()))
+	t.Cleanup(func() { _ = s.Stop() })
+
+	// No mandate bound yet: nothing dialed, and the container is never ensured.
+	time.Sleep(50 * time.Millisecond)
+	assert.Zero(t, s.currentMCPBridge(), "no bridge may exist before a mandate is bound")
+	runner.mu.Lock()
+	assert.Zero(t, runner.ensure, "the container must not be ensured before a mandate is bound")
+	runner.mu.Unlock()
+
+	// The restrictive bind (headless / no-dialog) dials every configured server:
+	// MCP servers are not a seam and are not stripped.
+	s.ApplyRestrictiveMandate()
+	require.Eventually(t, func() bool { return dials.Load() >= 1 }, 2*time.Second, 10*time.Millisecond,
+		"the bound mandate must dial the configured server")
+	afterBoot := dials.Load()
+
+	// A second mandate with the SAME granted authority must not re-dial: the
+	// container is unchanged, so the children are still valid.
+	require.NoError(t, s.ApplyMandate(config.Selections{}))
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, afterBoot, dials.Load(),
+		"an unchanged grant must not re-dial the bridge")
+
+	// A mandate that grants the requested mount changes the container's
+	// authority: the bridge must be re-dialed against the rebuilt container.
+	require.NoError(t, s.ApplyMandate(config.Selections{AllowAll: true}))
+	require.Eventually(t, func() bool { return dials.Load() > afterBoot }, 2*time.Second, 10*time.Millisecond,
+		"a changed grant must re-dial the bridge so its children do not stay bound to the old container")
+}
+
+// newSandboxedMCPCourt wires a Court whose base runner is a fake sandbox
+// streamer and whose MCP manager factory records the dialed config.
+func newSandboxedMCPCourt(t *testing.T, runner *sandboxMCPRunner, dialed *atomic.Value) *Court {
+	t.Helper()
+	db := setupCourtTestDB(t)
+	s := NewCourt(db, &config.CourtConfig{Project: "test/mcp-sandbox"}, runner, slog.Default())
+	s.mcpManagerFactory = func(_ context.Context, cfg schemas.MCPConfig) (courtmcp.MCPClientManager, error) {
+		if dialed != nil {
+			dialed.Store(cfg)
+		}
+		return &fakeCourtMCPManager{}, nil
+	}
+	s.SetMCPConfig(config.MCPConfig{
+		Servers: []config.MCPServerConfig{{ID: "ht", Command: []string{"ht-mcp", "--debug"}}},
+	})
+	require.NoError(t, s.Start(context.Background()))
+	t.Cleanup(func() { _ = s.Stop() })
+	require.NoError(t, s.ApplyMandate(config.Selections{}))
+	require.Eventually(t, func() bool { return s.currentMCPBridge() != nil }, 2*time.Second, 10*time.Millisecond)
+	return s
+}
+
+// dialedStdioConfig waits for the bridge to hand a config to the manager
+// factory and returns its first stdio client.
+func dialedStdioConfig(t *testing.T, dialed *atomic.Value) *schemas.MCPClientConfig {
+	t.Helper()
+	var cfg schemas.MCPConfig
+	require.Eventually(t, func() bool {
+		v := dialed.Load()
+		if v == nil {
+			return false
+		}
+		cfg = v.(schemas.MCPConfig)
+		return len(cfg.ClientConfigs) > 0
+	}, 2*time.Second, 10*time.Millisecond, "the bridge never handed a config to the manager factory")
+	return cfg.ClientConfigs[0]
+}
+
+// TestCourt_MCPBridgeDialsThroughSandboxRunner pins the PRODUCTION wiring the
+// Judge showed could be silently removed: the Court must hand its base runner
+// to the bridge, and the bridge must therefore dial an asimi relay that names
+// the Court's container instead of a bare configured command (edict 1166).
+//
+// Removing `Runner: s.runner` from startMCPBridgeAsyncLocked makes this fail:
+// the client would come back with Command == "ht-mcp".
+func TestCourt_MCPBridgeDialsThroughSandboxRunner(t *testing.T) {
+	runner := &sandboxMCPRunner{container: "asimi-shell-test-mcp-sandbox-1234"}
+	var dialed atomic.Value
+	s := newSandboxedMCPCourt(t, runner, &dialed)
+
+	bridge := s.currentMCPBridge()
+	require.NotNil(t, bridge)
+	require.NotNil(t, bridge.Runner(),
+		"the Court must inject its base runner into the bridge — a nil runner means the child escapes the sandbox")
+	assert.Same(t, runner, bridge.Runner())
+
+	client := dialedStdioConfig(t, &dialed)
+	require.NotNil(t, client.StdioConfig)
+	assert.NotEqual(t, "ht-mcp", client.StdioConfig.Command,
+		"the dialed command must never be the bare configured binary")
+	assert.NotEmpty(t, client.StdioConfig.Args)
+	assert.Equal(t, courtmcp.RelaySubcommand, client.StdioConfig.Args[0],
+		"the child must be the asimi relay")
+
+	found := false
+	for _, env := range client.StdioConfig.Envs {
+		if strings.HasPrefix(env, courtmcp.RelayEnvVar+"=") {
+			found = true
+			assert.Contains(t, env, "asimi-shell-test-mcp-sandbox-1234",
+				"the relay target must name the Court's container")
+		}
+	}
+	assert.True(t, found, "the relay target must travel as an inline env entry")
+
+	runner.mu.Lock()
+	assert.GreaterOrEqual(t, runner.ensure, 1, "the container must be ensured before the dial")
+	runner.mu.Unlock()
+}
+
+// TestCourt_SetRunnerPropagatesToMCPBridge pins the second mutation the Judge
+// showed survives: dropping `rebindMCPBridgeRunner(r)` from Court.SetRunner.
+// A replaced runner (InitShellRunner rebuild / `just build-sandbox`) must reach
+// the bridge, or the next dial keeps addressing a container that was closed
+// under it (edict 1166).
+func TestCourt_SetRunnerPropagatesToMCPBridge(t *testing.T) {
+	first := &sandboxMCPRunner{container: "asimi-shell-test-mcp-old-1234"}
+	s := newSandboxedMCPCourt(t, first, nil)
+
+	bridge := s.currentMCPBridge()
+	require.NotNil(t, bridge)
+	require.Same(t, first, bridge.Runner())
+
+	second := &sandboxMCPRunner{container: "asimi-shell-test-mcp-new-5678"}
+	s.SetRunner(second)
+
+	assert.Same(t, second, s.GetRunner())
+	// Read the CURRENT bridge: a mandate/config application may rebuild the
+	// bridge concurrently, so the invariant is about whichever bridge will
+	// dial next, not a pointer captured earlier.
+	require.Eventually(t, func() bool {
+		cur := s.currentMCPBridge()
+		return cur != nil && cur.Runner() == second
+	}, 2*time.Second, 10*time.Millisecond,
+		"Court.SetRunner must propagate to the MCP bridge — otherwise a rebuilt sandbox leaves the bridge on a closed container")
+}
+
+// TestCourt_MCPBridgeSandboxRefusalDialsNothing pins the fallback refusal at the
+// production seam: when the sandbox cannot serve the child, the Court dials no
+// client at all rather than letting the transport spawn on the host.
+func TestCourt_MCPBridgeSandboxRefusalDialsNothing(t *testing.T) {
+	db := setupCourtTestDB(t)
+	runner := &failingSandboxRunner{container: "asimi-shell-test-mcp-refuse-1234"}
+	s := NewCourt(db, &config.CourtConfig{Project: "test/mcp-refuse"}, runner, slog.Default())
+	var dialed atomic.Value
+	s.mcpManagerFactory = func(_ context.Context, cfg schemas.MCPConfig) (courtmcp.MCPClientManager, error) {
+		dialed.Store(cfg)
+		return &fakeCourtMCPManager{}, nil
+	}
+	s.SetMCPConfig(config.MCPConfig{
+		Servers: []config.MCPServerConfig{{ID: "ht", Command: []string{"ht-mcp"}}},
+	})
+	require.NoError(t, s.Start(context.Background()))
+	defer func() { require.NoError(t, s.Stop()) }()
+	require.NoError(t, s.ApplyMandate(config.Selections{}))
+
+	require.Eventually(t, func() bool { return dialed.Load() != nil }, 2*time.Second, 10*time.Millisecond)
+	cfg := dialed.Load().(schemas.MCPConfig)
+	assert.Empty(t, cfg.ClientConfigs,
+		"a sandbox refusal must dial nothing — a host spawn would grant more authority than the mandate allowed")
+}
+
+// failingSandboxRunner refuses to bring a container up (a void mandate, a
+// missing image, or no podman at all all surface this way).
+type failingSandboxRunner struct{ sandboxMCPRunner }
+
+func (r *failingSandboxRunner) SandboxTarget() runners.SandboxTarget {
+	return runners.SandboxTarget{Container: r.container, Workdir: "/work"}
+}
+func (r *failingSandboxRunner) EnsureContainer(context.Context) error {
+	return runners.MandateVoidError{OwnerPID: 4242}
 }

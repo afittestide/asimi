@@ -78,7 +78,25 @@ Instead of `:login`, you may set API keys in the environment:
 | `OPENROUTER_API_KEY` | OpenRouter |
 | `GOOGLE_CLOUD_PROJECT` | Vertex AI (gcloud ADC) |
 
-> **Full env-var catalog:** the environment variable list also includes
+### Base URLs (custom endpoints)
+
+| Variable | Purpose |
+|----------|---------|
+| `ANTHROPIC_BASE_URL` | Custom Anthropic chat endpoint (host root) |
+| `OPENAI_BASE_URL` | Custom OpenAI chat endpoint (host root) |
+| `GEMINI_BASE_URL` | Custom Gemini chat endpoint (host root); `googleai` and `gemini` both resolve to it |
+| `OLLAMA_HOST` | Local Ollama daemon address probed for detection and model listing (default `http://localhost:11434`); not the chat endpoint |
+
+Base URLs are the **host root** and must not include `/v1`. A trailing slash, a
+trailing `/v1` (case-insensitive), and a missing `https://` scheme are
+normalized automatically. The convention `<PROVIDER>_BASE_URL` configures a
+non-standard provider key as a custom OpenAI-compatible provider; you still
+choose `provider` and `model`. `llm.base_url` wins over `<PROVIDER>_BASE_URL`
+and its named equivalents (not `OLLAMA_HOST`, which is not part of the
+chat-URL precedence chain). Endpoints on a private network need
+`llm.allow_private_network = true`.
+
+> **More environment variables:** the environment variable list also includes
 > system variables (`EDITOR`, `SHELL`), OAuth overrides, and development
 > switches. See [Config Files](../configuration/config.md).
 

@@ -14,6 +14,7 @@ import (
 
 	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/internal/config"
+	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/internal/utils"
 	"github.com/google/uuid"
 	bifrostmcp "github.com/maximhq/bifrost/core/mcp"
@@ -147,6 +148,18 @@ type BridgeOpts struct {
 	// MCPClientManager (primarily for testing). When nil, Start constructs a
 	// *bifrostmcp.MCPManager via bifrostmcp.NewMCPManager.
 	ManagerFactory func(ctx context.Context, cfg schemas.MCPConfig) (MCPClientManager, error)
+
+	// Runner is the Court's base runner — the target MCP stdio children are
+	// spawned into (edict 1166). It is injected rather than read from a package
+	// global so a test can prove which target a child addressed, and it is the
+	// COURT's base runner, not a per-edict one: MCP servers are configured once
+	// for the Court while containers are per-edict.
+	//
+	// A *PodmanRunner means the child is sandboxed (the bridge spawns an asimi
+	// relay that execs the server inside the container). A HostRunner means
+	// genuine isolated-host (--isolated-host / Cloud Run / headless), where no
+	// sandbox exists and the child spawns locally exactly as before.
+	Runner runners.Runner
 }
 
 // Bridge manages Bifrost MCP client connections, periodic tool discovery,
@@ -166,9 +179,19 @@ type Bridge struct {
 	gate              ZhengmingGate
 	onRegistryChanged func()
 	managerFactory    func(ctx context.Context, cfg schemas.MCPConfig) (MCPClientManager, error)
+	runner            runners.Runner
+	// prewarmTimeout overrides DefaultPrewarmTimeout (tests only: a fake
+	// streamer never answers, and a unit test must not sit on the real bound).
+	prewarmTimeout time.Duration
 
-	serversByID          map[string]config.MCPServerConfig
-	commandHashByServer  map[string]string
+	serversByID         map[string]config.MCPServerConfig
+	commandHashByServer map[string]string
+	// relayStatusPaths maps a server id to the file its relay writes
+	// diagnostics to. The bridge drains them in Reconcile and logs each entry:
+	// the relay's stderr is a dead pipe under BiFrost (see RelayStatusVar), so
+	// this file is the only channel through which an in-relay failure — e.g.
+	// the container replaced mid-flight — can reach the Court's log.
+	relayStatusPaths     map[string]string
 	clientNameToServerID map[string]string
 	serverIDToClientName map[string]string
 
@@ -247,8 +270,10 @@ func NewBridge(opts BridgeOpts) (*Bridge, error) {
 		gate:                 opts.Gate,
 		onRegistryChanged:    opts.OnRegistryChanged,
 		managerFactory:       opts.ManagerFactory,
+		runner:               opts.Runner,
 		serversByID:          serversByID,
 		commandHashByServer:  commandHashByServer,
+		relayStatusPaths:     make(map[string]string),
 		clientNameToServerID: clientNameToServerID,
 		serverIDToClientName: serverIDToClientName,
 		servers:              servers,
@@ -259,6 +284,27 @@ func NewBridge(opts BridgeOpts) (*Bridge, error) {
 		rejected:             make(map[toolKey]string),
 		failed:               make(map[toolKey]string),
 	}, nil
+}
+
+// SetRunner re-binds the bridge to a replacement Court base runner. The runner
+// is mutable (InitShellRunner rebuilds it; `just build-sandbox` closes and
+// removes the old container), so a dial that happens after a rebind must
+// address the new target — and a child still bound to the old, now-closed
+// container fails loudly rather than falling back to the host (edict 1166).
+func (b *Bridge) SetRunner(r runners.Runner) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.runner = r
+}
+
+// Runner returns the currently bound Court base runner. It exists so a caller
+// can verify the binding the dial will actually use — the runner is mutable,
+// and a bridge silently left on a closed container is exactly the failure this
+// seam must not have (edict 1166).
+func (b *Bridge) Runner() runners.Runner {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.runner
 }
 
 // Start connects configured stdio MCP servers via Bifrost and launches the
@@ -286,7 +332,35 @@ func (b *Bridge) Start(ctx context.Context) error {
 	factory := b.managerFactory
 	bifrostCfg := b.bifrostCfg
 	logger := b.logger
+	runner := b.runner
 	b.mu.Unlock()
+
+	// MCP stdio children are sandboxed iff the Court's base runner is a
+	// *PodmanRunner (see BridgeOpts.Runner). Sandboxing means the transport
+	// spawns an asimi relay that execs the server inside the container; the
+	// container is ensured and each binary resolved BEFORE the dial, because
+	// PodmanRunner creates its container lazily and a missing binary would
+	// otherwise present as a silently empty server (edict 1166).
+	streamer, sandboxed, streamerErr := sandboxStreamer(runner)
+	switch {
+	case streamerErr != nil:
+		// A runner that reports podman but cannot stream into its sandbox fails
+		// CLOSED: dial nothing rather than let the transport spawn on the host,
+		// which would grant strictly more authority than the mandate allowed.
+		for _, srv := range b.cfg.Servers {
+			logger.Error("mcp server will not be dialed: base runner cannot stream into its sandbox",
+				"server_id", srv.ID, "error", streamerErr)
+		}
+		bifrostCfg.ClientConfigs = nil
+	case sandboxed:
+		sandboxCfg, failures := b.sandboxDialConfig(bridgeCtx, streamer)
+		for serverID, err := range failures {
+			logger.Error("mcp server will not be dialed",
+				"server_id", serverID, "container", streamer.SandboxTarget().Container, "error", err)
+		}
+		bifrostCfg = sandboxCfg
+		b.prewarmSandboxedServers(bridgeCtx, streamer, sandboxCfg.ClientConfigs)
+	}
 
 	var (
 		mgr MCPClientManager

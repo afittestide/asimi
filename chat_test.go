@@ -3,7 +3,9 @@ package main
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/afittestide/asimi/court"
 	"github.com/afittestide/asimi/internal/runners"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/stretchr/testify/assert"
@@ -825,6 +827,98 @@ func TestHandleToolCallError_UserDeniedUsesBlockedIcon(t *testing.T) {
 	assert.True(t, chat.contentDirty, "denied error should mark content dirty")
 }
 
+func TestHandleToolCallError_RendersTheStatedReason(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+
+	chat.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID: "tc-reason", ToolName: "run_shell_command", Formatted: "run this",
+	})
+
+	// A reason the formatted call does not already carry must reach the frame:
+	// the Ruler cannot act on an error he cannot read.
+	chat.HandleToolCallError(runners.ToolCallErrorMsg{
+		CallID:    "tc-reason",
+		ToolName:  "run_shell_command",
+		Formatted: "run this",
+		Error:     "request ruler intent approval",
+	})
+
+	assert.Contains(t, chat.Messages[0].Content, "⁉️")
+	assert.Contains(t, chat.Messages[0].Content, "request ruler intent approval",
+		"the stated error must be rendered, not discarded")
+
+	// A reason the formatted call already carries is not duplicated.
+	chat.HandleToolCallError(runners.ToolCallErrorMsg{
+		CallID:    "tc-dup",
+		ToolName:  "shell",
+		Formatted: "shell: boom",
+		Error:     "boom",
+	})
+	assert.Equal(t, "⁉️ shell: boom", chat.Messages[len(chat.Messages)-1].Content,
+		"an error already in the formatted line must not be appended twice")
+}
+
+// TestHandleRulerRevision_SettlesTheScheduledCall pins the frame half of a
+// Ruler revision: the 📋 scheduled call becomes the ✎ notice, with no error
+// icon and no leftover index to settle later.
+func TestHandleRulerRevision_SettlesTheScheduledCall(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+
+	chat.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID: "tc-rev", ToolName: "request_ruler_intent_approval",
+		Formatted: "request ruler intent approval",
+	})
+
+	chat.HandleRulerRevision(court.RulerRevisionMsg{
+		CallID:  "tc-rev",
+		Message: "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	})
+
+	assert.Len(t, chat.Messages, 1, "the revision settles the scheduled line, it does not add one")
+	assert.Equal(t,
+		"✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+		chat.Messages[0].Content)
+	_, exists := chat.GetToolCallMessageIndex("tc-rev")
+	assert.False(t, exists, "the scheduled call is settled, not left dangling")
+}
+
+// TestHandleToolCallError_BoundsTheReasonForAnElidedGiven pins the PROPERTY the
+// failed-given path depends on: the renderer bounds the reason it appends, so a
+// stated error carrying the whole given cannot undo the deliberate elision of
+// the chat line. The fields stay full; only the rendered line is bounded.
+func TestHandleToolCallError_BoundsTheReasonForAnElidedGiven(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+
+	// The exact shape court/ritual.go produces for a failed `given`: an elided
+	// line plus a reason naming the raw text in full.
+	raw := "!echo " + strings.Repeat("x", 300)
+	chat.HandleToolCallError(runners.ToolCallErrorMsg{
+		CallID:    "tc-given",
+		ToolName:  "echo",
+		Formatted: raw[:57] + "...",
+		Input:     raw,
+		Error:     `given "` + raw + `" failed: boom`,
+	})
+
+	require.Len(t, chat.Messages, 1)
+	rendered := chat.Messages[0].Content
+	// Unbounded, the append would be ~400 bytes (the whole given twice). The
+	// rendered line must stay well under that.
+	if len(rendered) >= len(raw) {
+		t.Errorf("the rendered line must not carry the raw given in full (%d bytes): %q",
+			len(rendered), rendered)
+	}
+	// The bound is exactly reasonChatLimit runes for the appended reason, on
+	// top of the icon, the elided form and the separator.
+	limit := utf8.RuneCountInString("⁉️ ") + 60 + len(": ") + reasonChatLimit
+	if got := utf8.RuneCountInString(rendered); got > limit {
+		t.Errorf("the rendered line must stay bounded (<=%d runes), got %d", limit, got)
+	}
+	// The cause at the tail survives truncation, so the line still says why.
+	assert.Contains(t, rendered, "boom",
+		"a bounded reason must keep its tail, where the cause lives")
+}
+
 func TestHandleToolCallAborted_UpdatesAndClearsIndex(t *testing.T) {
 	chat := NewChatComponent(80, 20, false)
 
@@ -1334,4 +1428,193 @@ func TestToolCallLingAttribution(t *testing.T) {
 	assert.Contains(t, tc.Messages[0].Content, "[L1] ✓ tbl_idx()")
 	assert.Contains(t, tc.Messages[1].Content, "[L2] ✓ tbl_fb()")
 	assert.Equal(t, "✓ tbl_plain()", tc.Messages[2].Content)
+}
+
+// ===== Content cleaning at the pipeline entry (edict 1167) =====
+
+// TestAppendShellProgress_CRCollapseAcrossChunkSplit feeds a CR-updated
+// progress stream the way production delivers it: the CR is the last byte of
+// one chunk and the redraw opens the next. The rendered frame must contain no
+// bare carriage return, and the settled line must show the final progress
+// value exactly once. A per-chunk collapse reproduces the bug this catches:
+// cleaning only chunk N leaves the CR to be swallowed with its prefix.
+func TestAppendShellProgress_CRCollapseAcrossChunkSplit(t *testing.T) {
+	chat := NewChatComponent(100, 30, false)
+	chat.Clear()
+
+	chat.AppendShellProgress("git checkout --progress .", "Updating files:  27% (2824/10459)\r")
+	chat.AppendShellProgress("git checkout --progress .", "Updating files: 100% (10459/10459), done.\n")
+	chat.UpdateContent()
+
+	frame := chat.Viewport.View()
+	assert.NotContains(t, frame, "\r", "no bare carriage return may reach the frame")
+	assert.NotContains(t, frame, "\x1b", "no control character may reach the frame")
+	assert.Equal(t, 1, strings.Count(frame, "Updating files: 100% (10459/10459), done."),
+		"the settled line must show the final progress value once")
+	assert.NotContains(t, frame, "2824/10459", "the superseded segment must be gone")
+}
+
+// TestAppendShellProgress_MultiLineCRCollapsePerLine proves the collapse is
+// per line: a genuine multi-line command keeps its earlier lines, and only the
+// CR-bearing line settles to its last segment. A "drop everything before the
+// last CR in the message" hack fails this assertion.
+func TestAppendShellProgress_MultiLineCRCollapsePerLine(t *testing.T) {
+	chat := NewChatComponent(100, 30, false)
+	chat.Clear()
+
+	chat.AppendShellProgress("cmd", "first line\nsecond: 10%\rsecond: 50%\rsecond: 100%\nthird line\n")
+	chat.UpdateContent()
+
+	frame := chat.Viewport.View()
+	assert.NotContains(t, frame, "\r")
+	assert.Contains(t, frame, "first line", "earlier lines must survive")
+	assert.Contains(t, frame, "second: 100%", "the CR-bearing line settles to its last segment")
+	assert.NotContains(t, frame, "second: 10%", "earlier segments of that line are gone")
+	assert.Contains(t, frame, "third line", "later lines must survive")
+}
+
+// TestRenderCleansNonProgressContent pins the seam, not the shell path: a
+// streamed chunk (non-progress) carrying a non-CR control character and an
+// escape sequence must be cleaned where content enters the render pipeline.
+func TestRenderCleansNonProgressContent(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+
+	chat.AddAIChunk("hello\x07 world \x1b[31mred\x1b[0m")
+	chat.UpdateContent()
+
+	frame := chat.Viewport.View()
+	assert.NotContains(t, frame, "\x07", "a bell control character must not reach the frame")
+	assert.NotContains(t, frame, "\x1b", "a user escape sequence must not reach the frame")
+	assert.Contains(t, frame, "hello world red", "printable text survives the cleaning")
+
+	// The tool-result path is cleaned at the same seam.
+	chat2 := NewChatComponent(80, 20, false)
+	chat2.Clear()
+	chat2.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID:    "c1",
+		ToolName:  "grep",
+		Formatted: "grep: ok\x1b[0m",
+		Result:    "\x1b[32mgreen\x1b[0m\x07",
+	})
+	chat2.UpdateContent()
+	frame2 := chat2.Viewport.View()
+	assert.NotContains(t, frame2, "\x1b")
+	assert.NotContains(t, frame2, "\x07")
+}
+
+// TestSanitizeMessageContent_Direct pins the ordering and idempotency of the
+// sanitizer itself: CRLF first, then per-line last-segment collapse, then
+// control stripping; running it twice changes nothing.
+func TestSanitizeMessageContent_Direct(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"crlf normalised", "a\r\nb", "a\nb"},
+		{"cr collapses to last segment", "a\rb", "b"},
+		{"cr inside one line, lines kept", "x\ny\rz\nw", "x\nz\nw"},
+		{"trailing cr keeps visible text", "a\r", "a"},
+		{"control characters stripped, tab and newline kept", "a\x01\tb\x7fc\n", "a\tbc\n"},
+		{"escape sequence stripped with its payload", "a\x1b[31mb\x1b[0mc", "abc"},
+		{"idempotent", "a\rb\x07c", "bc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeMessageContent(tc.in)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, got, sanitizeMessageContent(got), "must be idempotent")
+		})
+	}
+}
+
+// TestUpdateContent_CleansTableToolResult pins the content boundary for the
+// table branch of UpdateContent: a markdown_table tool result carries raw
+// title/column/cell strings (tian_ledger's detail column is ritual step
+// output, which carries ANSI), and they reach the frame without passing
+// through renderSystemMessage. No carriage return and no terminal control
+// character may reach the frame from a table either.
+func TestUpdateContent_CleansTableToolResult(t *testing.T) {
+	// Escapes are JSON-encoded so the envelope decodes to real control bytes.
+	// The payload sequences are named exactly, so the assertion is robust
+	// against renderer-emitted styling in markdown mode.
+	const envelope = `{"format":"markdown_table","title":"Heads\rup",` +
+		`"columns":["id","det\u0007ail"],` +
+		`"rows":[["1","ok\u001b[31mred\u001b[0m\u0007bell"]]}`
+
+	for _, md := range []bool{false, true} {
+		name := "plain"
+		if md {
+			name = "markdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			chat := NewChatComponent(100, 30, md)
+			chat.Clear()
+			chat.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+				CallID: "tc-table-clean", ToolName: "tian_ledger",
+				Result: envelope, Formatted: "Found 1 events",
+			})
+			chat.UpdateContent()
+
+			frame := chat.Viewport.View()
+			assert.NotContains(t, frame, "\r", "no carriage return may reach the frame via a table")
+			assert.NotContains(t, frame, "\x1b[31m", "no escape sequence may reach the frame via a table")
+			assert.NotContains(t, frame, "\x07", "no control character may reach the frame via a table")
+			assert.Contains(t, frame, "ok", "printable table text survives the cleaning")
+			assert.Contains(t, frame, "detail", "the cleaned column header survives")
+		})
+	}
+
+	// A component too narrow for even a minimal table degrades to the tool's
+	// Formatted line (renderTableMessage's Fallback). That line is
+	// tool-controlled too and must be cleaned on the same boundary.
+	t.Run("narrow fallback", func(t *testing.T) {
+		chat := NewChatComponent(10, 20, true)
+		chat.Clear()
+		chat.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+			CallID: "tc-table-narrow", ToolName: "tian_ledger",
+			Result:    envelope,
+			Formatted: "Found \x1b[31m1\x07 event\r",
+		})
+		chat.UpdateContent()
+
+		frame := chat.Viewport.View()
+		assert.Contains(t, frame, "Found 1",
+			"too narrow for a table: the Formatted fallback line is what renders")
+		assert.NotContains(t, frame, "detail",
+			"the column header must not render when the fallback branch is taken")
+		assert.NotContains(t, frame, "\x1b[31m", "a narrow fallback must not carry an escape sequence")
+		assert.NotContains(t, frame, "\x07", "a narrow fallback must not carry a control character")
+		assert.NotContains(t, frame, "\r", "a narrow fallback must not carry a carriage return")
+	})
+}
+
+// TestShellCommandResult_CleanedBeforePrefixAndRawHistoryRaw pins the two
+// consequences the edict states for AddShellCommandResult: output is cleaned
+// before the per-line tree prefixes are attached (a collapse after prefixing
+// would eat the prefix), and raw history stays byte-for-byte raw so the record
+// of what the command really emitted survives for diagnosis.
+func TestShellCommandResult_CleanedBeforePrefixAndRawHistoryRaw(t *testing.T) {
+	chat := NewChatComponent(100, 30, false)
+	chat.Clear()
+
+	const rawOutput = "Updating files:  27% (2824/10459)\rUpdating files: 100% (10459/10459), done.\nsecond line\n"
+	chat.AddShellCommandResult(shellCommandResultMsg{
+		command:  "git checkout --progress .",
+		output:   rawOutput,
+		exitCode: "0",
+	})
+
+	frame := chat.Viewport.View()
+	assert.NotContains(t, frame, "\r", "no carriage return may reach the frame")
+	assert.NotContains(t, frame, "2824/10459", "the superseded segment must be gone")
+	assert.Contains(t, frame, treeMidPrefix+"Updating files: 100% (10459/10459), done.",
+		"the tree prefix must survive the collapse — cleaning happens before prefixing")
+	assert.Contains(t, frame, treeFinalPrefix+"second line",
+		"line structure is preserved and the final line keeps its final prefix")
+
+	raw := strings.Join(chat.GetRawHistory(), "\n")
+	assert.Contains(t, raw, "2824/10459)\rUpdating files",
+		"raw history must stay byte-for-byte raw")
 }

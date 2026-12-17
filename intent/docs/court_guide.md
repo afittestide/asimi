@@ -616,8 +616,12 @@ Lings track their progress through the execution plan:
 
 - `pending` — Not yet started
 - `in_progress` — Currently being worked on
-- `completed` — Successfully finished
+- `done` — Successfully finished
 - `blocked` — Waiting on dependency or Zhengming
+
+> The code's vocabulary is exact: a finished ling is `done`. Older material that
+> says `completed` is stale. See
+> [Lings](../guides/ruler/src/concepts/lings.md).
 
 ### Judge Verdicts
 
@@ -670,9 +674,10 @@ These events are recorded for traceability and debugging but do not trigger subs
 | `ritual_started` | Marks ritual invocation |
 | `ritual_completed` | Marks successful ritual completion |
 | `ritual_failed` | Marks ritual failure after retries |
-| `ritual_step_started` | Tracks step execution start |
-| `ritual_step_completed` | Tracks step execution success |
-| `ritual_step_failed` | Tracks step execution failure |
+| `step_started` | Tracks step execution start |
+| `step_completed` | Tracks step execution success |
+| `step_failed` | Tracks step execution failure |
+| `ruler_revised_intent` | Records the Ruler's saved intent revision at the consent gate (a decision, not a step failure) |
 | `zhengming_needed` | Records clarification request |
 | `edict_cancelled` | Records edict cancellation |
 
@@ -915,9 +920,10 @@ The Court maintains a central event registry. Ministers subscribe to event types
 | `manifest_rejected` | Judge, Chancellor | Forge |
 | `verdict_delivered` | Judge | Chancellor, Chancellor |
 | `precedent_recorded` | Chancellor | Chancellor |
-| `ritual_step_started` | Ritual Runner | — |
-| `ritual_step_completed` | Ritual Runner | — |
-| `ritual_step_failed` | Ritual Runner | — |
+| `step_started` | Ritual Runner | — |
+| `step_completed` | Ritual Runner | — |
+| `step_failed` | Ritual Runner | — |
+| `ruler_revised_intent` | Ritual Runner | — |
 
 ### Tool-Level Isolation
 
@@ -1017,14 +1023,19 @@ env = ["TERM=xterm-256color"]
 ```
 
 **Lifecycle & Security Boundaries:**
-1. **Trust-Dialog Gating (`SeamMCPServer`):** Because `stdio` MCP servers run
-   unsandboxed on the host, every `[[mcp.servers]]` entry appears in the
-   launch-time trust dialog and starts **off by default**. A server is admitted
-   by ticking its own row **or by "Allow all"**, which grants every requested
-   seam *except* host execution (`SeamHostExec`, the only seam `ToggleAllowAll`
-   skips). Under `RestrictiveMandate` (headless / no-dialog) zero servers spawn.
-2. **Non-Blocking Boot & Reconciliation:** Once granted via `ApplyMandate`,
-   the Court boots Bifrost's `MCPManager` asynchronously and runs periodic
+1. **In-Sandbox Spawn, No Trust-Dialog Gate:** MCP `stdio` children spawn inside
+   the sandbox and execute through the project runner (edict 1166), so they
+   exercise only the authority the sandbox already governs — the mounts and
+   passthrough env the Ruler granted, and the host-execution grant they did not.
+   `[[mcp.servers]]` is therefore **not a trust-dialog seam**: no row is
+   presented, no `Selections` key grants or denies a server, and no mandate
+   strips one — `BuildMandate` and `RestrictiveMandate` (headless / no-dialog)
+   keep every configured server. The dial happens only once a mandate is **bound**
+   (bind-then-boot), so the container is never created under the raw requested
+   config; the container records the granted authority (`asimi.authority`) and a
+   changed grant recreates it and re-dials the bridge.
+2. **Non-Blocking Boot & Reconciliation:** Once a mandate is bound, the Court
+   boots Bifrost's `MCPManager` asynchronously and runs periodic
    reconciliation over `GetToolPerClient` to detect added, modified, or
    removed tools.
 3. **Isolated Rites Classification & `propose` Sealing:** Newly discovered or
@@ -1068,8 +1079,13 @@ Check the Tian events to see what happened:
 You: What happened with the logout feature?
 
 Secretary: [Uses tian_ledger tool for edict issue-123]
-  Events show: ritual_step_failed at step "build" - compilation error
+  Events show: step_failed at step "build" - compilation error
 ```
 
-For advanced queries, ask the Secretary to run `asimisql` with raw SQL.
+A Ruler revision at the intent gate is **not** one of these: saving an edit in
+`$EDITOR` records `ruler_revised_intent` (with the byte count saved), never
+`step_failed`, and the frame prints `✎ Ruler revised the intent — saved
+(N bytes), back with the Chancellor` rather than a `Failed:` line. The pass that
+follows is labelled a revision pass.
 
+For advanced queries, ask the Secretary to run `asimisql` with raw SQL.

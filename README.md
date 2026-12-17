@@ -161,38 +161,24 @@ Asimi mimics the vi/vim/neovim interface and extends the traditional modes:
 
 ## 🛠️ Development
 
-Asimi's roadmap can be found in ./intent/docs/roadmap.md .
+Asimi's roadmap can be found in [intent/docs/roadmap.md](intent/docs/roadmap.md).
 
-### Contributor Installation
+**To develop Asimi itself, start with [CONTRIBUTING.md](CONTRIBUTING.md)** — it
+covers setup, the recipes, commit format, the seal chain, and the expectations
+placed on contributions.
 
-To develop Asimi itself:
+The short version:
 
-1. **Fork and clone:**
-   ```bash
-   gh repo fork afittestide/asimi --clone
-   cd asimi
-   ```
+```bash
+gh repo fork afittestide/asimi --clone
+cd asimi
+just bootstrap        # goimports, govulncheck, and C headers a tagless build needs
+just build            # build binary
+just build-sandbox    # build the sandbox image
+just test             # run the suite
+```
 
-2. **Install dependencies:**
-   ```bash
-   just bootstrap    # Installs goimports, govulncheck, and (Debian/Ubuntu) the C headers a tagless build needs
-   ```
-
-3. **Build and run:**
-   ```bash
-   just build        # Build binary
-   just run          # Run with debug logging to ./asimi.log
-   ```
-
-4. **Initialize sandbox (first run):**
-   ```bash
-   just build-sandbox
-   ```
-
-5. **Run tests:**
-   ```bash
-   just test
-   ```
+`just` with no arguments lists every recipe.
 
 ### Loopback Mode (Testing)
 
@@ -268,25 +254,21 @@ Asimi takes security seriously:
 
 ## 🤝 Contributing
 
-We welcome contributions! Here are some ways you can help:
+We welcome contributions — and we ask one thing of you first: **review your own
+work before sending it.** Curation is the contribution.
 
-1. **Report bugs** - Open an issue with details
-2. **Suggest features** - Share your ideas
-3. **Submit PRs** - Fix bugs or add features
+See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the full guide: how work arrives
+at the court, the commit-message format, the three seals a change must clear,
+and what we expect of contributions produced with AI tools.
 
-### Commit Message Style
+In brief:
 
-We use present progressive tense for commit messages:
+1. **Report bugs** — say what you observed, what you expected, and why it matters
+2. **Suggest features** — describe the problem, not just the solution
+3. **Submit PRs** — focused, self-reviewed, matching the existing style
 
-```bash
-# Good
-git commit -m "feat: adding markdown support"
-git commit -m "bug: fixing context overflow bug"
-
-# Avoid
-git commit -m "added markdown support"
-git commit -m "fixed context overflow bug"
-```
+The binding rules for code and commits live in [`AGENTS.md`](AGENTS.md). Where
+any other document disagrees with it, `AGENTS.md` is right.
 
 ## 📝 Configuration
 
@@ -309,8 +291,18 @@ After first run the user's file is loaded with all the defaults.
   - JSON format: `{"access_token":"...", "refresh_token":"...", "expiry":"...", "provider":"anthropic"}`
   - Base64-encoded JSON (useful if copying from keychain)
 - **`ANTHROPIC_BASE_URL`** - Custom base URL for Anthropic API (e.g., for proxy or custom endpoint)
+- **`OPENAI_BASE_URL`** - Custom base URL for the OpenAI chat endpoint (host root; e.g., a proxy or self-hosted compatible endpoint)
+- **`GEMINI_BASE_URL`** - Custom base URL for the Gemini chat endpoint (host root); both the `googleai` and `gemini` provider keys resolve to it
+- **`OLLAMA_HOST`** - Address of the local Ollama daemon asimi probes for detection and model listing (default `http://localhost:11434`); this is not the chat endpoint
 - **`OPENAI_API_KEY`** - API key for OpenAI GPT models
 - **`GEMINI_API_KEY`** - API key for Google Gemini models
+
+Base URL notes:
+
+- A base URL is the **host root** — do not include `/v1`. Three normalizations apply automatically: a trailing slash, a trailing `/v1` (case-insensitive), and a missing `https://` scheme (which gets `https://` prepended).
+- Convention `<PROVIDER>_BASE_URL`: a non-standard provider key with `<PROVIDER>_BASE_URL` set is configured as a custom OpenAI-compatible provider, and you still choose `provider` and `model`.
+- `llm.base_url` in `asimi.conf` wins over `<PROVIDER>_BASE_URL` and its named equivalents. This does not apply to `OLLAMA_HOST`, which is not part of the chat-URL precedence chain.
+- Endpoints on a private network need `llm.allow_private_network = true`.
 
 **Vertex AI (Google Cloud) — via gcloud ADC:**
 - `GOOGLE_CLOUD_PROJECT` - GCP project ID (required for Vertex AI; falls back to `gcloud config get-value project`)

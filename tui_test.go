@@ -7473,12 +7473,85 @@ func TestRitualStepFailed_ClearsStreaming(t *testing.T) {
 		RitualName: "swift-strike",
 		StepName:   "forge",
 		Status:     "failed",
+		Message:    "cancelled by ruler",
 	}
 	newModel, _ := model.handleCustomMessages(msg)
 	updatedModel := newModel.(TUIModel)
 
 	tab = updatedModel.tabs.TabByTarget("e647")
 	assert.False(t, tab.Streaming, "Streaming should be cleared on step failure")
+
+	// The stated reason is rendered, not discarded.
+	chat := updatedModel.tabs.ChatByTab("e647")
+	assert.Contains(t, chat.Messages[len(chat.Messages)-1].Content, "cancelled by ruler",
+		"a failed step must print its stated reason")
+}
+
+// TestRulerRevision_RendersAsADecision pins the frame's half of the revision:
+// the ✎ line appears, no failure styling does, and the pass that follows is
+// labelled a revision pass for both the Secretary's and the Chancellor's steps.
+func TestRulerRevision_RendersAsADecision(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	model.tabs.Add("Ritual:e647", "ritual", "e647")
+
+	// The revision notice settles the scheduled call; the step notification
+	// that follows only releases streaming, so the act prints once.
+	notice := court.RulerRevisionMsg{
+		ChannelID: "e647",
+		CallID:    "tc-gate",
+		Message:   "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	}
+	revision := court.RitualStepMsg{
+		ChannelID:  "e647",
+		RitualName: "drafting",
+		StepName:   "reviewing",
+		StepIndex:  1,
+		TotalSteps: 2,
+		Status:     "revised",
+		Message:    "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	}
+	newModel, _ := model.handleCustomMessages(notice)
+	newModel, _ = newModel.(TUIModel).handleCustomMessages(revision)
+	updatedModel := newModel.(TUIModel)
+
+	chat := updatedModel.tabs.ChatByTab("e647")
+	rendered := ""
+	for _, m := range chat.Messages {
+		rendered += m.Content + "\n"
+	}
+	assert.Equal(t, 1, strings.Count(rendered, "Ruler revised the intent"),
+		"the revision must be rendered exactly once, not once per event")
+	assert.Contains(t, rendered, "✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor")
+	assert.NotContains(t, rendered, "Failed:", "a Ruler revision must render no failure line")
+	assert.NotContains(t, rendered, "⁉️", "a Ruler revision must render no failed tool call")
+
+	// Both steps of the pass that follows are labelled a revision pass.
+	for _, step := range []court.RitualStepMsg{
+		{ChannelID: "e647", RitualName: "drafting", StepName: "drafting", StepIndex: 0, TotalSteps: 2,
+			Status: "started", RevisionPass: true},
+		{ChannelID: "e647", RitualName: "drafting", StepName: "reviewing", StepIndex: 1, TotalSteps: 2,
+			Status: "started", RevisionPass: true},
+	} {
+		newModel, _ = updatedModel.handleCustomMessages(step)
+		updatedModel = newModel.(TUIModel)
+	}
+	chat = updatedModel.tabs.ChatByTab("e647")
+	rendered = ""
+	for _, m := range chat.Messages {
+		rendered += m.Content + "\n"
+	}
+	assert.Contains(t, rendered, "✎ revision pass: step: 1/2: drafting",
+		"the Secretary's drafting step must be labelled a revision pass")
+	assert.Contains(t, rendered, "✎ revision pass: step: 2/2: reviewing",
+		"the Chancellor's reviewing step must keep the label in the same pass")
+	for _, line := range strings.Split(rendered, "\n") {
+		if strings.Contains(line, "step: 1/2: drafting") || strings.Contains(line, "step: 2/2: reviewing") {
+			assert.Contains(t, line, "revision pass",
+				"no step of the pass may render as a bare ritual reset: %q", line)
+		}
+	}
 }
 
 // TestMinisterCompletedError_ClearsStreaming verifies that when a minister
@@ -8919,12 +8992,11 @@ func TestMaybeScheduleRenderTick_NilChat(t *testing.T) {
 func TestToolCallScheduledMsg_DebouncedRenderScheduling(t *testing.T) {
 	model := newTestModel(t)
 
-	// Get the active chat
-	chat := model.tabs.ChatByTab("some-channel")
+	// Get the active chat (an empty channel is unaddressed and routes there)
+	chat := model.tabs.ActiveChat()
 	baseline := chat.Viewport.View()
 
 	newModel, cmd := model.handleCustomMessages(runners.ToolCallScheduledMsg{
-		ChannelID: "some-channel",
 		CallID:    "tc1",
 		ToolName:  "read_file",
 		Formatted: "read_file: test.go",
@@ -8933,7 +9005,7 @@ func TestToolCallScheduledMsg_DebouncedRenderScheduling(t *testing.T) {
 	updated := newModel.(TUIModel)
 
 	// The chat is dirty — deferred rendering.
-	chat = updated.tabs.ChatByTab("some-channel")
+	chat = updated.tabs.ActiveChat()
 	assert.True(t, chat.contentDirty, "ToolCallScheduled should mark content dirty")
 	assert.Equal(t, baseline, chat.Viewport.View(),
 		"ToolCallScheduled should NOT synchronously render")
@@ -10876,43 +10948,33 @@ func TestTrustDialog_HostExecNeedsItsOwnRow(t *testing.T) {
 		"the dialog must not claim the seam is ungated now that it is gated")
 }
 
-func TestTrustDialog_MCPServerNeedsItsOwnRow(t *testing.T) {
-	seams := append(trustDialogSeams(), config.Seam{
-		Kind:  config.SeamMCPServer,
-		Label: "term (asimi-term-mcp) [env: TERM=xterm]",
-		MCPServer: config.MCPServerConfig{
-			ID:      "term",
-			Command: []string{"asimi-term-mcp"},
-			Env:     []string{"TERM=xterm"},
-		},
-	})
+// TestTrustDialog_HasNoMCPServerRow pins edict 1166: configured MCP servers are
+// not a seam. Their children run inside the sandbox through the project runner,
+// so the dialog must not present a row for them, "Allow all" must not mention
+// them, and no MCP selection key exists to grant or deny.
+func TestTrustDialog_HasNoMCPServerRow(t *testing.T) {
+	seams := trustDialogSeams()
 	d := NewTrustDialog(seams)
-	mcpRow := len(seams) - 1
-
-	assert.Empty(t, d.Selections().MCPServers, "MCP servers must start ungranted")
-	assert.True(t, d.Covers("term"))
-
-	d.ToggleAllowAll()
-	assert.True(t, d.Selections().MCPServers["term"],
-		"Allow all grants unsandboxed MCP servers as requested assets")
-	assert.True(t, d.granted[mcpRow], "the MCP server row is ticked under Allow all")
-	assert.True(t, d.granted[0], "ordinary sandbox seams are still granted by Allow all")
-
-	// Unticking the MCP row after Allow all revokes just that server.
-	d.cursor = mcpRow
-	d.Toggle()
-	assert.False(t, d.Selections().MCPServers["term"], "unticking the row revokes the grant")
-
-	// Ticking the MCP row by name grants it without Allow all.
-	d.Toggle()
-	assert.True(t, d.Selections().MCPServers["term"], "ticking the MCP server row explicitly grants it")
-
-	d.Toggle()
-	assert.False(t, d.Selections().MCPServers["term"], "unticking the row revokes the grant")
 
 	rendered := NewTrustDialog(seams).Render(100)
-	assert.Contains(t, rendered, "mcp term (asimi-term-mcp)")
-	assert.Contains(t, rendered, "OFF the sandbox")
+	assert.NotContains(t, rendered, "mcp ",
+		"the dialog must not offer an MCP row: the child runs inside the sandbox")
+	assert.NotContains(t, rendered, "asimi-term-mcp")
+
+	// Allow all grants every requested asset and nothing else — no MCP key can
+	// appear in the answer, because Selections has none. A mount key's value is
+	// the WRITE grant; Allow all supplies reach, so the keys are present and
+	// false.
+	d.ToggleAllowAll()
+	sel := d.Selections()
+	ghWritable, ghPresent := sel.Mounts["/home/u/.config/gh"]
+	assert.True(t, ghPresent, "Allow all must grant reach to the requested mount")
+	assert.False(t, ghWritable, "Allow all must not open a mount for writing")
+	assert.True(t, sel.Env["GOOGLE_APPLICATION_CREDENTIALS"])
+
+	// Covers still answers for the rows the dialog does present.
+	assert.True(t, d.Covers("/home/u/.config/gh"))
+	assert.False(t, d.Covers("term"), "an MCP server is not a dialog seam")
 }
 
 // TestLoadTrustSeams_RetriesPeerDisconnect pins the second transient branch:
@@ -13015,4 +13077,441 @@ func TestCommandProgressEmptyChannelRendersInActiveTab(t *testing.T) {
 
 	assert.Contains(t, model.tabs.Content().Chat.Viewport.View(), "12",
 		"`:!` progress (empty channel) must render in the active tab")
+}
+
+// ===== Addressed-event routing, drop record and the terminal-event exception (edict 1167) =====
+
+// TestAddressedEvent_TablessChannelIsNeverPainted proves the drop rule: a
+// channel-addressed event for a channel with no tab (the tabless "rites"
+// channel) adds a message to NO chat, not the active one and not any other.
+func TestAddressedEvent_TablessChannelIsNeverPainted(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	// "rites" has no default tab (DefaultTabIDs = forge, secretary, judge, chancellor).
+	require.Nil(t, model.tabs.TabByTarget("rites"))
+
+	counts := func(m *TUIModel) map[string]int {
+		out := map[string]int{}
+		for _, tab := range m.tabs.tabs {
+			out[tab.Target] = len(tab.Content.Chat.Messages)
+		}
+		return out
+	}
+	before := counts(model)
+
+	newModel, _ := model.handleCustomMessages(court.RitualStepMsg{
+		ChannelID:  "rites",
+		RitualName: "mcp-classification",
+		Status:     "started",
+		StepName:   "classify",
+	})
+	after := newModel.(TUIModel)
+
+	assert.Equal(t, before, counts(&after),
+		"an addressed event for a tabless channel must not paint into any chat")
+	assert.Nil(t, after.tabs.TabByTarget("rites"),
+		"no tab may be invented for a tabless channel")
+}
+
+// TestAddressedEvent_ExistingTabLandsOnlyThere proves the other half: an
+// addressed event whose channel HAS a tab lands on that tab alone.
+func TestAddressedEvent_ExistingTabLandsOnlyThere(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	model.tabs.Add("Ritual:e42", "ritual", "e42")
+	forgeBefore := len(model.tabs.ChatByTab("forge").Messages)
+	judgeBefore := len(model.tabs.ChatByTab("judge").Messages)
+
+	newModel, _ := model.handleCustomMessages(runners.ToolCallScheduledMsg{
+		ChannelID: "e42",
+		CallID:    "c1",
+		ToolName:  "read_file",
+		Formatted: "read_file: x.go",
+	})
+	after := newModel.(TUIModel)
+
+	require.Len(t, after.tabs.ChatByTab("e42").Messages, 1,
+		"the addressed tab must receive the event")
+	assert.Equal(t, forgeBefore, len(after.tabs.ChatByTab("forge").Messages))
+	assert.Equal(t, judgeBefore, len(after.tabs.ChatByTab("judge").Messages))
+}
+
+// TestAddressedEvent_DropLeavesSlogRecord pins assertion (i) of the drop rule:
+// a dropped addressed event leaves an attributable slog record on a surface
+// that exists — assert the log line, not a chat marker.
+func TestAddressedEvent_DropLeavesSlogRecord(t *testing.T) {
+	var buf capitalBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prev)
+
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	_, _ = model.handleCustomMessages(court.RitualStepMsg{
+		ChannelID:  "rites",
+		RitualName: "mcp-classification",
+		Status:     "started",
+	})
+
+	logged := buf.String()
+	assert.Contains(t, logged, "rites", "the drop record must name the channel")
+	assert.Contains(t, logged, "RitualStepMsg", "the drop record must name the message type")
+	assert.Contains(t, logged, "mcp-classification", "the drop record must carry identifying content")
+}
+
+// TestAddressedEvent_FailureOnTablessChannelToastsWarning pins assertion (ii):
+// a MinisterCompletedMsg{Error} on the tabless "rites" channel raises a
+// warning toast that NAMES its channel, and no chat gains a message.
+func TestAddressedEvent_FailureOnTablessChannelToastsWarning(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	counts := func(m *TUIModel) int {
+		total := 0
+		for _, tab := range m.tabs.tabs {
+			total += len(tab.Content.Chat.Messages)
+		}
+		return total
+	}
+	before := counts(model)
+
+	newModel, _ := model.handleCustomMessages(court.MinisterCompletedMsg{
+		ChannelID:  "rites",
+		MinisterID: "rites",
+		Error:      errors.New("classification failed"),
+	})
+	updated := newModel.(TUIModel)
+
+	require.NotEmpty(t, updated.commandLine.toasts, "the failure class must toast")
+	toast := updated.commandLine.toasts[len(updated.commandLine.toasts)-1]
+	assert.Equal(t, "warning", toast.Type)
+	assert.True(t, strings.HasPrefix(toast.Message, "rites:"),
+		"the channel name must lead the toast so truncation cannot eat the attribution: %q", toast.Message)
+	assert.Contains(t, toast.Message, "classification failed")
+
+	assert.Equal(t, before, counts(&updated),
+		"the failure must not be painted into any chat")
+}
+
+// TestAddressedEvent_TerminalRitualGuardStillActive pins assertion (iii): the
+// single documented exception to the drop rule — a TERMINAL ritual status on a
+// tabless channel still writes one channel-named line to the active tab.
+func TestAddressedEvent_TerminalRitualGuardStillActive(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	active := model.tabs.ActiveChat()
+	before := len(active.Messages)
+
+	newModel, _ := model.handleCustomMessages(court.RitualStepMsg{
+		ChannelID:  "rites",
+		RitualName: "mcp-classification",
+		Status:     "ritual_failed",
+		Message:    "boom",
+	})
+	updated := newModel.(TUIModel)
+
+	active = updated.tabs.ActiveChat()
+	require.Equal(t, before+1, len(active.Messages),
+		"the terminal-event guard is the one exception that keeps a terminal status visible")
+	last := active.Messages[len(active.Messages)-1]
+	assert.Contains(t, last.Content, "rites",
+		"the exception's line must name the channel it belongs to")
+}
+
+// TestChatByTab_StrictAndActiveChat pins the strictness of ChatByTab: nil for
+// an unknown non-empty target, the active chat for an empty target, and the
+// matching tab otherwise.
+func TestChatByTab_StrictAndActiveChat(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	assert.Nil(t, model.tabs.ChatByTab("no-such-channel"),
+		"an unknown non-empty target must yield nil, never the active tab")
+	assert.Same(t, model.tabs.ActiveChat(), model.tabs.ChatByTab(""),
+		"the empty target is the unaddressed case and resolves to the active chat")
+	assert.Same(t, model.tabs.TabByTarget("forge").Content.Chat, model.tabs.ChatByTab("forge"))
+}
+
+// capitalBuffer is a goroutine-safe bytes.Buffer for capturing slog output.
+type capitalBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *capitalBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *capitalBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestShellCommandStaysOnSubmittingTab proves the `:!` routing shape: submit
+// on one tab, switch tabs, then complete — the `$ command` line, the live
+// progress and the result all land on the SUBMITTING tab, never on whichever
+// tab is active at completion.
+func TestShellCommandStaysOnSubmittingTab(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	mock := &mockCourtClient{
+		runShellFn: func(ctx context.Context, in runners.Input) (runners.Output, error) {
+			return runners.Output{Output: "done\n", ExitCode: "0"}, nil
+		},
+	}
+	model.court = mock
+
+	// Submit on "forge".
+	require.True(t, model.tabs.SwitchToTarget("forge"))
+	newModel, cmd := model.handleShellCommand("!git checkout --progress .")
+	m := newModel.(TUIModel)
+	model = &m
+
+	submitTarget := model.tabs.ActiveTab().Target
+	require.Equal(t, "forge", submitTarget)
+
+	// The Ruler switches tabs while the command runs.
+	require.True(t, model.tabs.SwitchToTarget("judge"))
+	judgeBefore := len(model.tabs.ChatByTab("judge").Messages)
+
+	// Run the command closure: the input carries the submitting tab's target,
+	// so live progress routes there rather than to the active tab.
+	var resultMsg shellCommandResultMsg
+	for _, leaf := range collectBatchMsgs(cmd()) {
+		if res, ok := leaf.(shellCommandResultMsg); ok {
+			resultMsg = res
+		}
+	}
+	require.Len(t, mock.shellCalls, 1)
+	assert.Equal(t, "forge", mock.shellCalls[0].ChannelID,
+		"the `:!` command must carry the submitting tab's target")
+	assert.Equal(t, "forge", resultMsg.target,
+		"the result message must carry the submitting tab's target")
+
+	// Progress addressed to the submitting tab lands there, not on judge.
+	_, _ = model.handleCustomMessages(runners.CommandProgressMsg{
+		ChannelID: submitTarget,
+		Command:   "git checkout --progress .",
+		Chunk:     "Updating files: 50%\r",
+	})
+	forgeView := model.tabs.ChatByTab("forge").Viewport.View()
+	assert.Contains(t, forgeView, "Updating files: 50%",
+		"progress belongs to the submitting tab")
+	assert.NotContains(t, model.tabs.ChatByTab("judge").Viewport.View(), "Updating files: 50%",
+		"the active tab must not receive another tab's progress")
+
+	// Complete the command with the captured target; the live block is
+	// superseded by the authoritative capture, still on the submitting tab.
+	_, _ = model.handleCustomMessages(resultMsg)
+
+	forgeChat := model.tabs.ChatByTab("forge")
+	judgeChat := model.tabs.ChatByTab("judge")
+
+	var forgeBody strings.Builder
+	for _, msg := range forgeChat.Messages {
+		forgeBody.WriteString(msg.Content)
+		forgeBody.WriteString("\n")
+	}
+	assert.Contains(t, forgeBody.String(), "git checkout --progress .",
+		"the $ command line belongs to the submitting tab")
+	assert.Contains(t, forgeBody.String(), "done",
+		"the result belongs to the submitting tab")
+	assert.Equal(t, judgeBefore, len(judgeChat.Messages),
+		"the active tab at completion must gain nothing from another tab's command")
+}
+
+// TestAddressedEvent_ToolFailureClassToastsWarning pins the other two members
+// of the failure class the edict names: ToolCallErrorMsg and ToolCallAbortedMsg
+// on a tabless channel each raise a channel-named warning toast and paint into
+// no chat.
+func TestAddressedEvent_ToolFailureClassToastsWarning(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  tea.Msg
+		want string
+	}{
+		{
+			name: "tool error",
+			msg: runners.ToolCallErrorMsg{
+				ChannelID: "rites", CallID: "c1", ToolName: "grep",
+				Error: "boom", Formatted: "grep: error",
+			},
+			want: "grep",
+		},
+		{
+			name: "tool abort",
+			msg: runners.ToolCallAbortedMsg{
+				ChannelID: "rites", CallID: "c2", ToolName: "shell",
+				Reason: "aborted by ruler", Formatted: "shell: abort",
+			},
+			want: "shell",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newTestModel(t)
+			model.tabs.DismissWelcome()
+
+			total := func(m *TUIModel) int {
+				n := 0
+				for _, tab := range m.tabs.tabs {
+					n += len(tab.Content.Chat.Messages)
+				}
+				return n
+			}
+			before := total(model)
+
+			newModel, _ := model.handleCustomMessages(tc.msg)
+			updated := newModel.(TUIModel)
+
+			require.NotEmpty(t, updated.commandLine.toasts, "the failure class must toast")
+			toast := updated.commandLine.toasts[len(updated.commandLine.toasts)-1]
+			assert.Equal(t, "warning", toast.Type)
+			assert.True(t, strings.HasPrefix(toast.Message, "rites:"),
+				"the channel name must lead the toast: %q", toast.Message)
+			assert.Contains(t, toast.Message, tc.want)
+			assert.Equal(t, before, total(&updated),
+				"a dropped tool failure must not be painted into any chat")
+		})
+	}
+}
+
+// TestAddressedEvent_DropWithNilCommandLineDoesNotPanic pins the nil guard on
+// the drop path: some models (many in tests) carry no command line, and a
+// routing change must not turn a dropped failure into a nil panic.
+func TestAddressedEvent_DropWithNilCommandLineDoesNotPanic(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.commandLine = nil
+
+	require.NotPanics(t, func() {
+		_, _ = model.handleCustomMessages(court.MinisterCompletedMsg{
+			ChannelID: "rites", MinisterID: "rites",
+			Error: errors.New("classification failed"),
+		})
+	}, "a dropped failure on a nil command line must not panic")
+}
+
+// TestConnectionRestored_ClosedTabIsSkippedNotPanicked pins the nil-safe sweep
+// the strict ChatByTab accessor obliges: a tab closed while the connection was
+// down must be skipped, never turned into a nil dereference, on the reconnect
+// and daemon-restart paths.
+func TestConnectionRestored_ClosedTabIsSkippedNotPanicked(t *testing.T) {
+	t.Run("restore", func(t *testing.T) {
+		model := newTestModel(t)
+		model.court = &oracleCourtClient{instanceID: "instance-a"}
+		model.connDropPendingRetry = map[string]pendingRetry{
+			"closed-tab": {prompt: "lost prompt"},
+		}
+
+		require.NotPanics(t, func() {
+			_, _ = model.handleCustomMessages(connectionRestoredMsg{})
+		}, "a closed tab in the retry map must not panic on reconnect")
+	})
+
+	t.Run("daemon restarted", func(t *testing.T) {
+		model := newTestModel(t)
+		model.court = &oracleCourtClient{instanceID: "instance-b", restarted: true}
+		model.connDropPendingRetry = map[string]pendingRetry{
+			"closed-tab": {prompt: "lost prompt"},
+		}
+
+		require.NotPanics(t, func() {
+			_, _ = model.handleCustomMessages(connectionRestoredMsg{})
+		}, "a closed tab in the retry map must not panic when the daemon restarted")
+	})
+
+	t.Run("reconnect failed", func(t *testing.T) {
+		model := newTestModel(t)
+		model.court = &oracleCourtClient{instanceID: "instance-a"}
+		model.connDropPendingRetry = map[string]pendingRetry{
+			"closed-tab": {prompt: "lost prompt"},
+		}
+
+		require.NotPanics(t, func() {
+			_, _ = model.handleCustomMessages(connectionReconnectFailedMsg{})
+		}, "a closed tab in the retry map must not panic on a reconnect timeout")
+	})
+}
+
+// TestAddressedEvent_StreamDropRecordsEveryHandler pins rule (b) across the
+// whole stream lifecycle: every channel-addressed stream message that reaches
+// no tab leaves an attributable slog line — no handler may drop silently.
+func TestAddressedEvent_StreamDropRecordsEveryHandler(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  tea.Msg
+	}{
+		{"StreamCompleteMsg", court.StreamCompleteMsg{ChannelID: "rites", LingID: "ling-x"}},
+		{"StreamRetryWarnMsg", court.StreamRetryWarnMsg{ChannelID: "rites", Attempt: 1, Max: 3, Err: errors.New("transient")}},
+		{"StreamMaxTokensReachedMsg", court.StreamMaxTokensReachedMsg{ChannelID: "rites", Content: "cut"}},
+		{"StreamErrorMsg", court.StreamErrorMsg{ChannelID: "rites", Err: errors.New("boom")}},
+		{"StreamInterruptedMsg", court.StreamInterruptedMsg{ChannelID: "rites"}},
+		{"StreamStartMsg", court.StreamStartMsg{ChannelID: "rites"}},
+		{"StreamChunkMsg", court.StreamChunkMsg{ChannelID: "rites", Text: "late"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf capitalBuffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+			defer slog.SetDefault(prev)
+
+			model := newTestModel(t)
+			model.tabs.DismissWelcome()
+
+			total := func(m *TUIModel) int {
+				n := 0
+				for _, tab := range m.tabs.tabs {
+					n += len(tab.Content.Chat.Messages)
+				}
+				return n
+			}
+			before := total(model)
+
+			newModel, _ := model.handleCustomMessages(tc.msg)
+			updated := newModel.(TUIModel)
+
+			assert.Equal(t, before, total(&updated),
+				"an addressed stream event for a tabless channel must paint into no chat")
+			logged := buf.String()
+			assert.Contains(t, logged, "channel=rites",
+				"the drop record must name the channel")
+			assert.Contains(t, logged, tc.name,
+				"the drop record must name the message type")
+		})
+	}
+}
+
+// TestStreamDoneMsg_IsPureBookkeeping pins the documented decision for
+// StreamDoneMsg: it carries no displayable content and is a bookkeeping
+// sentinel, so it neither renders nor drops anything and logs nothing.
+func TestStreamDoneMsg_IsPureBookkeeping(t *testing.T) {
+	var buf capitalBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prev)
+
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	before := len(model.tabs.ActiveChat().Messages)
+	require.NotPanics(t, func() {
+		_, _ = model.handleCustomMessages(court.StreamDoneMsg{ChannelID: "rites"})
+		_, _ = model.handleCustomMessages(court.StreamDoneMsg{ChannelID: "forge"})
+	})
+	assert.Equal(t, before, len(model.tabs.ActiveChat().Messages),
+		"StreamDoneMsg must not render anything")
+	assert.NotContains(t, buf.String(), "StreamDoneMsg",
+		"StreamDoneMsg is a sentinel, not a dropped addressed event")
 }

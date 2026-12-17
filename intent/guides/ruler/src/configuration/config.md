@@ -76,12 +76,24 @@ Three of these deserve explanation:
 |----------|---------|
 | `ANTHROPIC_API_KEY` | Anthropic API key |
 | `ANTHROPIC_OAUTH_TOKEN` | Anthropic OAuth token (priority over keyring) |
-| `ANTHROPIC_BASE_URL` | Custom Anthropic endpoint |
+| `ANTHROPIC_BASE_URL` | Custom Anthropic chat endpoint (host root) |
+| `OPENAI_BASE_URL` | Custom OpenAI chat endpoint (host root) |
+| `GEMINI_BASE_URL` | Custom Gemini chat endpoint (host root); `googleai` and `gemini` both resolve to it |
+| `OLLAMA_HOST` | Local Ollama daemon address probed for detection and model listing (default `http://localhost:11434`); not the chat endpoint |
 | `OPENAI_API_KEY` | OpenAI API key |
 | `GEMINI_API_KEY` | Google Gemini API key |
 | `GOOGLE_CLOUD_PROJECT` | Vertex AI GCP project |
 | `GOOGLE_CLOUD_REGION` | Vertex AI region (default `global`) |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Service-account JSON path or JSON |
+
+Base URLs are the **host root** — no `/v1`. A trailing slash, a trailing `/v1`
+(case-insensitive), and a missing `https://` scheme are normalized
+automatically. The convention `<PROVIDER>_BASE_URL` configures a non-standard
+provider key as a custom OpenAI-compatible provider, while you still choose
+`provider` and `model`. `llm.base_url` in `asimi.conf` wins over
+`<PROVIDER>_BASE_URL` and its named equivalents; this does not apply to
+`OLLAMA_HOST`, which is not part of the chat-URL precedence chain. Endpoints on
+a private network need `llm.allow_private_network = true`.
 
 ### Development & testing
 
@@ -91,9 +103,9 @@ Three of these deserve explanation:
 | `ASIMI_SKIP_GIT_STATUS` | Skip git status checks |
 | `ASIMI_VERSION` | Override version string for testing |
 
-> **The full catalog**, including OAuth endpoint overrides
-> (`GOOGLE_CLIENT_ID`, `OPENAI_AUTH_URL`, …) and the sandbox-specific
-> variables, lives in `intent/docs/` and the in-terminal `:help config`.
+> **More environment variables**, including OAuth endpoint overrides
+> (`GOOGLE_CLIENT_ID`, `OPENAI_AUTH_URL`, …), are documented in the
+> in-terminal `:help config`.
 
 ## Logging
 

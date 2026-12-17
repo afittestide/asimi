@@ -1,9 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +18,7 @@ import (
 
 	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/internal/config"
+	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/storage"
 	bifrostmcp "github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -739,4 +745,553 @@ func TestBridge_SyncPollingDBCacheAndStopCleanup(t *testing.T) {
 	// Idempotent second Stop does not call Cleanup again.
 	require.NoError(t, bridge.Stop())
 	assert.Equal(t, int32(1), mgr.cleanupCalls.Load())
+}
+
+// fakeSandboxRunner is a Runner + SandboxStreamer used to prove WHERE an MCP
+// stdio child is addressed. It never touches podman: the container name and the
+// binary lookup are canned, so a test can assert the transport's command line
+// without a sandbox (edict 1166).
+type fakeSandboxRunner struct {
+	container   string
+	binaries    map[string]string
+	env         map[string]string
+	ensureErr   error
+	ensureCalls atomic.Int32
+	execCalls   atomic.Int32
+	execArgv    []string
+}
+
+func (f *fakeSandboxRunner) Run(context.Context, runners.Input) (runners.Output, error) {
+	return runners.Output{}, nil
+}
+func (f *fakeSandboxRunner) Restart(context.Context) error        { return nil }
+func (f *fakeSandboxRunner) Close(context.Context) error          { return nil }
+func (f *fakeSandboxRunner) AllowFallback(bool)                   {}
+func (f *fakeSandboxRunner) RunnerType() string                   { return "podman" }
+func (f *fakeSandboxRunner) GetOS() string                        { return "linux" }
+func (f *fakeSandboxRunner) SetMessageChannel(chan<- runners.Msg) {}
+func (f *fakeSandboxRunner) HealthCheck(context.Context) error    { return nil }
+
+func (f *fakeSandboxRunner) SandboxTarget() runners.SandboxTarget {
+	return runners.SandboxTarget{Container: f.container, Workdir: "/work"}
+}
+
+func (f *fakeSandboxRunner) EnsureContainer(context.Context) error {
+	f.ensureCalls.Add(1)
+	return f.ensureErr
+}
+
+func (f *fakeSandboxRunner) ContainerLookPath(_ context.Context, binary string) (string, error) {
+	path, ok := f.binaries[binary]
+	if !ok {
+		return "", fmt.Errorf("binary not found in sandbox container %s", f.container)
+	}
+	return path, nil
+}
+
+func (f *fakeSandboxRunner) ContainerEnv(_ context.Context, names []string) (map[string]string, error) {
+	out := make(map[string]string, len(names))
+	for _, name := range names {
+		if value, ok := f.env[name]; ok {
+			out[name] = value
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeSandboxRunner) ExecStream(_ context.Context, spec runners.ExecStreamSpec) (int, error) {
+	f.execCalls.Add(1)
+	f.execArgv = append([]string(nil), spec.Argv...)
+	return 0, nil
+}
+
+// dialedStdio returns the stdio config the bridge is about to hand Bifrost.
+func dialedStdio(t *testing.T, bridge *Bridge, runner runners.Runner) schemas.MCPConfig {
+	t.Helper()
+	streamer, ok, err := sandboxStreamer(runner)
+	require.NoError(t, err)
+	if !ok {
+		t.Fatalf("runner %T is not a sandbox streamer", runner)
+	}
+	cfg, failures := bridge.sandboxDialConfig(context.Background(), streamer)
+	require.Empty(t, failures)
+	return cfg
+}
+
+// TestBridge_SandboxRunnerAddressesContainer pins the spawn target: with a
+// sandbox runner injected via BridgeOpts, the child command/args address the
+// runner (an asimi relay carrying the container name) and are never the bare
+// configured binary. The injection, not a global, is what makes this provable.
+func TestBridge_SandboxRunnerAddressesContainer(t *testing.T) {
+	cfg := config.MCPConfig{
+		Servers: []config.MCPServerConfig{
+			{ID: "gopls", Command: []string{"gopls", "mcp"}},
+		},
+	}
+	runner := &fakeSandboxRunner{
+		container: "asimi-shell-daonb-asimi-1234",
+		binaries:  map[string]string{"gopls": "/go/bin/gopls"},
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: runner})
+	require.NoError(t, err)
+
+	stdioCfg := dialedStdio(t, bridge, runner)
+	require.Len(t, stdioCfg.ClientConfigs, 1)
+	stdio := stdioCfg.ClientConfigs[0].StdioConfig
+
+	assert.NotEqual(t, "gopls", stdio.Command, "a sandboxed child must never be a bare gopls")
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	assert.Equal(t, exe, stdio.Command, "the child must be this asimi binary, the relay")
+	assert.Equal(t, []string{RelaySubcommand}, stdio.Args)
+
+	require.Len(t, stdio.Envs, 1)
+	relay, err := relayTargetFromEnv(stdio.Envs)
+	require.NoError(t, err)
+	assert.Equal(t, runner.container, relay.Container, "the relay must address the Court's container")
+	assert.Equal(t, "/go/bin/gopls", relay.Command[0], "the relay must use the in-container binary path")
+	assert.Equal(t, []string{"mcp"}, relay.Args)
+	assert.Equal(t, int32(1), runner.ensureCalls.Load(), "the container must be ensured before the dial")
+}
+
+// TestBridge_HostRunnerSpawnsBareCommand pins the other half of the dispatch
+// rule: under genuine isolated-host the runner is a HostRunner and the child is
+// the bare configured command, exactly as before.
+func TestBridge_HostRunnerSpawnsBareCommand(t *testing.T) {
+	cfg := config.MCPConfig{
+		Servers: []config.MCPServerConfig{
+			{ID: "gopls", Command: []string{"gopls", "mcp"}},
+		},
+	}
+	host := runners.NewHostRunner(0, t.TempDir())
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: host})
+	require.NoError(t, err)
+
+	_, ok, err := sandboxStreamer(host)
+	require.NoError(t, err)
+	assert.False(t, ok, "a HostRunner must not be treated as a sandbox")
+
+	stdio := bridge.bifrostCfg.ClientConfigs[0].StdioConfig
+	assert.Equal(t, "gopls", stdio.Command)
+	assert.Equal(t, []string{"mcp"}, stdio.Args)
+}
+
+// TestBridge_SandboxedEnvNeverRejectedByHostCheck proves BiFrost's host-side
+// os.Getenv rejection cannot fire for a sandboxed server: a variable that exists
+// only inside the container is materialised as an inline KEY=value inside the
+// relay target, so no Envs entry is a bare name.
+func TestBridge_SandboxedEnvNeverRejectedByHostCheck(t *testing.T) {
+	const name = "SANDBOX_ONLY_TOKEN"
+	require.Empty(t, os.Getenv(name), "precondition: the variable must not exist on the host")
+
+	cfg := config.MCPConfig{
+		Servers: []config.MCPServerConfig{{
+			ID:      "gopls",
+			Command: []string{"gopls", "mcp"},
+			Env:     []string{name, "INLINE=1"},
+		}},
+	}
+	runner := &fakeSandboxRunner{
+		container: "asimi-shell-daonb-asimi-1234",
+		binaries:  map[string]string{"gopls": "/go/bin/gopls"},
+		env:       map[string]string{name: "from-sandbox"},
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: runner})
+	require.NoError(t, err)
+
+	stdio := dialedStdio(t, bridge, runner).ClientConfigs[0].StdioConfig
+
+	// BiFrost's own pre-spawn check: a bare name whose os.Getenv is empty is a
+	// hard error. Every env entry here must be inline.
+	for _, entry := range stdio.Envs {
+		envName, _, hasValue := strings.Cut(entry, "=")
+		assert.True(t, hasValue, "env entry %q must be inline", entry)
+		require.NotEmpty(t, envName)
+	}
+
+	relay, err := relayTargetFromEnv(stdio.Envs)
+	require.NoError(t, err)
+	assert.Contains(t, relay.Env, name+"=from-sandbox", "the value must come from the sandbox")
+	assert.Contains(t, relay.Env, "INLINE=1", "inline entries pass through")
+}
+
+// TestBridge_SandboxRefusalDoesNotFallBack proves a sandboxed child never
+// degrades to a host exec: when the container cannot be brought up (a void
+// mandate is the sharpest case) no client is dialed at all, and the refusal is
+// reported per server rather than replaced by a host spawn.
+func TestBridge_SandboxRefusalDoesNotFallBack(t *testing.T) {
+	cfg := config.MCPConfig{
+		Servers: []config.MCPServerConfig{
+			{ID: "gopls", Command: []string{"gopls", "mcp"}},
+		},
+	}
+	runner := &fakeSandboxRunner{
+		container: "asimi-shell-daonb-asimi-1234",
+		binaries:  map[string]string{"gopls": "/go/bin/gopls"},
+		ensureErr: runners.MandateVoidError{OwnerPID: 4242},
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: runner})
+	require.NoError(t, err)
+
+	cfgOut, failures := bridge.sandboxDialConfig(context.Background(), runner)
+	assert.Empty(t, cfgOut.ClientConfigs, "a refused sandbox must dial nothing — never a host spawn")
+	require.Contains(t, failures, "gopls")
+	assert.Contains(t, failures["gopls"].Error(), "mandate is void")
+}
+
+// TestBridge_MissingSandboxBinaryIsLoud proves a binary absent from the image
+// is refused per server with the container named, instead of presenting as a
+// silently empty server.
+func TestBridge_MissingSandboxBinaryIsLoud(t *testing.T) {
+	cfg := config.MCPConfig{
+		Servers: []config.MCPServerConfig{
+			{ID: "gopls", Command: []string{"gopls", "mcp"}},
+			{ID: "ht-mcp", Command: []string{"ht-mcp", "--debug"}},
+		},
+	}
+	runner := &fakeSandboxRunner{
+		container: "asimi-shell-daonb-asimi-1234",
+		binaries:  map[string]string{"ht-mcp": "/go/bin/ht-mcp"},
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: runner})
+	require.NoError(t, err)
+
+	cfgOut, failures := bridge.sandboxDialConfig(context.Background(), runner)
+	require.Contains(t, failures, "gopls")
+	assert.Contains(t, failures["gopls"].Error(), "binary not found in sandbox")
+	require.Len(t, cfgOut.ClientConfigs, 1, "only the resolvable server is dialed")
+	assert.Equal(t, "ht-mcp", cfgOut.ClientConfigs[0].ID)
+}
+
+// TestBridge_SetRunnerRebindsDialTarget pins the mutable-runner case: a runner
+// replaced after construction (InitShellRunner / build-sandbox re-init) is the
+// one a later dial addresses, so a child never keeps pointing at a container
+// that was closed under it.
+func TestBridge_SetRunnerRebindsDialTarget(t *testing.T) {
+	cfg := config.MCPConfig{
+		Servers: []config.MCPServerConfig{
+			{ID: "gopls", Command: []string{"gopls", "mcp"}},
+		},
+	}
+	first := &fakeSandboxRunner{
+		container: "asimi-shell-daonb-asimi-old",
+		binaries:  map[string]string{"gopls": "/go/bin/gopls"},
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: first})
+	require.NoError(t, err)
+
+	second := &fakeSandboxRunner{
+		container: "asimi-shell-daonb-asimi-new",
+		binaries:  map[string]string{"gopls": "/go/bin/gopls"},
+	}
+	bridge.SetRunner(second)
+
+	stdio := dialedStdio(t, bridge, second).ClientConfigs[0].StdioConfig
+	relay, err := relayTargetFromEnv(stdio.Envs)
+	require.NoError(t, err)
+	assert.Equal(t, "asimi-shell-daonb-asimi-new", relay.Container)
+	assert.Equal(t, int32(0), first.ensureCalls.Load(), "the replaced runner must not be touched")
+}
+
+// TestBridge_NoSandboxRunnerIsPreFixBehaviour records what the tree did before
+// edict 1166: with no runner bound (the pre-fix BridgeOpts carried none), every
+// configured server was a bare host command. The sandbox test above asserts the
+// complement — that an injected sandbox runner never produces this command — so
+// it fails on pre-fix code by construction.
+func TestBridge_NoSandboxRunnerIsPreFixBehaviour(t *testing.T) {
+	cfg := config.MCPConfig{
+		Servers: []config.MCPServerConfig{
+			{ID: "gopls", Command: []string{"gopls", "mcp"}},
+		},
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg})
+	require.NoError(t, err)
+
+	_, ok, err := sandboxStreamer(bridge.runner)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	stdio := bridge.bifrostCfg.ClientConfigs[0].StdioConfig
+	assert.Equal(t, "gopls", stdio.Command, "pre-fix / isolated-host shape")
+	assert.Empty(t, stdio.Envs, "pre-fix: the child's env was passed through verbatim")
+}
+
+// answeringSandboxRunner answers the pre-warm handshake, so a test can assert
+// the pre-warm OBSERVES warmth instead of treating "exec returned nil" as
+// success (edict 1166, judge finding C).
+type answeringSandboxRunner struct {
+	fakeSandboxRunner
+	answer bool
+	sawIn  atomic.Int32
+	mu     sync.Mutex
+	stdout []byte
+}
+
+func (r *answeringSandboxRunner) ExecStream(_ context.Context, spec runners.ExecStreamSpec) (int, error) {
+	if spec.Stdin != nil {
+		buf := make([]byte, 256)
+		n, _ := spec.Stdin.Read(buf)
+		if n > 0 {
+			r.sawIn.Add(1)
+		}
+	}
+	if r.answer && spec.Stdout != nil {
+		// A minimal JSON-RPC initialize reply.
+		line := []byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}` + "\n")
+		_, _ = spec.Stdout.Write(line)
+		r.mu.Lock()
+		r.stdout = append(r.stdout, line...)
+		r.mu.Unlock()
+	}
+	return 0, nil
+}
+
+// TestBridge_PrewarmObservesInitializeReply pins finding C: the pre-warm must
+// speak the handshake and report the measured latency, so the number the
+// cold-start decision rests on is verifiable from the tree. A pre-warm that
+// merely survives an exec is reported as "no initialize reply".
+func TestBridge_PrewarmObservesInitializeReply(t *testing.T) {
+	cfg := config.MCPConfig{Servers: []config.MCPServerConfig{
+		{ID: "gopls", Command: []string{"gopls", "mcp"}},
+	}}
+	runner := &answeringSandboxRunner{
+		fakeSandboxRunner: fakeSandboxRunner{
+			container: "asimi-shell-daonb-asimi-1234",
+			binaries:  map[string]string{"gopls": "/go/bin/gopls"},
+		},
+		answer: true,
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: runner})
+	require.NoError(t, err)
+	bridge.prewarmTimeout = 2 * time.Second
+
+	stdio := dialedStdio(t, bridge, runner).ClientConfigs[0].StdioConfig
+	relay, err := relayTargetFromEnv(stdio.Envs)
+	require.NoError(t, err)
+
+	res := bridge.prewarmOne(context.Background(), runner, relay)
+	require.NoError(t, res.Err)
+	assert.True(t, res.Answered, "the pre-warm must observe the initialize reply, not just a clean exit")
+	assert.Greater(t, res.Latency, time.Duration(0), "the measured latency is the number the decision rests on")
+	assert.Greater(t, runner.sawIn.Load(), int32(0), "the pre-warm must actually send initialize")
+	assert.Equal(t, "gopls", res.ServerID)
+	assert.Equal(t, runner.container, res.Container)
+}
+
+// TestBridge_PrewarmSilentChildIsNotSuccess pins the other half: a child that
+// exits without answering must NOT be reported as warmed.
+func TestBridge_PrewarmSilentChildIsNotSuccess(t *testing.T) {
+	cfg := config.MCPConfig{Servers: []config.MCPServerConfig{
+		{ID: "gopls", Command: []string{"gopls", "mcp"}},
+	}}
+	runner := &answeringSandboxRunner{
+		fakeSandboxRunner: fakeSandboxRunner{
+			container: "asimi-shell-daonb-asimi-1234",
+			binaries:  map[string]string{"gopls": "/go/bin/gopls"},
+		},
+		answer: false,
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: runner})
+	require.NoError(t, err)
+	bridge.prewarmTimeout = 2 * time.Second
+
+	stdio := dialedStdio(t, bridge, runner).ClientConfigs[0].StdioConfig
+	relay, err := relayTargetFromEnv(stdio.Envs)
+	require.NoError(t, err)
+
+	res := bridge.prewarmOne(context.Background(), runner, relay)
+	assert.False(t, res.Answered, "a silent child is not a warm cache")
+}
+
+// notAStreamerRunner reports RunnerType()=="podman" but does NOT implement
+// SandboxStreamer. It must fail CLOSED: dialing nothing beats spawning the child
+// on the host (edict 1166, chancellor's finding 3).
+type notAStreamerRunner struct{ runners.Runner }
+
+func (r *notAStreamerRunner) RunnerType() string { return "podman" }
+
+// TestBridge_SandboxTypedRunnerFailsClosed pins finding 3: a runner that claims
+// podman but cannot be driven as a sandbox is a refusal, not a licence to spawn
+// on the host. Before the fix `sandboxStreamer` returned (nil,false) and the
+// bridge dialed `b.bifrostCfg` — a bare host command.
+func TestBridge_SandboxTypedRunnerFailsClosed(t *testing.T) {
+	cfg := config.MCPConfig{Servers: []config.MCPServerConfig{
+		{ID: "gopls", Command: []string{"gopls", "mcp"}},
+	}}
+	// A HostRunner behind the podman type name: the type assertion fails.
+	inner := runners.NewHostRunner(0, t.TempDir())
+	bogus := &notAStreamerRunner{Runner: inner}
+
+	_, sandboxed, err := sandboxStreamer(bogus)
+	require.Error(t, err, "a podman-typed runner that cannot stream is an error, not a host spawn")
+	assert.False(t, sandboxed)
+	assert.Contains(t, err.Error(), "podman")
+
+	var dialed atomic.Value
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: bogus})
+	require.NoError(t, err)
+	bridge.managerFactory = func(_ context.Context, got schemas.MCPConfig) (MCPClientManager, error) {
+		dialed.Store(got)
+		return &fakeMCPManager{}, nil
+	}
+	require.NoError(t, bridge.Start(context.Background()))
+	defer func() { require.NoError(t, bridge.Stop()) }()
+
+	require.Eventually(t, func() bool { return dialed.Load() != nil }, 2*time.Second, 10*time.Millisecond)
+	got := dialed.Load().(schemas.MCPConfig)
+	assert.Empty(t, got.ClientConfigs,
+		"a podman-typed runner that cannot stream must dial nothing — never a bare host command")
+}
+
+// TestBridge_RelayDiagnosticsReachTheLog pins finding 1: the relay's failures
+// must reach a channel the Court reads. BiFrost discards a stdio child's stderr,
+// so the relay writes a status file and the bridge drains it per server.
+func TestBridge_RelayDiagnosticsReachTheLog(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	statusPath := filepath.Join(t.TempDir(), "gopls.log")
+	line := fmt.Sprintf(`{"server_id":"gopls","container":"asimi-shell-x-1","phase":"exec","error":"container removed mid-flight","occurred_at":"2026-12-15T00:00:00Z"}`)
+	require.NoError(t, os.WriteFile(statusPath, []byte(line+"\n"), 0o600))
+
+	bridge, err := NewBridge(BridgeOpts{
+		Config: config.MCPConfig{Servers: []config.MCPServerConfig{{ID: "gopls", Command: []string{"gopls"}}}},
+		Logger: logger,
+	})
+	require.NoError(t, err)
+	bridge.relayStatusPaths["gopls"] = statusPath
+
+	bridge.drainRelayDiagnostics()
+
+	out := buf.String()
+	assert.Contains(t, out, "mcp relay reported a failure")
+	assert.Contains(t, out, "gopls", "the log line must name the server")
+	assert.Contains(t, out, "asimi-shell-x-1", "the log line must name the container")
+	assert.Contains(t, out, "container removed mid-flight", "the reason must survive")
+	assert.Contains(t, out, "exec")
+
+	// Drained: a second pass must not replay it.
+	buf.Reset()
+	bridge.drainRelayDiagnostics()
+	assert.NotContains(t, buf.String(), "container removed mid-flight")
+}
+
+// TestBridge_ReconcileDrainsRelayDiagnostics pins the CALL SITE, not just the
+// mechanism: TestBridge_RelayDiagnosticsReachTheLog invokes the drain directly,
+// so it stays green even if Reconcile forgets to call it — and then an in-relay
+// failure (the container replaced mid-flight is the edict's named case) never
+// reaches the Court's log in production, which is the whole remedy for the
+// chancellor's finding 1. A nil manager keeps Reconcile side-effect free past
+// the drain.
+func TestBridge_ReconcileDrainsRelayDiagnostics(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	statusPath := filepath.Join(t.TempDir(), "gopls.log")
+	line := `{"server_id":"gopls","container":"asimi-shell-x-1","phase":"exec","error":"container removed mid-flight","occurred_at":"2026-12-15T00:00:00Z"}`
+	require.NoError(t, os.WriteFile(statusPath, []byte(line+"\n"), 0o600))
+
+	bridge, err := NewBridge(BridgeOpts{
+		Config: config.MCPConfig{Servers: []config.MCPServerConfig{{ID: "gopls", Command: []string{"gopls"}}}},
+		Logger: logger,
+	})
+	require.NoError(t, err)
+	bridge.relayStatusPaths["gopls"] = statusPath
+
+	// The production entry point — no manager, so nothing else runs.
+	bridge.Reconcile(context.Background())
+
+	out := buf.String()
+	assert.Contains(t, out, "mcp relay reported a failure",
+		"Reconcile must drain the relay status files; otherwise in-relay failures never reach the Court's log")
+	assert.Contains(t, out, "asimi-shell-x-1")
+	assert.Contains(t, out, "container removed mid-flight")
+}
+
+// TestRelayTargetCarriesStatusPath proves the diagnostics path travels with the
+// target as an inline env entry, so the relay child receives it the same way it
+// receives the target (and BiFrost's host-side env check sees only inline
+// values).
+func TestRelayTargetCarriesStatusPath(t *testing.T) {
+	target := RelayTarget{ServerID: "gopls", Container: "c", StatusPath: "/tmp/x/gopls.log", Command: []string{"/go/bin/gopls"}}
+	envs, err := target.RelayEnvironment()
+	require.NoError(t, err)
+
+	var sawTarget, sawStatus bool
+	for _, kv := range envs {
+		name, _, hasValue := strings.Cut(kv, "=")
+		assert.True(t, hasValue, "env entry %q must be inline", kv)
+		switch name {
+		case RelayEnvVar:
+			sawTarget = true
+		case RelayStatusVar:
+			sawStatus = true
+			assert.Contains(t, kv, "/tmp/x/gopls.log")
+		}
+	}
+	assert.True(t, sawTarget)
+	assert.True(t, sawStatus, "the relay must be told where to record its diagnostics")
+}
+
+// TestInitializeRequestIsWellFormed pins finding 2: the pre-warm request must be
+// a well-formed MCP `initialize`, not one that only works by server leniency.
+// It is a legacy handshake — not "the message Bifrost sends" — and it carries
+// the required clientInfo.
+func TestInitializeRequestIsWellFormed(t *testing.T) {
+	raw := strings.TrimSpace(string(initializeRequest(7)))
+	var req struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      int    `json:"id"`
+		Method  string `json:"method"`
+		Params  struct {
+			ProtocolVersion string         `json:"protocolVersion"`
+			Capabilities    map[string]any `json:"capabilities"`
+			ClientInfo      *struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"clientInfo"`
+		} `json:"params"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &req))
+	assert.Equal(t, "2.0", req.JSONRPC)
+	assert.Equal(t, 7, req.ID)
+	assert.Equal(t, "initialize", req.Method)
+	assert.Equal(t, legacyProtocolVersion, req.Params.ProtocolVersion)
+	require.NotNil(t, req.Params.ClientInfo, "MCP declares clientInfo required; omit it and the probe only works by leniency")
+	assert.NotEmpty(t, req.Params.ClientInfo.Name)
+	assert.NotEmpty(t, req.Params.ClientInfo.Version)
+}
+
+// TestPrewarmSilentChildReportsTail pins the trivial finding: the probe's tail
+// is reported when a child says nothing, so the warning carries the reason.
+func TestPrewarmSilentChildReportsTail(t *testing.T) {
+	cfg := config.MCPConfig{Servers: []config.MCPServerConfig{
+		{ID: "gopls", Command: []string{"gopls", "mcp"}},
+	}}
+	runner := &tailSandboxRunner{
+		fakeSandboxRunner: fakeSandboxRunner{
+			container: "asimi-shell-daonb-asimi-1234",
+			binaries:  map[string]string{"gopls": "/go/bin/gopls"},
+		},
+	}
+	bridge, err := NewBridge(BridgeOpts{Config: cfg, Runner: runner})
+	require.NoError(t, err)
+	bridge.prewarmTimeout = 2 * time.Second
+
+	stdio := dialedStdio(t, bridge, runner).ClientConfigs[0].StdioConfig
+	relay, err := relayTargetFromEnv(stdio.Envs)
+	require.NoError(t, err)
+
+	res := bridge.prewarmOne(context.Background(), runner, relay)
+	assert.False(t, res.Answered)
+	assert.Contains(t, res.Tail, "loading module graph", "a silent child's last output must reach the warning")
+}
+
+// tailSandboxRunner writes a diagnostic line to stdout and never answers.
+type tailSandboxRunner struct{ fakeSandboxRunner }
+
+func (r *tailSandboxRunner) ExecStream(_ context.Context, spec runners.ExecStreamSpec) (int, error) {
+	if spec.Stdout != nil {
+		_, _ = spec.Stdout.Write([]byte("loading module graph: 3/3\n"))
+	}
+	return 0, nil
 }

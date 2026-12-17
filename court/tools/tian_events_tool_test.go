@@ -882,6 +882,14 @@ func TestTianEventCell(t *testing.T) {
 	}{
 		{"step with index", "step_started", storage.JSON{"step": "reviewing", "step_index": float64(2)}, "step #2: reviewing"},
 		{"step without index", "step_completed", storage.JSON{"step": "forge"}, "step: forge"},
+		// A Ruler revision is named as its own act, with the step and the byte
+		// count it saved — never mistaken for a step failure.
+		{"ruler revision names step and bytes", "ruler_revised_intent", storage.JSON{
+			"step": "reviewing", "step_index": float64(1), "bytes": float64(21386),
+		}, "ruler_revised_intent step #1: reviewing (21,386 bytes saved)"},
+		{"ruler revision without bytes", "ruler_revised_intent", storage.JSON{
+			"step": "reviewing", "step_index": float64(1),
+		}, "ruler_revised_intent step #1: reviewing"},
 		{"ritual", "ritual_started", storage.JSON{"ritual": "swift-strike"}, "swift-strike"},
 		{"ritual completed", "ritual_completed", storage.JSON{"ritual": "castle-siege"}, "castle-siege"},
 		{"seal granted", "seal_granted", storage.JSON{"minister_id": "judge"}, "judge"},
@@ -924,6 +932,21 @@ func TestTianEventDetail(t *testing.T) {
 			"step_failed error snippet",
 			storage.TianEvent{EventType: "step_failed", Payload: storage.JSON{"error": "context canceled"}},
 			"context canceled",
+		},
+		{
+			"ruler_revised_intent notice",
+			storage.TianEvent{EventType: "ruler_revised_intent", Payload: storage.JSON{
+				"message": "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+			}},
+			"Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+		},
+		{
+			// The byte count alone is still legible when no notice was recorded.
+			"ruler_revised_intent bytes only",
+			storage.TianEvent{EventType: "ruler_revised_intent", Payload: storage.JSON{
+				"bytes": float64(21386),
+			}},
+			"saved 21,386 bytes",
 		},
 		{
 			"zhengming_requested question",

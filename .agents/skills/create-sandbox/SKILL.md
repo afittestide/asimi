@@ -141,6 +141,78 @@ docker cp "$cid:/run/poisonbench/administrator" - | tar -xO
 
 Verified to return the same credential as the host's `compose exec`.
 
+## The VM wedges after an OOM: no container will start
+
+A distinct failure from the one above, and it looks like a broken build. **Every**
+container creation fails, including `podman run` and a trivial one-layer build,
+so a rebuild of the sandbox image is impossible — and the runner silently keeps
+using the stale image it already has. Seen on the libkrun machine on macOS:
+
+```
+STEP 1/10: FROM golang:1-trixie
+Error: mounting new container: ... creating overlay mount to .../merged,
+  mount_data="...nodev,userxattr,volatile,context=...": input/output error
+```
+
+The `input/output error` is not about the Dockerfile. The cause is in the VM's
+kernel log:
+
+```
+[dmesg] XFS (vda4): metadata I/O error ... error 5
+[dmesg] XFS (vda4): Failing async write on buffer block 0x34eebc0. Retrying async write.
+[dmesg] overlayfs: Cannot mount volatile when upperdir has an unseen error.
+        Sync upperdir fs to clear state.
+```
+
+The chain: a `go compile` inside a container exceeded the VM's memory (4 GiB) and
+hit **global OOM**, killed mid-write. XFS then recorded metadata I/O errors and
+left the superblock carrying an *unseen* errseq error. Podman mounts overlay with
+`volatile`, and overlayfs refuses that mount while the upperdir's superblock has
+an unseen error — hence every run fails until it is cleared.
+
+**Clearing it takes `syncfs`, not `sync`.** A plain `sync` returns 0 and changes
+nothing, because the errseq cursor only advances on a full filesystem sync:
+
+```bash
+podman machine ssh 'sync -f /var/home/core/.local/share/containers/storage/overlay'
+# first call:  sync: error syncing '...': Input/output error   <- consumed, state cleared
+# second call: rc=0                                            <- cleared
+```
+
+The first call reports EIO; that is expected and is the error being consumed.
+Re-run until it exits 0.
+
+Confirm the disk is actually healthy before trusting the fix — do not skip this,
+since genuine hardware faults produce the same messages:
+
+```bash
+# 2 GiB O_DIRECT write; expect ~1.4 GB/s and NO new dmesg XFS lines
+podman machine ssh 'n0=$(sudo dmesg | wc -l); \
+  dd if=/dev/zero of=/var/home/core/iotest.bin bs=1M count=2048 oflag=direct; \
+  sync; sudo dmesg | tail -n +$n0 | grep -iE "XFS|I/O error"; rm -f /var/home/core/iotest.bin'
+```
+
+Also rule out out-of-space, which surfaces as the same guest EIO: check free space
+inside the VM (`df -h /var`), the host's free space, and that the raw disk image
+is not filled (`du -h ~/.local/share/containers/podman/machine/libkrun/*.raw`
+versus its 30 GiB nominal size).
+
+Then `just build-sandbox` succeeds. Verify the image really is fresh rather than
+assuming — the stale-image failure mode is silent:
+
+```bash
+podman run --rm localhost/asimi/sandbox/<user>/<repo>:latest bash -c 'command -v gopls && gopls version'
+```
+
+To stop it recurring, give the VM more memory than a Go build needs. `init-podman`
+now inits at 8192 MiB, but `podman machine init ... || true` is silently a no-op
+once the machine exists, so an existing VM keeps whatever it was created with
+(check `podman machine inspect | grep Memory`). Raise a live machine explicitly:
+
+```bash
+podman machine stop && podman machine set --memory 8192 && podman machine start
+```
+
 ## Docker Desktop
 
 Same shape, different plumbing: Desktop publishes its daemon on

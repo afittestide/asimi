@@ -31,6 +31,7 @@ const (
 	NotifyZhengmingAnswered          = "zhengming.answered"
 	NotifyZhengmingTriage            = "zhengming.triage"
 	NotifyRitualStep                 = "ritual.step"
+	NotifyRulerRevision              = "ruler.revision"
 	NotifyContainerLaunched          = "runner.container_launched"
 	NotifyToolCallScheduled          = "toolcall.scheduled"
 	NotifyToolCallExecuting          = "toolcall.executing"
@@ -64,6 +65,7 @@ var (
 		reflect.TypeOf(court.ZhengmingAnsweredMsg{}):            NotifyZhengmingAnswered,
 		reflect.TypeOf(court.ZhengmingTriageMsg{}):              NotifyZhengmingTriage,
 		reflect.TypeOf(court.RitualStepMsg{}):                   NotifyRitualStep,
+		reflect.TypeOf(court.RulerRevisionMsg{}):                NotifyRulerRevision,
 		reflect.TypeOf(runners.ContainerLaunchedMsg{}):          NotifyContainerLaunched,
 		reflect.TypeOf(runners.ToolCallScheduledMsg{}):          NotifyToolCallScheduled,
 		reflect.TypeOf(runners.ToolCallExecutingMsg{}):          NotifyToolCallExecuting,
@@ -139,6 +141,7 @@ var (
 		NotifyZhengmingAnswered:          decode[court.ZhengmingAnsweredMsg],
 		NotifyZhengmingTriage:            decode[court.ZhengmingTriageMsg],
 		NotifyRitualStep:                 decode[court.RitualStepMsg],
+		NotifyRulerRevision:              decode[court.RulerRevisionMsg],
 		NotifyContainerLaunched:          decode[runners.ContainerLaunchedMsg],
 		NotifyToolCallScheduled:          decode[runners.ToolCallScheduledMsg],
 		NotifyToolCallExecuting:          decode[runners.ToolCallExecutingMsg],

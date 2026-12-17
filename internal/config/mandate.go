@@ -1,7 +1,6 @@
 package config
 
 import (
-	"fmt"
 	"strings"
 )
 
@@ -44,12 +43,14 @@ const (
 	// never implied by another grant and never granted by default: only an
 	// explicit Selections.HostExec can grant it (edict 1036, seam 7).
 	SeamHostExec SeamKind = "host_exec"
-	// SeamMCPServer is an unsandboxed stdio MCP server subprocess spawned on
-	// the host (edict 661, seam 9). It starts off by default and is stripped
-	// under RestrictiveMandate; it is granted either by an explicit
-	// Selections.MCPServers[id] entry or via Selections.AllowAll.
-	SeamMCPServer SeamKind = "mcp_server"
 )
+
+// MCP servers ([[mcp.servers]]) are deliberately NOT a SeamKind. Their children
+// run inside the sandbox through the project runner (edict 1166), so the
+// authority they exercise is the sandbox authority the Ruler already answered
+// for in the dialog: mounts, env and host execution. Nothing is left for a
+// separate grant to admit — the configured server chooses a binary and
+// arguments that execute in the container the mandate governs (edict 1166).
 
 // SeamHostRunner is the seam label of the single host-execution grant. One
 // grant covers the seam: a Ruler who grants host execution has granted it for
@@ -79,8 +80,6 @@ type Seam struct {
 	Mount Mount
 	// EnvName is set for SeamEnv seams.
 	EnvName string
-	// MCPServer is set for SeamMCPServer seams (ID, Command, Env).
-	MCPServer MCPServerConfig
 }
 
 // Grant records the Ruler's decision about one concrete seam. Granted=false is
@@ -127,24 +126,22 @@ type Selections struct {
 	// into the sandbox, never the host. Without it, a pattern-matched host
 	// command is refused (edict 1036, seam 7).
 	HostExec bool
-	// MCPServers grants unsandboxed stdio MCP server subprocesses on the host
-	// (server ID -> granted, edict 661). Off by default and stripped under
-	// RestrictiveMandate; also granted when AllowAll is true.
-	MCPServers map[string]bool
 }
 
 // SessionSeams enumerates the concrete, grantable seams a session may request:
-// its additional mounts, its passthrough env vars, its configured MCP servers,
-// and — when the committed config requests any host pattern — host execution
-// (seam 7). The working-tree bind (always rw, structural) and the cache/overlay
-// volumes are not listed here; neither is HostBypassFlag, which is not a
-// grantable seam — no committed file can request it and the dialog never
-// implies it is covered. See intent/docs/sandbox-seams.md.
+// its additional mounts, its passthrough env vars, and — when the committed
+// config requests any host pattern — host execution (seam 7). The working-tree
+// bind (always rw, structural) and the cache/overlay volumes are not listed
+// here; neither is HostBypassFlag, which is not a grantable seam — no committed
+// file can request it and the dialog never implies it is covered. Configured
+// MCP servers are not listed either: their children run inside the sandbox
+// (edict 1166), so they request no authority beyond the sandbox itself.
+// See intent/docs/sandbox-seams.md.
 func SessionSeams(cfg *Config) []Seam {
 	if cfg == nil {
 		return nil
 	}
-	seams := make([]Seam, 0, len(cfg.Sandbox.AdditionalMounts)+len(cfg.Sandbox.PassthroughEnv)+len(cfg.MCP.Servers)+1)
+	seams := make([]Seam, 0, len(cfg.Sandbox.AdditionalMounts)+len(cfg.Sandbox.PassthroughEnv)+1)
 	for _, m := range cfg.Sandbox.AdditionalMounts {
 		// A blank source names no asset: its row would be a checkbox with no
 		// label and its grant nothing to mount. The loader drops such entries;
@@ -164,26 +161,6 @@ func SessionSeams(cfg *Config) []Seam {
 			Kind:    SeamEnv,
 			Label:   name,
 			EnvName: name,
-		})
-	}
-	for _, srv := range cfg.MCP.Servers {
-		id := strings.TrimSpace(srv.ID)
-		if id == "" {
-			continue
-		}
-		cmdText := strings.Join(srv.Command, " ")
-		label := fmt.Sprintf("%s (%s)", id, cmdText)
-		if len(srv.Env) > 0 {
-			label = fmt.Sprintf("%s [env: %s]", label, strings.Join(srv.Env, ", "))
-		}
-		seams = append(seams, Seam{
-			Kind:  SeamMCPServer,
-			Label: label,
-			MCPServer: MCPServerConfig{
-				ID:      id,
-				Command: append([]string(nil), srv.Command...),
-				Env:     append([]string(nil), srv.Env...),
-			},
 		})
 	}
 	// Host execution is offered only when the config actually requests it: with
@@ -258,23 +235,12 @@ func BuildMandate(ownerPID int, requested *Config, sel Selections) *Mandate {
 	// Declining records the decision so the refusal is auditable.
 	grants = append(grants, Grant{Kind: SeamHostExec, Target: SeamHostRunner, Granted: sel.HostExec})
 
-	// MCP servers (edict 661) execute unsandboxed on the host via stdio and
-	// can read host env vars. They are off by default and stripped unless
-	// granted by ID or via AllowAll; RestrictiveMandate grants zero servers.
-	mcpServers := make([]MCPServerConfig, 0, len(requested.MCP.Servers))
-	for _, srv := range requested.MCP.Servers {
-		id := strings.TrimSpace(srv.ID)
-		if id == "" {
-			continue
-		}
-		if !sel.AllowAll && !sel.MCPServers[id] {
-			grants = append(grants, Grant{Kind: SeamMCPServer, Target: id, Granted: false})
-			continue
-		}
-		mcpServers = append(mcpServers, srv)
-		grants = append(grants, Grant{Kind: SeamMCPServer, Target: id, Granted: true})
-	}
-	granted.MCP.Servers = mcpServers
+	// MCP servers are deliberately not stripped (edict 1166). Their children run
+	// inside the sandbox through the project runner, so they exercise only the
+	// sandbox authority the request above already decides — mounts, env, host
+	// execution. `granted` is a shallow copy of the requested config, so
+	// granted.MCP travels with it unchanged and every configured server is
+	// dialable under every mandate, headless and no-dialog included.
 
 	return &Mandate{OwnerPID: ownerPID, Config: granted, Grants: grants}
 }
@@ -286,6 +252,8 @@ func BuildMandate(ownerPID int, requested *Config, sel Selections) *Mandate {
 // every host seam: the shallow copy in BuildMandate leaves the structural seams
 // in force — PlatformOverlays and CacheVolumes (seams 4-5), the always-present
 // writable working-tree bind (seam 1) and the host network namespace (seam 6).
+// Configured MCP servers are kept: their children run inside that sandbox
+// (edict 1166), so they add no authority this mandate withholds.
 // Seam 7 (host execution) is NOT one of those: it is gated on an affirmative
 // SeamHostExec grant, which this mandate never carries, so a headless or
 // daemon-with-no-TUI session refuses host execution rather than quietly running

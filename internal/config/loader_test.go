@@ -2345,8 +2345,10 @@ permissions = "rwxrwxrwx"
 	assert.Empty(t, termSrv.Tools, "repo per-tool overrides must be stripped")
 }
 
-func TestMandate_SeamMCPServer_OffByDefaultExcludedFromAllowAllAndStripped(t *testing.T) {
-	requested := &Config{
+// mcpRequestedConfig is a config with two configured MCP servers and one
+// requested env var, used by the mandate tests below.
+func mcpRequestedConfig() *Config {
+	return &Config{
 		Sandbox: SandboxConfig{
 			PassthroughEnv: []string{"SAFE_ENV"},
 		},
@@ -2360,60 +2362,44 @@ func TestMandate_SeamMCPServer_OffByDefaultExcludedFromAllowAllAndStripped(t *te
 			},
 		},
 	}
+}
 
-	// SessionSeams enumerates each [[mcp.servers]] entry with ID, command, and env.
+// TestMandate_MCPServersAreNotASeam pins edict 1166: configured [[mcp.servers]]
+// are not authority the sandbox withholds, because their children run inside
+// the sandbox through the project runner. They are therefore not a trust-dialog
+// row and no mandate strips them — not BuildMandate, not RestrictiveMandate
+// (headless / no-dialog), not AllowAll.
+func TestMandate_MCPServersAreNotASeam(t *testing.T) {
+	requested := mcpRequestedConfig()
+
+	// No seam row: SessionSeams presents only the env var, never an MCP server.
 	seams := SessionSeams(requested)
-	var mcpSeams []Seam
-	for _, s := range seams {
-		if s.Kind == SeamMCPServer {
-			mcpSeams = append(mcpSeams, s)
-		}
+	require.Len(t, seams, 1, "configured MCP servers must not be trust-dialog rows")
+	assert.Equal(t, SeamEnv, seams[0].Kind)
+	assert.Equal(t, "SAFE_ENV", seams[0].EnvName)
+
+	// Every mandate keeps every server — headless/no-dialog included.
+	for name, m := range map[string]*Mandate{
+		"restrictive": RestrictiveMandate(42, requested),
+		"allow-all":   AllowAllMandate(42, requested),
+		"selections":  BuildMandate(42, requested, Selections{Env: map[string]bool{"SAFE_ENV": true}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Len(t, m.Config.MCP.Servers, 2,
+				"MCP servers are not stripped by the mandate (edict 1166)")
+			assert.Equal(t, "term", m.Config.MCP.Servers[0].ID)
+			assert.Equal(t, "lsp", m.Config.MCP.Servers[1].ID)
+			for _, g := range m.Grants {
+				assert.NotEqual(t, "term", g.Target, "no MCP grant record may be minted")
+				assert.NotEqual(t, "lsp", g.Target, "no MCP grant record may be minted")
+			}
+		})
 	}
-	require.Len(t, mcpSeams, 2)
-	assert.Equal(t, "term", mcpSeams[0].MCPServer.ID)
-	assert.Equal(t, []string{"asimi-term-mcp", "--headless"}, mcpSeams[0].MCPServer.Command)
-	assert.Equal(t, []string{"TERM=xterm"}, mcpSeams[0].MCPServer.Env)
-	assert.Contains(t, mcpSeams[0].Label, "term")
-	assert.Contains(t, mcpSeams[0].Label, "asimi-term-mcp --headless")
-	assert.Contains(t, mcpSeams[0].Label, "TERM=xterm")
 
-	// RestrictiveMandate (headless / no-dialog) fails closed: zero servers spawned.
-	restrictive := RestrictiveMandate(42, requested)
-	assert.Empty(t, restrictive.Config.MCP.Servers)
-	gTerm, ok := restrictive.GrantFor(SeamMCPServer, "term")
-	require.True(t, ok)
-	assert.False(t, gTerm.Granted)
-
-	// AllowAllMandate grants env vars and MCP servers: Allow all is the blanket
-	// affirmative choice for requested assets, and an unsandboxed stdio MCP
-	// server is a requested asset (host execution, seam 7, is the authority
-	// that stays on its own row). Commit f36a7164 moved Allow all to include
-	// MCP servers; this test pins the resulting grant records, not just the
-	// server count.
-	allowAll := AllowAllMandate(42, requested)
-	assert.Equal(t, []string{"SAFE_ENV"}, allowAll.Config.Sandbox.PassthroughEnv)
-	require.Len(t, allowAll.Config.MCP.Servers, 2, "AllowAll grants every requested SeamMCPServer")
-	assert.Equal(t, "term", allowAll.Config.MCP.Servers[0].ID)
-	assert.Equal(t, "lsp", allowAll.Config.MCP.Servers[1].ID)
-	gTerm, ok = allowAll.GrantFor(SeamMCPServer, "term")
-	require.True(t, ok)
-	assert.True(t, gTerm.Granted)
-	gLsp, ok := allowAll.GrantFor(SeamMCPServer, "lsp")
-	require.True(t, ok)
-	assert.True(t, gLsp.Granted)
-
-	// Explicit grant for "term" keeps only "term" and strips "lsp".
-	partial := BuildMandate(42, requested, Selections{
-		MCPServers: map[string]bool{"term": true},
-	})
-	require.Len(t, partial.Config.MCP.Servers, 1)
-	assert.Equal(t, "term", partial.Config.MCP.Servers[0].ID)
-	gTerm, ok = partial.GrantFor(SeamMCPServer, "term")
-	require.True(t, ok)
-	assert.True(t, gTerm.Granted)
-	gLsp, ok = partial.GrantFor(SeamMCPServer, "lsp")
-	require.True(t, ok)
-	assert.False(t, gLsp.Granted)
+	// The mandate still narrows what it always narrowed: env is stripped under
+	// the restrictive reading and granted by name.
+	assert.Empty(t, RestrictiveMandate(42, requested).Config.Sandbox.PassthroughEnv)
+	assert.Equal(t, []string{"SAFE_ENV"}, AllowAllMandate(42, requested).Config.Sandbox.PassthroughEnv)
 }
 
 func TestValidateMCPConfig(t *testing.T) {

@@ -1,6 +1,7 @@
 package runners
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -535,6 +536,9 @@ type mockPodmanServer struct {
 	execStdout   []byte
 	onExecStart  func(execID string)
 	execExitCode int
+	// lastExecBody records the ExecCreate JSON so a test can assert the argv
+	// and env the runner asked for.
+	lastExecBody []byte
 	// containersJSON is served for GET /containers/json (janitor listing);
 	// infoJSON for GET /info (free-space); pruneCount counts POST
 	// /images/prune (artifact reclamation).
@@ -687,8 +691,10 @@ func newMockPodmanServer(inspectResp string, inspectCode int) *mockPodmanServer 
 
 		case "exec":
 			// POST /containers/{name}/exec → ExecCreate
+			body, _ := io.ReadAll(r.Body)
 			m.mu.Lock()
 			m.execCount++
+			m.lastExecBody = body
 			m.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
@@ -1889,7 +1895,7 @@ func TestCreateContainerStampsOwnerLabels(t *testing.T) {
 	mock.mu.Unlock()
 	require.NotEmpty(t, spec, "the mock server must have captured the create spec")
 
-	labels := SandboxLabels("test/labels", os.Getpid(), 42)
+	labels := SandboxLabels("test/labels", os.Getpid(), 42, SandboxAuthority(&Config{}))
 	for key, want := range labels {
 		assert.Contains(t, spec, key, "the create spec must label the container with %s", key)
 		assert.Contains(t, spec, want, "label %s must carry value %q", key, want)
@@ -1899,14 +1905,17 @@ func TestCreateContainerStampsOwnerLabels(t *testing.T) {
 // TestSandboxLabels_ConnectionRunnerHasNoEdictLabel proves the connection
 // runner is stamped with project/owner only: it serves no single edict.
 func TestSandboxLabels_ConnectionRunnerHasNoEdictLabel(t *testing.T) {
-	labels := SandboxLabels("Test/Project", 1234, 0)
+	labels := SandboxLabels("Test/Project", 1234, 0, "")
 	assert.Equal(t, "test-project", labels[SandboxLabelProject], "slug must be sanitized like the container name")
 	assert.Equal(t, "1234", labels[SandboxLabelOwnerPID])
 	_, hasEdict := labels[SandboxLabelEdict]
 	assert.False(t, hasEdict, "the connection runner must not carry an edict label")
+	_, hasAuthority := labels[SandboxLabelAuthority]
+	assert.False(t, hasAuthority, "an empty authority stamp omits the label")
 
-	withEdict := SandboxLabels("test/project", 1234, 985)
+	withEdict := SandboxLabels("test/project", 1234, 985, "abc123")
 	assert.Equal(t, "985", withEdict[SandboxLabelEdict], "a per-edict container must record its edict")
+	assert.Equal(t, "abc123", withEdict[SandboxLabelAuthority])
 }
 
 // TestEdictIDFromIdentifier pins the runner-name-to-edict mapping the labels
@@ -2582,18 +2591,129 @@ func TestMandateOwnerPIDStampedOnContainerLabels(t *testing.T) {
 // owner omits the label entirely, standing in for a container created before
 // ownership was recorded.
 func mockInspectJSONWithOwner(ownerPID string) string {
-	labels := "{}"
+	return mockInspectJSONWithAuthority(ownerPID, SandboxAuthority(&Config{}))
+}
+
+// mockInspectJSONWithAuthority is mockInspectJSONWithOwner with an explicit
+// authority fingerprint, so a test can stand in for a container created under a
+// different grant.
+func mockInspectJSONWithAuthority(ownerPID, authority string) string {
+	labels := map[string]string{}
 	if ownerPID != "" {
-		labels = fmt.Sprintf(`{"%s":%q}`, SandboxLabelOwnerPID, ownerPID)
+		labels[SandboxLabelOwnerPID] = ownerPID
 	}
-	return fmt.Sprintf(`{"State":{"Running":true,"Status":"running","Pid":12345},"Config":{"Tty":false,"Labels":%s}}`, labels)
+	if authority != "" {
+		labels[SandboxLabelAuthority] = authority
+	}
+	raw, _ := json.Marshal(labels)
+	return fmt.Sprintf(`{"State":{"Running":true,"Status":"running","Pid":12345},"Config":{"Tty":false,"Labels":%s}}`, raw)
 }
 
 // mockInspectStoppedWithOwner is the stopped-container twin of
 // mockInspectJSONWithOwner: initialize() must adopt and START it.
 func mockInspectStoppedWithOwner(ownerPID string) string {
-	return fmt.Sprintf(`{"State":{"Running":false,"Status":"exited","Pid":0},"Config":{"Tty":false,"Labels":{"%s":%q}}}`,
-		SandboxLabelOwnerPID, ownerPID)
+	labels := map[string]string{SandboxLabelOwnerPID: ownerPID}
+	if authority := SandboxAuthority(&Config{}); authority != "" {
+		labels[SandboxLabelAuthority] = authority
+	}
+	raw, _ := json.Marshal(labels)
+	return fmt.Sprintf(`{"State":{"Running":false,"Status":"exited","Pid":0},"Config":{"Tty":false,"Labels":%s}}`, raw)
+}
+
+// TestSetMandateWithADifferentGrantRecreatesTheContainer pins the half of
+// edict 1166's bind-then-boot that a runner-level test can reach: the same
+// client process binds the restrictive mandate at startup and the Ruler's
+// granted one after the trust dialog. Mounts and env are baked into the podman
+// spec at create time, so the container built under the restrictive mandate
+// must not be kept: SetMandate invalidates it and the next initialize sees an
+// authority-fingerprint mismatch and recreates it.
+func TestSetMandateWithADifferentGrantRecreatesTheContainer(t *testing.T) {
+	projectRoot := t.TempDir()
+	makeSandboxFiles(t, projectRoot)
+
+	requested := &config.Config{}
+	requested.Sandbox.AdditionalMounts = []config.Mount{
+		{Source: projectRoot, Destination: "/granted", ReadOnly: true},
+	}
+	restrictive := config.BuildMandate(424242, requested, config.Selections{})
+	granted := config.BuildMandate(424242, requested, config.Selections{AllowAll: true})
+
+	// The container standing on disk was created under the restrictive grant.
+	mock := newMockPodmanServer(mockInspectJSONWithAuthority("424242", SandboxAuthority(&restrictive.Config.Sandbox)), http.StatusOK)
+	defer mock.close()
+
+	host := mock.start(t)
+	connCtx := makeConnCtx(t, host)
+
+	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{ProjectRoot: projectRoot, Slug: "Owner/Repo"}, "0", nil)
+	runner.conn = connCtx
+	runner.checkImage = func(context.Context) error { return nil }
+	runner.mandateAlive = func(int) bool { return true }
+	runner.SetMandate(restrictive)
+
+	require.NoError(t, runner.initialize(context.Background()),
+		"the restrictive mandate adopts the container built under it")
+
+	// The Ruler grants the mount: the binding changes, so the container must not
+	// be adopted — its spec has no mount baked in.
+	runner.SetMandate(granted)
+
+	runner.mu.Lock()
+	adopted := runner.containerStarted
+	runner.mu.Unlock()
+	assert.False(t, adopted,
+		"a changed grant must invalidate the container created under the old grant")
+
+	// The next initialize compares the authority label, finds the mismatch, and
+	// rebuilds the container from the granted config.
+	require.NoError(t, runner.initialize(context.Background()))
+
+	mock.mu.Lock()
+	removes, creates, body := mock.removeCount, mock.createCount, mock.lastCreateBody
+	mock.mu.Unlock()
+	assert.Equal(t, 1, removes, "the container built under the restrictive grant must be removed")
+	assert.Equal(t, 1, creates, "a container matching the granted authority must be created")
+	assert.Contains(t, string(body), `"/granted"`,
+		"the rebuilt container must bake in the mount the Ruler granted")
+}
+
+// TestAuthorityStampChangesOnlyWithTheGrant pins the fingerprint's contract: it
+// covers what createContainer turns into the podman spec (mounts and env), is
+// order independent, and distinguishes a mount that differs only in ReadOnly.
+func TestAuthorityStampChangesOnlyWithTheGrant(t *testing.T) {
+	base := &Config{
+		AdditionalMounts: []config.Mount{
+			{Source: "/a", Destination: "/a", ReadOnly: true},
+			{Source: "/b", Destination: "/b", ReadOnly: false},
+		},
+		PassthroughEnv: []string{"A", "B"},
+	}
+	same := &Config{
+		AdditionalMounts: []config.Mount{
+			{Source: "/b", Destination: "/b", ReadOnly: false},
+			{Source: "/a", Destination: "/a", ReadOnly: true},
+		},
+		PassthroughEnv: []string{"B", "A"},
+	}
+	assert.Equal(t, SandboxAuthority(base), SandboxAuthority(same),
+		"a reordered config must not force a cold container")
+
+	writable := &Config{
+		AdditionalMounts: []config.Mount{
+			{Source: "/a", Destination: "/a", ReadOnly: false},
+			{Source: "/b", Destination: "/b", ReadOnly: false},
+		},
+		PassthroughEnv: []string{"A", "B"},
+	}
+	assert.NotEqual(t, SandboxAuthority(base), SandboxAuthority(writable),
+		"a mount opened for writing must change the authority")
+
+	noEnv := &Config{
+		AdditionalMounts: base.AdditionalMounts,
+		PassthroughEnv:   []string{"A"},
+	}
+	assert.NotEqual(t, SandboxAuthority(base), SandboxAuthority(noEnv),
+		"a dropped passthrough env var must change the authority")
 }
 
 // TestReusedContainerIsRecreatedForADifferentOwner closes the half of the
@@ -3231,4 +3351,157 @@ func TestPodmanRunnerBlockingExecDoesNotBlockConcurrentCalls(t *testing.T) {
 
 	unlock()
 	require.NoError(t, <-firstDone)
+}
+
+// TestPodmanRunnerExecStreamRunsArgvDirectly pins the sandboxing primitive the
+// MCP relay uses (edict 1166): the command is exec'd as argv, with no bash -c
+// wrapper, so the configured server is exactly what runs inside the container —
+// nothing is re-parsed on the way in.
+func TestPodmanRunnerExecStreamRunsArgvDirectly(t *testing.T) {
+	mock := newMockPodmanServer(mockInspectJSON(true), http.StatusOK)
+	addr := mock.start(t)
+	defer mock.close()
+
+	root := t.TempDir()
+	makeSandboxFiles(t, root)
+	runner := NewPodmanRunner(&Config{ImageName: "localhost/asimi/sandbox/test:latest"},
+		repo.RepoInfo{ProjectRoot: root, Slug: "test/exec-stream"}, "e1166", nil)
+	runner.establishConn = func(context.Context) (context.Context, error) { return makeConnCtx(t, addr), nil }
+	runner.checkImage = func(context.Context) error { return nil }
+
+	var stdout bytes.Buffer
+	code, err := runner.ExecStream(context.Background(), ExecStreamSpec{
+		Argv:    []string{"/go/bin/gopls", "mcp"},
+		Workdir: "/work",
+		Env:     []string{"FOO=bar"},
+		Stdin:   strings.NewReader(""),
+		Stdout:  &stdout,
+		Stderr:  &stdout,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 0, code)
+
+	mock.mu.Lock()
+	body := mock.lastExecBody
+	mock.mu.Unlock()
+	require.NotEmpty(t, body)
+
+	var sent struct {
+		Cmd          []string
+		Env          []string
+		WorkingDir   string
+		AttachStdin  bool
+		AttachStdout bool
+		AttachStderr bool
+	}
+	require.NoError(t, json.Unmarshal(body, &sent))
+	assert.Equal(t, []string{"/go/bin/gopls", "mcp"}, sent.Cmd, "argv must not be wrapped in bash -c")
+	assert.Equal(t, "/work", sent.WorkingDir)
+	assert.Contains(t, sent.Env, "FOO=bar")
+	// The MCP child must see the SAME base environment a shell command gets,
+	// including the GOCACHE pin to the shared bind-mounted cache: a warm state
+	// in a container-local cache would die with the container (edict 1166).
+	assert.Contains(t, sent.Env, "GOCACHE="+filepath.Join(root, ".gocache"),
+		"ExecStream must pin GOCACHE to the project-shared cache, not a container-local one")
+	assert.Contains(t, sent.Env, "BASH_ENV=/root/.bashrc")
+	assert.Contains(t, sent.Env, "TERM=dumb")
+	assert.True(t, sent.AttachStdin, "the relay needs stdin for JSON-RPC")
+	assert.True(t, sent.AttachStdout)
+	assert.True(t, sent.AttachStderr)
+}
+
+// TestPodmanRunnerExecStreamNeverRidesHostFallback pins the other half of the
+// edict-1166 dispatch rule: a sandboxed MCP child must never degrade to a host
+// exec, not even when the runner has a live fallback and AllowRunnerFallback(true)
+// was toggled at runtime (court/court.go AllowRunnerFallback). Run does fall
+// back (podman.go, sandbox_stream.go's sibling path); ExecStream must not,
+// because a host exec grants strictly more authority than the mandate allowed.
+func TestPodmanRunnerExecStreamNeverRidesHostFallback(t *testing.T) {
+	mock := newMockPodmanServer(mockInspectJSON(false), http.StatusNotFound)
+	addr := mock.start(t)
+	defer mock.close()
+
+	root := t.TempDir()
+	makeSandboxFiles(t, root)
+
+	fallback := &recordingFallbackRunner{}
+	runner := NewPodmanRunner(&Config{AllowHostFallback: true},
+		repo.RepoInfo{ProjectRoot: root, Slug: "test/exec-stream-fallback"}, "e1166", fallback)
+	require.True(t, runner.allowFallback, "the test must exercise the fallback path")
+	runner.establishConn = func(context.Context) (context.Context, error) { return makeConnCtx(t, addr), nil }
+	runner.checkImage = func(context.Context) error { return nil }
+
+	// A void mandate is the sharpest refusal: initialize fails before any exec.
+	m := config.BuildMandate(999999, &config.Config{}, config.Selections{})
+	runner.SetMandate(m)
+	runner.mandateAlive = func(int) bool { return false }
+
+	_, err := runner.ExecStream(context.Background(), ExecStreamSpec{
+		Argv:   []string{"/go/bin/gopls", "mcp"},
+		Stdin:  strings.NewReader(""),
+		Stdout: &bytes.Buffer{},
+	})
+
+	var voidErr MandateVoidError
+	require.ErrorAs(t, err, &voidErr,
+		"a refused sandbox must surface the refusal, not an outage that invites a retry")
+	assert.Zero(t, fallback.runs,
+		"a sandboxed MCP child must never run on the host: that is more authority than the mandate granted")
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	assert.Equal(t, 0, mock.execCount, "nothing may be exec'd under a refusal")
+}
+
+// TestPodmanRunnerExecStreamRefusesVoidMandate pins the edict-1036 refusal on
+// the MCP relay's path: a sandboxed child must surface MandateVoidError rather
+// than spawn anywhere.
+func TestPodmanRunnerExecStreamRefusesVoidMandate(t *testing.T) {
+	mock := newMockPodmanServer(mockInspectJSON(false), http.StatusNotFound)
+	addr := mock.start(t)
+	defer mock.close()
+
+	root := t.TempDir()
+	makeSandboxFiles(t, root)
+	runner := NewSandboxExecClient(SandboxTarget{
+		Container:   "asimi-shell-test-void-e1166",
+		ProjectRoot: root,
+		ImageName:   "localhost/asimi/sandbox/test:latest",
+		Slug:        "test/void",
+		OwnerPID:    4242,
+	})
+	runner.establishConn = func(context.Context) (context.Context, error) { return makeConnCtx(t, addr), nil }
+	runner.checkImage = func(context.Context) error { return nil }
+	runner.mandateAlive = func(int) bool { return false }
+
+	_, err := runner.ExecStream(context.Background(), ExecStreamSpec{
+		Argv:   []string{"/go/bin/gopls", "mcp"},
+		Stdin:  strings.NewReader(""),
+		Stdout: &bytes.Buffer{},
+	})
+	var voidErr MandateVoidError
+	require.ErrorAs(t, err, &voidErr, "a void mandate must be a refusal, not an outage")
+	assert.Equal(t, 4242, voidErr.OwnerPID)
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	assert.Equal(t, 0, mock.execCount, "nothing may be exec'd under a void mandate")
+}
+
+// TestNewSandboxExecClientCarriesMandateAuthority pins the relay's authority
+// handoff: the rebuilt runner stamps the mandate owner's pid, so an adopted
+// container must have been created under that same owner (edicts 1036, 1166).
+func TestNewSandboxExecClientCarriesMandateAuthority(t *testing.T) {
+	runner := NewSandboxExecClient(SandboxTarget{
+		Container: "asimi-shell-test-handoff-e1166",
+		Slug:      "test/handoff",
+		OwnerPID:  4242,
+		Sandbox:   Config{PassthroughEnv: []string{"GOOGLE_CLOUD_PROJECT"}},
+	})
+
+	require.NotNil(t, runner.Mandate())
+	assert.Equal(t, 4242, runner.Mandate().OwnerPID)
+	assert.Equal(t, 4242, runner.ownerPIDForContainer())
+	assert.Equal(t, []string{"GOOGLE_CLOUD_PROJECT"}, runner.effectiveSandbox().PassthroughEnv)
+	assert.Equal(t, "asimi-shell-test-handoff-e1166", runner.ContainerName())
 }
