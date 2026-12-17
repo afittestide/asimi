@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -27,26 +28,27 @@ import (
 type fakeCourt struct {
 	courtapi.Client
 
-	mu          sync.Mutex
-	hasIDs      map[string]bool
-	resetLog    []string
-	edicts      map[uint]*storage.Edict
-	seals       map[uint][]storage.Seal
-	sealNotes   map[uint]string
-	intentSeals map[uint]string
-	fallback    bool
-	cancels     []string
-	clears      []string
-	pauses      []string
-	resumes     []string
-	messages    []string // "target/role/content"
-	ctxFiles    []string // "target/path/content"
-	rollbacks   []string // "target/snapshot"
-	zhengAns    []string // "reqID/answer"
-	sessions    map[string]court.SessionState
-	compacted   []string // "target/prompt"
-	shellCmds   []runners.Input
-	events      []struct {
+	mu               sync.Mutex
+	hasIDs           map[string]bool
+	resetLog         []string
+	edicts           map[uint]*storage.Edict
+	seals            map[uint][]storage.Seal
+	sealNotes        map[uint]string
+	intentSeals      map[uint]string
+	fallback         bool
+	cancels          []string
+	clears           []string
+	pauses           []string
+	resumes          []string
+	ensuredWorktrees []uint   // edict IDs passed to EnsureEdictWorktree
+	messages         []string // "target/role/content"
+	ctxFiles         []string // "target/path/content"
+	rollbacks        []string // "target/snapshot"
+	zhengAns         []string // "reqID/answer"
+	sessions         map[string]court.SessionState
+	compacted        []string // "target/prompt"
+	shellCmds        []runners.Input
+	events           []struct {
 		Key       storage.EdictKey
 		EventType storage.CourtEvent
 		Payload   storage.JSON
@@ -294,6 +296,13 @@ func (f *fakeCourt) TakeSnapshot() court.Snapshot {
 		TakenAt: time.Unix(1700000000, 0),
 		Rituals: []court.RitualEntry{{RitualName: "swift-strike", EdictID: 9, State: "running", CurrentStep: 1, TotalSteps: 3}},
 	}
+}
+
+func (f *fakeCourt) EnsureEdictWorktree(_ context.Context, edictID uint) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensuredWorktrees = append(f.ensuredWorktrees, edictID)
+	return filepath.Join(".agents", "worktrees", fmt.Sprintf("e%d", edictID)), nil
 }
 
 func (f *fakeCourt) ListModels(provider string) (*schemas.BifrostListModelsResponse, error) {
@@ -1417,4 +1426,65 @@ func TestReconnectingClient_MCPStatus(t *testing.T) {
 	if !reflect.DeepEqual(got, impl.mcpStatus) {
 		t.Fatalf("ReconnectingClient.MCPStatus = %+v, want %+v", got, impl.mcpStatus)
 	}
+}
+
+// TestMethodEnsureEdictWorktreeRegistered pins the RPC surface for `:switch`:
+// the daemon must serve MethodEnsureEdictWorktree and return the worktree's
+// project-root-relative path to the client. Guards against a refactor silently
+// dropping the method from RegisterCourtHandlers.
+func TestMethodEnsureEdictWorktreeRegistered(t *testing.T) {
+	impl := newFakeCourt()
+	client, stop := startSeamPair(t, impl)
+	defer stop()
+
+	rel, err := client.EnsureEdictWorktree(context.Background(), 952)
+	if err != nil {
+		t.Fatalf("EnsureEdictWorktree: %v", err)
+	}
+	if rel != filepath.Join(".agents", "worktrees", "e952") {
+		t.Errorf("worktree rel = %q, want %q", rel, filepath.Join(".agents", "worktrees", "e952"))
+	}
+	impl.mu.Lock()
+	defer impl.mu.Unlock()
+	if len(impl.ensuredWorktrees) != 1 || impl.ensuredWorktrees[0] != 952 {
+		t.Errorf("server-side ensured worktrees = %v, want [952]", impl.ensuredWorktrees)
+	}
+}
+
+// TestEnsureEdictWorktreeServerErrorPropagates asserts a host mutation failure
+// reaches the client intact instead of being swallowed by the wire layer.
+func TestEnsureEdictWorktreeServerErrorPropagates(t *testing.T) {
+	impl := &erroringWorktreeCourt{fakeCourt: newFakeCourt()}
+
+	pa, pb := net.Pipe()
+	server := New(pa, Options{})
+	clientConn := New(pb, Options{})
+	RegisterCourtHandlers(server, impl)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _ = server.Serve() }()
+	go func() { defer wg.Done(); _ = clientConn.Serve() }()
+	defer func() {
+		_ = clientConn.Close()
+		_ = server.Close()
+		wg.Wait()
+	}()
+
+	client := NewCourtClient(clientConn)
+	if _, err := client.EnsureEdictWorktree(context.Background(), 952); err == nil {
+		t.Fatal("EnsureEdictWorktree: want server error, got nil")
+	} else if !strings.Contains(err.Error(), "git worktree add failed") {
+		t.Errorf("EnsureEdictWorktree error = %v, want wrapped server error", err)
+	}
+}
+
+// erroringWorktreeCourt wraps fakeCourt with a failing EnsureEdictWorktree so
+// the wire layer's error propagation can be observed.
+type erroringWorktreeCourt struct {
+	*fakeCourt
+}
+
+func (c *erroringWorktreeCourt) EnsureEdictWorktree(context.Context, uint) (string, error) {
+	return "", errors.New("git worktree add failed")
 }

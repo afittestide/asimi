@@ -9153,3 +9153,89 @@ func (r *failingSandboxRunner) SandboxTarget() runners.SandboxTarget {
 func (r *failingSandboxRunner) EnsureContainer(context.Context) error {
 	return runners.MandateVoidError{OwnerPID: 4242}
 }
+
+// ---------------------------------------------------------------------------
+// EnsureEdictWorktree (:switch e<N>) — edict 952
+// ---------------------------------------------------------------------------
+
+// TestEnsureEdictWorktree_NilCourtAndInvalidIDs pins the cheap guards: no
+// method may panic on a nil court or fabricate a worktree for edict 0.
+func TestEnsureEdictWorktree_NilCourtAndInvalidIDs(t *testing.T) {
+	var s *Court
+	if _, err := s.EnsureEdictWorktree(context.Background(), 5); err == nil {
+		t.Error("nil court: want error, got nil")
+	}
+
+	db := setupCourtTestDB(t)
+	s = NewCourt(db, config.DefaultCourtConfig(), nil, nil)
+	if _, err := s.EnsureEdictWorktree(context.Background(), 0); err == nil {
+		t.Error("edict 0: want error, got nil")
+	}
+}
+
+// TestEnsureEdictWorktree_ReusesExistingWorktree verifies idempotency: when the
+// worktree directory already exists, EnsureEdictWorktree must return its
+// project-root-relative path and issue no create commands.
+func TestEnsureEdictWorktree_ReusesExistingWorktree(t *testing.T) {
+	root := t.TempDir()
+	setupEdictWorktreeCourt(t, root)
+
+	abs := filepath.Join(root, ".agents", "worktrees", "e952")
+	require.NoError(t, os.MkdirAll(abs, 0o755))
+
+	s := newCourtWithRepoRoot(t, root)
+	rel, err := s.EnsureEdictWorktree(context.Background(), 952)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(".agents", "worktrees", "e952"), rel)
+}
+
+// TestEnsureEdictWorktree_CreatesMissingWorktree drives the host-runner create
+// path end to end: a real git repository with no e<N> worktree must gain one on
+// branch asimi/e<N> and the method must report its relative path.
+func TestEnsureEdictWorktree_CreatesMissingWorktree(t *testing.T) {
+	root := t.TempDir()
+	setupEdictWorktreeCourt(t, root)
+
+	s := newCourtWithRepoRoot(t, root)
+	rel, err := s.EnsureEdictWorktree(context.Background(), 952)
+	require.NoError(t, err, "creating an edict worktree on the host must succeed")
+	assert.Equal(t, filepath.Join(".agents", "worktrees", "e952"), rel)
+
+	abs := filepath.Join(root, rel)
+	_, statErr := os.Stat(abs)
+	assert.NoError(t, statErr, "worktree directory must exist after create")
+
+	out, runErr := exec.Command("git", "-C", abs, "rev-parse", "--abbrev-ref", "HEAD").CombinedOutput()
+	require.NoError(t, runErr, "git rev-parse in the new worktree: %s", out)
+	assert.Equal(t, "asimi/e952", strings.TrimSpace(string(out)))
+}
+
+// newCourtWithRepoRoot builds a Court whose ritual guard already knows the
+// project root, mimicking the post-SetContext state `:switch` runs in.
+func newCourtWithRepoRoot(t *testing.T, root string) *Court {
+	t.Helper()
+	db := setupCourtTestDB(t)
+	s := NewCourt(db, config.DefaultCourtConfig(), nil, nil)
+	require.NotNil(t, s.ritualGuard)
+	s.ritualGuard.repoInfo = repo.RepoInfo{ProjectRoot: root, HasVCS: true, Branch: "main", IsMain: true}
+	return s
+}
+
+// setupEdictWorktreeCourt turns dir into a git repository with an initial commit
+// and a `just install` target, so worktree.Ensure can complete without network.
+func setupEdictWorktreeCourt(t *testing.T, dir string) {
+	t.Helper()
+	runGit(t, dir, "init", "-q")
+	runGit(t, dir, "config", "user.email", "test@example.com")
+	runGit(t, dir, "config", "user.name", "Test")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Justfile"), []byte("install:\n\t@true\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("hi\n"), 0o644))
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "init")
+
+	// `git worktree add` needs the parent directory to exist (Ensure creates it),
+	// and the ignored worktrees dir must be ignorable.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".agents/worktrees/\n"), 0o644))
+	runGit(t, dir, "add", ".gitignore")
+	runGit(t, dir, "commit", "-q", "-m", "ignore worktrees")
+}

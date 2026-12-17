@@ -1300,3 +1300,38 @@ func TestResolve_EmptyTarget(t *testing.T) {
 		t.Error("expected error for empty target")
 	}
 }
+
+// TestResolve_EmptyRootFails pins the guard that a worktree path is never
+// constructed from an empty project root. Resolve guards root == "" and nothing
+// else — relative roots are accepted for edict targets, so no relative-root
+// assertion is made here (recorded as a finding, not an assertion gap).
+func TestResolve_EmptyRootFails(t *testing.T) {
+	if _, err := Resolve(context.Background(), &recordingRunner{}, "", "e1"); err == nil {
+		t.Error("expected error for empty project root")
+	}
+}
+
+// TestRelativeWorktree_RejectsEscapeAndMainTree pins the security-critical
+// guards: the main tree itself and any path escaping root must be rejected;
+// a genuine child path must be accepted as a relative path.
+func TestRelativeWorktree_RejectsEscapeAndMainTree(t *testing.T) {
+	root := t.TempDir()
+
+	if _, ok := relativeWorktree(root, root); ok {
+		t.Error("the main tree itself must be rejected")
+	}
+	if _, ok := relativeWorktree(root, ""); ok {
+		t.Error("empty worktree path must be rejected")
+	}
+	if _, ok := relativeWorktree(root, filepath.Join(root, "..", "escape")); ok {
+		t.Error("a path escaping root must be rejected")
+	}
+	child := filepath.Join(root, ".agents", "worktrees", "e7")
+	rel, ok := relativeWorktree(root, child)
+	if !ok {
+		t.Fatalf("child worktree %q under root must be accepted", child)
+	}
+	if rel != filepath.Join(".agents", "worktrees", "e7") {
+		t.Errorf("rel = %q, want %q", rel, filepath.Join(".agents", "worktrees", "e7"))
+	}
+}

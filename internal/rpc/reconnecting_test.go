@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -498,6 +499,9 @@ func TestReconnectingClient_NilClientReturnsErrClosed(t *testing.T) {
 	}
 	if _, err := rc.ListModels("openai"); !errors.Is(err, ErrClosed) {
 		t.Errorf("ListModels with nil client should return ErrClosed, got %v", err)
+	}
+	if _, err := rc.EnsureEdictWorktree(context.Background(), 952); !errors.Is(err, ErrClosed) {
+		t.Errorf("EnsureEdictWorktree with nil client should return ErrClosed, got %v", err)
 	}
 }
 
@@ -1205,5 +1209,98 @@ func TestCurrentProtocolCoversKindField(t *testing.T) {
 	}
 	if !ProtocolCompatible(PingResult{Protocol: CurrentProtocol}) {
 		t.Fatal("a daemon at the current protocol must be compatible")
+	}
+}
+
+// EnsureEdictWorktree must reach the wire (never a local fallback) and return
+// the worktree's project-root-relative path. Guards the `:switch e<N>` path on
+// the daemon side of the socket.
+func TestReconnectingClient_EnsureEdictWorktreeReachesWire(t *testing.T) {
+	impl := newFakeCourt()
+
+	pa, pb := net.Pipe()
+	server := New(pa, Options{})
+	clientConn := New(pb, Options{})
+	RegisterCourtHandlers(server, impl)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _ = server.Serve() }()
+	go func() { defer wg.Done(); _ = clientConn.Serve() }()
+	defer func() {
+		_ = clientConn.Close()
+		_ = server.Close()
+		wg.Wait()
+	}()
+
+	rc := NewReconnectingClient(nil, nil) // no local court: wire is the only path
+	rc.mu.Lock()
+	rc.conn = clientConn
+	rc.client = NewCourtClient(clientConn)
+	rc.mu.Unlock()
+
+	rel, err := rc.EnsureEdictWorktree(context.Background(), 952)
+	if err != nil {
+		t.Fatalf("EnsureEdictWorktree: %v", err)
+	}
+	if rel != filepath.Join(".agents", "worktrees", "e952") {
+		t.Errorf("worktree rel = %q, want %q", rel, filepath.Join(".agents", "worktrees", "e952"))
+	}
+	impl.mu.Lock()
+	defer impl.mu.Unlock()
+	if len(impl.ensuredWorktrees) != 1 || impl.ensuredWorktrees[0] != 952 {
+		t.Errorf("server-side ensured worktrees = %v, want [952]", impl.ensuredWorktrees)
+	}
+}
+
+// closingWorktreeCourt fails EnsureEdictWorktree by closing the server conn
+// before responding, so the client observes a genuine peer disconnect.
+type closingWorktreeCourt struct {
+	*fakeCourt
+	closeServer func()
+}
+
+func (c *closingWorktreeCourt) EnsureEdictWorktree(context.Context, uint) (string, error) {
+	if c.closeServer != nil {
+		c.closeServer()
+	}
+	return "", errors.New("server going down")
+}
+
+// EnsureEdictWorktree mutates the host tree, so a peer disconnect must NOT be
+// retried (the request may already have been applied server-side). The server
+// conn is closed inside the handler, forcing a deterministic ErrPeerDisconnected
+// that must surface without a factory reconnect.
+func TestReconnectingClient_EnsureEdictWorktreeDoesNotRetryPeerDisconnect(t *testing.T) {
+	impl := &closingWorktreeCourt{fakeCourt: newFakeCourt()}
+
+	var factoryCalls atomic.Int64
+	factory := func() (*Conn, error) {
+		factoryCalls.Add(1)
+		pa, pb := net.Pipe()
+		server := New(pa, Options{})
+		clientConn := New(pb, Options{})
+		impl.closeServer = func() { _ = server.Close() }
+		RegisterCourtHandlers(server, impl)
+		go func() { _ = server.Serve() }()
+		go func() { _ = clientConn.Serve() }()
+		return clientConn, nil
+	}
+
+	rc := NewReconnectingClient(factory, nil)
+	first, err := factory()
+	if err != nil {
+		t.Fatalf("factory: %v", err)
+	}
+	rc.mu.Lock()
+	rc.conn = first
+	rc.client = NewCourtClient(first)
+	rc.mu.Unlock()
+
+	if _, err := rc.EnsureEdictWorktree(context.Background(), 952); !errors.Is(err, ErrPeerDisconnected) {
+		t.Fatalf("EnsureEdictWorktree after peer disconnect = %v, want ErrPeerDisconnected", err)
+	}
+	if got := factoryCalls.Load(); got != 1 {
+		t.Errorf("factory calls = %d, want 1 (mutating method must not retry on peer disconnect)", got)
 	}
 }
