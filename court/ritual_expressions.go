@@ -1047,6 +1047,36 @@ func (r *RitualRunner) checkCleanWorkingDirectory(ctx context.Context, exec *Rit
 	return map[string]string{"status": "clean"}, nil
 }
 
+// mergeSandboxRecipes appends the template's build-sandbox and clean-sandbox
+// recipes to justfile when they are missing; recipes already present are kept.
+func mergeSandboxRecipes(justfile string) (string, error) {
+	const buildMark, cleanMark, installMark = "# Build the sandbox container", "# Clean up the sandbox container", "# Install project dependencies"
+	tpl := dotagentsJustfile
+	b, c, i := strings.Index(tpl, buildMark), strings.Index(tpl, cleanMark), strings.Index(tpl, installMark)
+	if b < 0 || c <= b || i <= c {
+		return justfile, fmt.Errorf("sandbox recipe markers missing or out of order in Justfile template")
+	}
+	build, clean := tpl[b:c], tpl[c:i]
+
+	var add []string
+	if !sandboxRecipeRe("build-sandbox").MatchString(justfile) {
+		add = append(add, build)
+	}
+	if !sandboxRecipeRe("clean-sandbox").MatchString(justfile) {
+		add = append(add, clean)
+	}
+	if len(add) == 0 {
+		return justfile, nil
+	}
+	return strings.TrimRight(justfile, "\n") + "\n\n" + strings.TrimRight(strings.Join(add, ""), "\n") + "\n", nil
+}
+
+// sandboxRecipeRe matches a recipe header for name, allowing a quiet `@`
+// prefix and parameters such as `build-sandbox env:`.
+func sandboxRecipeRe(name string) *regexp.Regexp {
+	return regexp.MustCompile(`(?m)^@?` + name + `(\s[^:\n]*)?:`)
+}
+
 // getInfrastructureTemplates creates infrastructure files from embedded templates and returns their paths
 func (r *RitualRunner) getInfrastructureTemplates(ctx context.Context, exec *RitualExecution) (interface{}, error) {
 	exec = r.seededExec(exec)
@@ -1098,6 +1128,25 @@ func (r *RitualRunner) getInfrastructureTemplates(ctx context.Context, exec *Rit
 	// (LLM edits from a previous step, manual user edits, etc.). Retries receive
 	// the Forge's prior output and the failure error in the work prompt, giving the
 	// fresh session enough context to correct its approach without resetting files.
+	// An existing Justfile is kept, but the sandbox recipes the init flow relies
+	// on are backfilled when it lacks them.
+	justfilePath := filepath.Join(exec.repoInfo.ProjectRoot, "Justfile")
+	existing, err := os.ReadFile(justfilePath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to read %s: %w", justfilePath, err)
+	}
+	if err == nil {
+		merged, mergeErr := mergeSandboxRecipes(string(existing))
+		if mergeErr != nil {
+			return nil, mergeErr
+		}
+		if merged != string(existing) {
+			if err := os.WriteFile(justfilePath, []byte(merged), 0o644); err != nil {
+				return nil, fmt.Errorf("failed to write %s: %w", justfilePath, err)
+			}
+		}
+	}
+
 	createdFiles := []string{}
 	for destPath, content := range files {
 		if _, err := os.Stat(destPath); err == nil {
