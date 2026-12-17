@@ -78,12 +78,6 @@ type AnsweringCancelMsg struct {
 	RequestID string
 }
 
-// AnsweringAskMsg is emitted when Enter is pressed on a gate that has no options
-// and is answered on the command line.
-type AnsweringAskMsg struct {
-	RequestID string
-}
-
 // AnsweringChatMsg is emitted when the user selects "Chat" in answering mode.
 // It returns control to the chat input; the next submitted message is then
 // delivered as the zhengming answer rather than opening a new turn.
@@ -141,7 +135,7 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 			Options: append(q.Options, "Chat"),
 		}
 		if msg.Kind.IsRulerConsent() {
-			aq[i].Options = nil // the command line asks it, see TUIModel.askConsent
+			aq[i].Options = []string{"Chat"} // approving is the command line's question, see TUIModel.askConsent
 		}
 	}
 	return &AnsweringState{
@@ -1385,14 +1379,6 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 
 	// Option selection mode
 	totalOptions := len(q.Options)
-	if totalOptions == 0 {
-		switch keyMsg.String() {
-		case "enter":
-			return p, func() tea.Msg { return AnsweringAskMsg{RequestID: a.RequestID} }
-		case "j", "k", "up", "down":
-			return p, nil
-		}
-	}
 	switch keyMsg.String() {
 	case "j", "down":
 		q.Selected = (q.Selected + 1) % totalOptions

@@ -3478,9 +3478,6 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case AnsweringAskMsg:
-		return m, m.askConsent(m.presentedGates[msg.RequestID])
-
 	case AnsweringCancelMsg:
 		m.retireAnsweredGate(msg.RequestID)
 		// Edict action menu cancel — return to edicts list

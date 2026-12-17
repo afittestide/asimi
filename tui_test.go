@@ -12503,8 +12503,8 @@ func TestGateClassSurvivesOptionReordering(t *testing.T) {
 	require.True(t, ok)
 
 	require.NotNil(t, updated.prompt().answering)
-	assert.Empty(t, updated.prompt().answering.Questions[0].Options,
-		"an intent gate has no option a keypress could answer, whatever their order")
+	assert.Equal(t, []string{"Chat"}, updated.prompt().answering.Questions[0].Options,
+		"the only option a keypress can pick on an intent gate is Chat, whatever the wire order")
 }
 
 func intentGate(id string) court.ZhengmingPendingMsg {
@@ -12546,20 +12546,15 @@ func TestHandsoffNeverAnswersTheIntentGate(t *testing.T) {
 	assert.Empty(t, model.pendingConsent, "the auto-answer must not reach the consent branch")
 }
 
-func TestEnterOnAnIntentGateAsksAgain(t *testing.T) {
+func TestEnterOnAnIntentGateOpensChatNotAnApproval(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 	nm, _ := model.handleCustomMessages(intentGate("g"))
-	updated := nm.(TUIModel)
-	model = &updated
-	model.enterYesNoOrAuto("Update now?", false) // takes the command line over
-	model.commandLine.ExitYesNoMode()
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
 	_ = model.prompt().View() // a gate answers keys only once rendered
 
 	_, cmd := model.prompt().Update(tea.KeyMsg{Type: tea.KeyEnter})
-	nm, _ = model.handleCustomMessages(cmd())
-	assert.True(t, nm.(TUIModel).commandLine.IsInYesNoMode())
-	assert.Equal(t, "g", nm.(TUIModel).pendingConsent)
+	assert.Equal(t, AnsweringChatMsg{RequestID: "g"}, cmd())
 }
 
 // TestEscCancelsRenderedGateInTUI is the acceptance test for BLOCKING 3
