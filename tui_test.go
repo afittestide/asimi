@@ -12565,8 +12565,58 @@ func TestGateClassSurvivesOptionReordering(t *testing.T) {
 	require.True(t, ok)
 
 	require.NotNil(t, updated.prompt().answering)
-	assert.True(t, updated.prompt().answering.Consent,
-		"a reordered intent gate must still be a consent gate")
+	assert.Equal(t, []string{"Chat"}, updated.prompt().answering.Questions[0].Options,
+		"the only option a keypress can pick on an intent gate is Chat, whatever the wire order")
+}
+
+func intentGate(id string) court.ZhengmingPendingMsg {
+	return court.ZhengmingPendingMsg{
+		RequestID: id, MinisterID: "chancellor", Kind: storage.ZhengmingKindIntentApproval,
+		EdictKey: storage.EdictKey{ID: 7},
+		Questions: storage.ZhengmingQuestions{{Text: "doc",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}}},
+	}
+}
+
+func TestIntentGateIsAnsweredByTheCommandLineYesNo(t *testing.T) {
+	for answer, want := range map[bool]string{true: tools.AnswerApproveIntent, false: tools.AnswerCancelEdict} {
+		model := newTestModel(t)
+		model.tabs.DismissWelcome()
+		nm, _ := model.handleCustomMessages(intentGate("g"))
+		updated := nm.(TUIModel)
+		model = &updated
+		require.True(t, model.commandLine.IsInYesNoMode())
+		assert.Contains(t, stripANSI(model.commandLine.View()), "Approve intent for edict 7?")
+
+		_, cmd := model.handleCustomMessages(yesNoResponseMsg{answer: answer})
+		assert.Equal(t, AnsweredMsg{RequestID: "g", Answers: []string{want}}, cmd())
+	}
+}
+
+// handsoff auto-answers other YESNOs, never this one, and its auto-answer must
+// not be taken for consent.
+func TestHandsoffNeverAnswersTheIntentGate(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.handsoff = true
+	nm, _ := model.handleCustomMessages(intentGate("g"))
+	updated := nm.(TUIModel)
+	model = &updated
+	require.True(t, model.commandLine.IsInYesNoMode(), "the Ruler is still asked")
+
+	model.enterYesNoOrAuto("Allow `ls` to run?", true)
+	assert.Empty(t, model.pendingConsent, "the auto-answer must not reach the consent branch")
+}
+
+func TestEnterOnAnIntentGateOpensChatNotAnApproval(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	nm, _ := model.handleCustomMessages(intentGate("g"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	_ = model.prompt().View() // a gate answers keys only once rendered
+
+	_, cmd := model.prompt().Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Equal(t, AnsweringChatMsg{RequestID: "g"}, cmd())
 }
 
 // TestEscCancelsRenderedGateInTUI is the acceptance test for BLOCKING 3

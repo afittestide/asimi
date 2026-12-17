@@ -1203,7 +1203,7 @@ func TestGateNotAnswerableUntilRendered(t *testing.T) {
 	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
 		RequestID:  "invisible-gate",
 		MinisterID: "chancellor",
-		Kind:       storage.ZhengmingKindIntentApproval,
+		Kind:       storage.ZhengmingKindUnspecified,
 		Questions: storage.ZhengmingQuestions{{
 			Text:    "Approve intent?",
 			Summary: "Approve intent?",
@@ -1238,7 +1238,7 @@ func TestConsentGateRefusesBareEnter(t *testing.T) {
 	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
 		RequestID:  "consent-enter",
 		MinisterID: "chancellor",
-		Kind:       storage.ZhengmingKindIntentApproval,
+		Kind:       storage.ZhengmingKindUnspecified,
 		Questions: storage.ZhengmingQuestions{{
 			Text:    "Approve intent?",
 			Summary: "Approve intent?",

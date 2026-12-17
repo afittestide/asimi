@@ -134,6 +134,9 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 			Summary: q.Summary,
 			Options: append(q.Options, "Chat"),
 		}
+		if msg.Kind.IsRulerConsent() {
+			aq[i].Options = []string{"Chat"} // approving is the command line's question, see TUIModel.askConsent
+		}
 	}
 	return &AnsweringState{
 		RequestID: msg.RequestID,
@@ -145,7 +148,7 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 		// or a client on a daemon that predates the kind field — is treated as
 		// consent-requiring, so it can never be answered by an accidental keypress.
 		// This mirrors IsAutoAnswerable's failure to close on the empty kind.
-		Consent: msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified,
+		Consent: msg.Kind == storage.ZhengmingKindUnspecified,
 		Kind:    msg.Kind,
 	}
 }

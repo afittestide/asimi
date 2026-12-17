@@ -114,6 +114,8 @@ type TUIModel struct {
 	// Seal override confirmation state
 	pendingSealOverride *pendingSealOverride
 	pendingEdictCancel  *pendingEdictCancel
+	// pendingConsent is the request ID of the intent gate the command line is asking about.
+	pendingConsent string
 	// Onboarding model selection confirmation state
 	pendingOnboarding bool
 	// pendingIsolatedHostApproval is set when the YESNO asks the Ruler to
@@ -374,11 +376,23 @@ func (m *TUIModel) popPendingHostApproval() *runners.ApprovalRequestMsg {
 // When handsoff is on, it short-circuits with the given answer via a
 // yesNoResponseMsg instead of prompting the user.
 func (m *TUIModel) enterYesNoOrAuto(question string, autoAnswer bool) tea.Cmd {
+	// The answer to this question, handsoff's included, must not reach the consent branch.
+	m.pendingConsent = ""
 	if m.handsoff {
 		slog.Info("handsoff: auto-answering yesno", "question", question, "answer", autoAnswer)
 		return func() tea.Msg { return yesNoResponseMsg{answer: autoAnswer} }
 	}
 	return m.commandLine.EnterYesNoMode(question)
+}
+
+// askConsent asks the intent-approval question on the command line. It calls
+// EnterYesNoMode directly: handsoff must never answer for the Ruler.
+func (m *TUIModel) askConsent(msg court.ZhengmingPendingMsg) tea.Cmd {
+	if !msg.Kind.IsRulerConsent() || m.commandLine == nil || m.commandLine.IsInYesNoMode() {
+		return nil
+	}
+	m.pendingConsent = msg.RequestID
+	return m.commandLine.EnterYesNoMode(fmt.Sprintf("Approve intent for edict %s?", storage.EdictIDLabel(msg.EdictKey.ID)))
 }
 
 // NewTUIModel creates a new TUI model
@@ -3537,6 +3551,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// here (client side, visible by default) and, for daemon-delivered
 		// gates, on the row by the Court's delivery path.
 		presentZhengmingDialog(&m, msg)
+		askCmd := m.askConsent(msg)
 		slog.Info("zhengming gate presented to Ruler",
 			"request_id", msg.RequestID, "kind", string(msg.Kind), "minister_id", msg.MinisterID)
 		if n := m.prompt().PendingAnsweringCount(); n > 0 && m.commandLine != nil {
@@ -3544,7 +3559,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				fmt.Sprintf("%d more Ruler request(s) awaiting an answer (ctrl+n/ctrl+p to switch, :gates to list)", n),
 				"info", 5*time.Second)
 		}
-		return m, nil
+		return m, askCmd
 
 	case court.ZhengmingTriageMsg:
 		// A reconnect triage pass retired stale gates and delivered dialogs
@@ -3734,6 +3749,15 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.enterYesNoOrAuto(onboardingPromptText(state), false)
 
 	case yesNoResponseMsg:
+		if id := m.pendingConsent; id != "" {
+			m.pendingConsent = ""
+			answer := tools.AnswerCancelEdict
+			if msg.answer {
+				answer = tools.AnswerApproveIntent
+			}
+			return m, func() tea.Msg { return AnsweredMsg{RequestID: id, Answers: []string{answer}} }
+		}
+
 		// Check if this is a response to the onboarding model selection prompt
 		if m.pendingOnboarding {
 			m.pendingOnboarding = false
@@ -5486,7 +5510,7 @@ func (m *TUIModel) reconcilePresentedGates() {
 // for a native dialog.
 func deliverGateDialog(m *TUIModel, msg court.ZhengmingPendingMsg) tea.Cmd {
 	presentZhengmingDialog(m, msg)
-	return nil
+	return m.askConsent(msg)
 }
 
 // resumeGateSession is the Ruler's amendment (2026-11-17, reworded e1087):
