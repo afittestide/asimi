@@ -830,8 +830,17 @@ func handleScrollTopCommand(model *TUIModel, args []string) tea.Cmd {
 	if model == nil || model.tabs.Content().GetActiveView() != ViewChat {
 		return nil
 	}
-	model.tabs.Content().Chat.ScrollToTop()
-	return nil
+	chat := model.tabs.Content().Chat
+	chat.ScrollToTop()
+	// The chat must stay at the top while the Ruler reads the history, and
+	// streaming output must not yank the view back to the bottom (issue 203).
+	// Entering scroll mode sets the scroll lock. Command mode transitioned us
+	// out of scroll mode first (unlocking), so re-lock unconditionally unless
+	// we are already there.
+	if model.Mode == "scroll" {
+		return nil
+	}
+	return func() tea.Msg { return ChangeModeMsg{NewMode: "scroll"} }
 }
 
 type updateCheckMsg struct {
