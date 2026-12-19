@@ -16,7 +16,7 @@
 
 - **Prefer PRs that delete code over ones that add it**: fewer lines means fewer bugs. Before adding a mechanism, search for the existing one and reuse it.
 - **Comments explain why, never what changed**: no "no more X", "now does Y", "replaced Z". Git history records changes.
-- **Read your own diff before asking for a review**: check the net line count and look for history-style comments.
+- **Read your own diff before asking for a review**: you or your agent, check the net line count, look for history-style comments, and remove anything that can go.
 
 ## Reserved Edict IDs
 
