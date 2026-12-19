@@ -573,6 +573,17 @@ type Session struct {
 	// Provider-reported token usage (from last LLM response)
 	lastPromptTokens int // total input tokens reported by provider
 
+	// Cumulative LLM usage counters for the whole session: every provider
+	// response (streamed or not) adds its request wall time and its
+	// provider-reported input/output tokens. The ritual runner reads them
+	// once a step session finishes. usageMu guards the three totals —
+	// appendMessage writes them from the streaming goroutine while readers
+	// (e.g. the ritual runner at step end) read from another.
+	usageMu           sync.Mutex
+	totalModelTime    time.Duration
+	totalInputTokens  int
+	totalOutputTokens int
+
 	// Session timing
 	startTime time.Time
 
@@ -2286,6 +2297,12 @@ func (s *Session) classifyOverflow(window int, cause error) error {
 // doGenerateLLMResponse performs a single provider request without overflow
 // recovery.
 func (s *Session) doGenerateLLMResponse(ctx context.Context, stream bool) (*responseChoice, error) {
+	requestStart := time.Now()
+	defer func() {
+		// Every attempt spends real wall time on the provider, successful or
+		// not — the session's model-time total sums them all.
+		s.addModelTime(time.Since(requestStart))
+	}()
 	// Remove any unmatched tool calls from context before sending to API
 	s.sanitizeMessages()
 
@@ -2570,6 +2587,51 @@ func (s *Session) appendMessage(choice *responseChoice) {
 	if choice.PromptTokens > 0 {
 		s.lastPromptTokens = choice.PromptTokens
 	}
+
+	// Accumulate provider-reported usage across every response in the
+	// session (streamed usage included — it lands here the same way, on the
+	// choice). Retries within generateLLMResponse that error out never
+	// produce a choice, so nothing is double-counted.
+	s.recordUsage(choice)
+}
+
+// recordUsage adds one response's provider-reported input/output tokens to
+// the session's cumulative totals.
+func (s *Session) recordUsage(choice *responseChoice) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	s.totalInputTokens += choice.PromptTokens
+	s.totalOutputTokens += choice.CompletionTokens
+}
+
+// addModelTime adds one request's wall time to the session's model-time total.
+func (s *Session) addModelTime(d time.Duration) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	s.totalModelTime += d
+}
+
+// TotalModelTime returns the sum of LLM request wall time for the session.
+func (s *Session) TotalModelTime() time.Duration {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	return s.totalModelTime
+}
+
+// TotalInputTokens returns the sum of provider-reported input tokens across
+// all responses in the session.
+func (s *Session) TotalInputTokens() int {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	return s.totalInputTokens
+}
+
+// TotalOutputTokens returns the sum of provider-reported output tokens across
+// all responses in the session.
+func (s *Session) TotalOutputTokens() int {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	return s.totalOutputTokens
 }
 
 // --- Tool Call Loop Detection ---

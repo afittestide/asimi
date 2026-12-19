@@ -894,7 +894,9 @@ func (r *RitualRunner) waitForZhengming(ctx context.Context, exec *RitualExecuti
 		"execution_id", exec.ID,
 		"request_id", requestID)
 
+	waitStart := time.Now()
 	answerText, err := r.waitZhengming(ctx, requestID)
+	exec.rulerWait += time.Since(waitStart)
 
 	exec.State = RitualStateRunning
 	r.saveExecution(exec)
@@ -975,6 +977,21 @@ type RitualExecution struct {
 	// guard's map; the execution holds only this pointer plus the key.
 	// Runtime-only: not persisted, not a DB column.
 	repoLease *repoLease `gorm:"-"`
+
+	// Cumulative LLM usage for this execution (runtime only, not
+	// persisted). ModelTime is the summed request wall time, InputTokens
+	// and OutputTokens the summed provider-reported token counts. They
+	// accumulate across steps AND retries — a re-run of a step adds its
+	// usage rather than resetting the totals. Written only by the Run
+	// goroutine via collectStepUsage; read after Run returns.
+	modelTime    time.Duration `gorm:"-"`
+	inputTokens  int           `gorm:"-"`
+	outputTokens int           `gorm:"-"`
+	// rulerWait accumulates the time the execution spent paused in
+	// waitForZhengming — the wait for the Ruler's answer. Runtime only,
+	// like the usage totals; read by summaryMessage when the ritual
+	// completes.
+	rulerWait time.Duration `gorm:"-"`
 }
 
 // repoLease is one ritual run's hold on the repository root (the blessed
@@ -1010,6 +1027,42 @@ func forkStepStates(states []RitualStepState) []RitualStepState {
 		out[i].Session = nil
 	}
 	return out
+}
+
+// collectStepUsage folds the current step session's model time and token
+// usage into the execution's cumulative totals. Because a step session is
+// reused across retries, only the delta since the last collection is added —
+// a re-run adds its own usage rather than resetting or double-counting.
+func (r *RitualRunner) collectStepUsage(exec *RitualExecution) {
+	if exec.CurrentStep < 0 || exec.CurrentStep >= len(exec.stepStates) {
+		return
+	}
+	state := &exec.stepStates[exec.CurrentStep]
+	sess := state.Session
+	if sess == nil {
+		return
+	}
+	modelTime := sess.TotalModelTime()
+	inputTokens := sess.TotalInputTokens()
+	outputTokens := sess.TotalOutputTokens()
+
+	exec.modelTime += modelTime - state.collectedModelTime
+	exec.inputTokens += inputTokens - state.collectedInputTokens
+	exec.outputTokens += outputTokens - state.collectedOutputTokens
+
+	state.collectedModelTime = modelTime
+	state.collectedInputTokens = inputTokens
+	state.collectedOutputTokens = outputTokens
+}
+
+// summaryMessage renders the ritual_completed message both renderers (TUI
+// and headless) print from the notification's Message: total duration, then
+// the breakdown issue #186 asks for — ruler-wait (zhengming waits), model
+// time (LLM request wall time), and token totals.
+func summaryMessage(exec *RitualExecution, duration time.Duration) string {
+	return fmt.Sprintf("%s (ruler-wait %s, model time %s, tokens %d in/%d out)",
+		duration, exec.rulerWait.Round(time.Millisecond), exec.modelTime.Round(time.Millisecond),
+		exec.inputTokens, exec.outputTokens)
 }
 
 // TableName returns the table name for RitualExecution
@@ -1095,6 +1148,14 @@ type RitualStepState struct {
 	// Runtime only (not persisted)
 	Session *Session `gorm:"-"` // LLM session for multi-turn
 	Output  string   `gorm:"-"` // Step output (preserved on failure)
+
+	// usageCollected* remember how much of the session's cumulative usage
+	// this step already reported into the execution totals. Step sessions
+	// are reused across retries, so a re-run adds only its delta rather
+	// than re-counting the whole session (runtime only, not persisted).
+	collectedModelTime    time.Duration `gorm:"-"`
+	collectedInputTokens  int           `gorm:"-"`
+	collectedOutputTokens int           `gorm:"-"`
 }
 
 // TableName returns the table name for RitualStepState
@@ -1398,6 +1459,10 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 
 		step := exec.def.Steps[exec.CurrentStep]
 		result, err := r.executeStep(ctx, exec, step)
+		// Fold this step session's LLM usage into the execution totals
+		// whether the step succeeded or failed — a failed attempt spent
+		// real model time and tokens, and a retry adds only its delta.
+		r.collectStepUsage(exec)
 		if err != nil {
 			err = withContextCause(err, ctx)
 			// A Ruler revision at the intent gate is a decision, not a failure:
@@ -1644,7 +1709,7 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 	exec.Notify(RitualStepMsg{
 		StepIndex: len(exec.def.Steps),
 		Status:    "ritual_completed",
-		Message:   duration.String(),
+		Message:   summaryMessage(exec, duration),
 	})
 	// Emit ritual_completed Tian event
 	lastStepOutput := getLastStepOutput(exec)
