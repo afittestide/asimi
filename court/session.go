@@ -2296,7 +2296,7 @@ func (s *Session) classifyOverflow(window int, cause error) error {
 
 // doGenerateLLMResponse performs a single provider request without overflow
 // recovery.
-func (s *Session) doGenerateLLMResponse(ctx context.Context, stream bool) (choice *responseChoice, err error) {
+func (s *Session) doGenerateLLMResponse(ctx context.Context, stream bool) (*responseChoice, error) {
 	requestStart := time.Now()
 	defer func() {
 		// Every attempt spends real wall time on the provider, successful or
@@ -2493,13 +2493,13 @@ func (s *Session) doGenerateLLMResponse(ctx context.Context, stream bool) (choic
 		return nil, fmt.Errorf("empty response choices")
 	}
 
-	respChoice := resp.Choices[0]
+	choice := resp.Choices[0]
 	result := &responseChoice{}
-	if respChoice.FinishReason != nil {
-		result.StopReason = *respChoice.FinishReason
+	if choice.FinishReason != nil {
+		result.StopReason = *choice.FinishReason
 	}
-	if respChoice.ChatNonStreamResponseChoice != nil && respChoice.ChatNonStreamResponseChoice.Message != nil {
-		msg := respChoice.ChatNonStreamResponseChoice.Message
+	if choice.ChatNonStreamResponseChoice != nil && choice.ChatNonStreamResponseChoice.Message != nil {
+		msg := choice.ChatNonStreamResponseChoice.Message
 		if msg.Content != nil && msg.Content.ContentStr != nil {
 			result.Content = *msg.Content.ContentStr
 		}

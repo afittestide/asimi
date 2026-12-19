@@ -894,7 +894,9 @@ func (r *RitualRunner) waitForZhengming(ctx context.Context, exec *RitualExecuti
 		"execution_id", exec.ID,
 		"request_id", requestID)
 
+	waitStart := time.Now()
 	answerText, err := r.waitZhengming(ctx, requestID)
+	exec.rulerWait += time.Since(waitStart)
 
 	exec.State = RitualStateRunning
 	r.saveExecution(exec)
@@ -981,21 +983,16 @@ type RitualExecution struct {
 	// and OutputTokens the summed provider-reported token counts. They
 	// accumulate across steps AND retries — a re-run of a step adds its
 	// usage rather than resetting the totals. Written only by the Run
-	// goroutine via collectStepUsage; read after Run returns (or between
-	// steps via the accessors below).
+	// goroutine via collectStepUsage; read after Run returns.
 	modelTime    time.Duration `gorm:"-"`
 	inputTokens  int           `gorm:"-"`
 	outputTokens int           `gorm:"-"`
+	// rulerWait accumulates the time the execution spent paused in
+	// waitForZhengming — the wait for the Ruler's answer. Runtime only,
+	// like the usage totals; read by summaryMessage when the ritual
+	// completes.
+	rulerWait time.Duration `gorm:"-"`
 }
-
-// ModelTime returns the accumulated LLM request wall time for the execution.
-func (e *RitualExecution) ModelTime() time.Duration { return e.modelTime }
-
-// InputTokens returns the accumulated provider-reported input tokens.
-func (e *RitualExecution) InputTokens() int { return e.inputTokens }
-
-// OutputTokens returns the accumulated provider-reported output tokens.
-func (e *RitualExecution) OutputTokens() int { return e.outputTokens }
 
 // repoLease is one ritual run's hold on the repository root (the blessed
 // branch). Release is idempotent so a double release cannot Unlock an
@@ -1056,6 +1053,16 @@ func (r *RitualRunner) collectStepUsage(exec *RitualExecution) {
 	state.collectedModelTime = modelTime
 	state.collectedInputTokens = inputTokens
 	state.collectedOutputTokens = outputTokens
+}
+
+// summaryMessage renders the ritual_completed message both renderers (TUI
+// and headless) print from the notification's Message: total duration, then
+// the breakdown issue #186 asks for — ruler-wait (zhengming waits), model
+// time (LLM request wall time), and token totals.
+func summaryMessage(exec *RitualExecution, duration time.Duration) string {
+	return fmt.Sprintf("%s (ruler-wait %s, model time %s, tokens %d in/%d out)",
+		duration, exec.rulerWait.Round(time.Millisecond), exec.modelTime.Round(time.Millisecond),
+		exec.inputTokens, exec.outputTokens)
 }
 
 // TableName returns the table name for RitualExecution
@@ -1702,7 +1709,7 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 	exec.Notify(RitualStepMsg{
 		StepIndex: len(exec.def.Steps),
 		Status:    "ritual_completed",
-		Message:   duration.String(),
+		Message:   summaryMessage(exec, duration),
 	})
 	// Emit ritual_completed Tian event
 	lastStepOutput := getLastStepOutput(exec)

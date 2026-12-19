@@ -234,10 +234,7 @@ func TestSession_UsageTotalsSumAcrossResponses(t *testing.T) {
 
 	// Second turn: usage arrives on a separate chunk without any choices,
 	// like some providers send it after the final content chunk.
-	usageOnly := &mockLLMProviderWithUsageChunk{
-		inner: mockLLM,
-		usage: &schemas.BifrostLLMUsage{PromptTokens: 130, CompletionTokens: 45},
-	}
+	usageOnly := &choicelessUsageProvider{MockProvider: *mockLLM, usage: &schemas.BifrostLLMUsage{PromptTokens: 130, CompletionTokens: 45}}
 	sess.model = usageOnly
 
 	_, err = sess.AskWithStreaming(ctx, "More", nil)
@@ -247,42 +244,34 @@ func TestSession_UsageTotalsSumAcrossResponses(t *testing.T) {
 	assert.Equal(t, 95, sess.TotalOutputTokens(), "50+45 output tokens")
 }
 
-// mockLLMProviderWithUsageChunk wraps another provider and appends a final
-// chunk carrying only usage (no choices), the way some providers report
-// streamed usage after the last content chunk.
-type mockLLMProviderWithUsageChunk struct {
-	inner LLMProvider
+// choicelessUsageProvider delivers content chunks without usage, then a
+// final chunk carrying only usage (no choices) — the way some providers
+// report streamed usage after the last content chunk. It exercises the
+// choice-less usage branch in doGenerateLLMResponse's stream loop.
+type choicelessUsageProvider struct {
+	mocks.MockProvider
 	usage *schemas.BifrostLLMUsage
 }
 
-func (p *mockLLMProviderWithUsageChunk) ChatCompletionRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
-	return p.inner.ChatCompletionRequest(ctx, req)
-}
-
-func (p *mockLLMProviderWithUsageChunk) ChatCompletionStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	innerCh, bifrostErr := p.inner.ChatCompletionStreamRequest(ctx, req)
+func (p *choicelessUsageProvider) ChatCompletionStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	ch, bifrostErr := p.MockProvider.ChatCompletionStreamRequest(ctx, req)
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
-	ch := make(chan *schemas.BifrostStreamChunk)
+	out := make(chan *schemas.BifrostStreamChunk)
 	go func() {
-		defer close(ch)
-		for chunk := range innerCh {
-			ch <- chunk
+		defer close(out)
+		for chunk := range ch {
+			// Strip usage the inner mock attaches to its last content chunk
+			// so usage arrives only on the choice-less chunk below.
+			if chunk.BifrostChatResponse != nil {
+				chunk.BifrostChatResponse.Usage = nil
+			}
+			out <- chunk
 		}
-		// Suppress the default usage from the inner mock's last chunk by
-		// stripping it, then deliver usage on a choice-less chunk.
-		ch <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{Usage: p.usage}}
+		out <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{Usage: p.usage}}
 	}()
-	return ch, nil
-}
-
-func (p *mockLLMProviderWithUsageChunk) ListAllModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	return p.inner.ListAllModels(ctx, req)
-}
-
-func (p *mockLLMProviderWithUsageChunk) ListModelsRequest(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	return p.inner.ListModelsRequest(ctx, req)
+	return out, nil
 }
 
 // TestSession_ModelTimeSumsFailedAndSuccessfulRequests verifies that every
@@ -325,30 +314,101 @@ func TestRitualRunner_CollectStepUsage(t *testing.T) {
 	// No session yet: no usage collected.
 	emptyExec := &RitualExecution{EdictID: 1, CurrentStep: 0, stepStates: []RitualStepState{{Name: "work"}}}
 	runner.collectStepUsage(emptyExec)
-	assert.Equal(t, time.Duration(0), emptyExec.ModelTime())
-	assert.Equal(t, 0, emptyExec.InputTokens())
-	assert.Equal(t, 0, emptyExec.OutputTokens())
+	assert.Equal(t, time.Duration(0), emptyExec.modelTime)
+	assert.Equal(t, 0, emptyExec.inputTokens)
+	assert.Equal(t, 0, emptyExec.outputTokens)
 
 	// Run one turn against the mock (usage defaults 100/50 per response).
 	_, err = sess.AskWithStreaming(context.Background(), "do the work", nil)
 	require.NoError(t, err)
 
 	runner.collectStepUsage(exec)
-	assert.Equal(t, 100, exec.InputTokens())
-	assert.Equal(t, 50, exec.OutputTokens())
-	assert.Greater(t, exec.ModelTime(), time.Duration(0), "step model time is collected")
+	assert.Equal(t, 100, exec.inputTokens)
+	assert.Equal(t, 50, exec.outputTokens)
+	assert.Greater(t, exec.modelTime, time.Duration(0), "step model time is collected")
 
 	// Collecting again without new requests must not double-count.
 	runner.collectStepUsage(exec)
-	assert.Equal(t, 100, exec.InputTokens())
-	assert.Equal(t, 50, exec.OutputTokens())
+	assert.Equal(t, 100, exec.inputTokens)
+	assert.Equal(t, 50, exec.outputTokens)
 
 	// A re-run (retry) adds only its delta: one more response of 100/50.
 	_, err = sess.AskWithStreaming(context.Background(), "retry the work", nil)
 	require.NoError(t, err)
 	runner.collectStepUsage(exec)
-	assert.Equal(t, 200, exec.InputTokens())
-	assert.Equal(t, 100, exec.OutputTokens())
+	assert.Equal(t, 200, exec.inputTokens)
+	assert.Equal(t, 100, exec.outputTokens)
+}
+
+// TestRitualRunner_WaitForZhengmingAccumulatesRulerWait verifies that the
+// time spent blocked in waitForZhengming is recorded on the execution and
+// summed across pauses.
+func TestRitualRunner_WaitForZhengmingAccumulatesRulerWait(t *testing.T) {
+	db := setupRitualTestDB(t)
+
+	runner := &RitualRunner{logger: slog.Default(), db: db}
+	exec := &RitualExecution{ID: "exec-rulerwait", RitualName: "wait", EdictID: 1, CurrentStep: 0}
+
+	firstPause := 15 * time.Millisecond
+	secondPause := 10 * time.Millisecond
+	calls := 0
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		calls++
+		switch calls {
+		case 1:
+			time.Sleep(firstPause)
+		case 2:
+			time.Sleep(secondPause)
+		}
+		return "answer", nil
+	}
+
+	_, err := runner.waitForZhengming(context.Background(), exec, "req-1")
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, exec.rulerWait, firstPause, "first pause is recorded")
+
+	_, err = runner.waitForZhengming(context.Background(), exec, "req-2")
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, exec.rulerWait, firstPause+secondPause, "pauses are summed")
+}
+
+// TestRitualRunner_SummaryMessageIncludesUsageBreakdown verifies the
+// ritual_completed message the renderers consume: total duration first,
+// then ruler-wait, model time, and token totals from the execution.
+func TestRitualRunner_SummaryMessageIncludesUsageBreakdown(t *testing.T) {
+	db := setupRitualTestDB(t)
+
+	runner := &RitualRunner{logger: slog.Default(), db: db}
+	exec := &RitualExecution{ID: "exec-summary", RitualName: "wait", EdictID: 1, CurrentStep: 0}
+
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		time.Sleep(5 * time.Millisecond)
+		return "answer", nil
+	}
+	_, err := runner.waitForZhengming(context.Background(), exec, "req-1")
+	require.NoError(t, err)
+
+	var got string
+	exec.notify = func(msg any) {
+		if m, ok := msg.(RitualStepMsg); ok && m.Status == "ritual_completed" {
+			got = m.Message
+		}
+	}
+	exec.def = &RitualDef{Steps: []RitualStep{{Name: "work"}}}
+
+	duration := time.Since(exec.CreatedAt).Round(time.Millisecond)
+	msg := summaryMessage(exec, duration)
+	assert.Contains(t, msg, duration.String(), "total duration leads the summary")
+	assert.Contains(t, msg, fmt.Sprintf("ruler-wait %s", exec.rulerWait.Round(time.Millisecond)))
+	assert.Contains(t, msg, fmt.Sprintf("model time %s", exec.modelTime.Round(time.Millisecond)))
+	assert.Contains(t, msg, fmt.Sprintf("tokens %d in/%d out", exec.inputTokens, exec.outputTokens))
+
+	exec.Notify(RitualStepMsg{
+		StepIndex: len(exec.def.Steps),
+		Status:    "ritual_completed",
+		Message:   msg,
+	})
+	assert.Equal(t, msg, got, "notification carries the breakdown to the renderers")
 }
 
 func TestSession_AskWithStreaming_WithToolExecution(t *testing.T) {
