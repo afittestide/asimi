@@ -2157,7 +2157,7 @@ func (s *Court) EnsureEdictWorktree(ctx context.Context, edictID uint) (string, 
 	// Repo mutations always run on the host (the same discipline as verifyInit):
 	// the container bind-mounts a single worktree, so a sandboxed shell cannot
 	// add a sibling worktree next to itself.
-	_, rel, _, _, err := worktree.Ensure(ctx, s.repoMutationRunner(root), root, edictID, s.ignoreCopyGlobs())
+	_, rel, _, _, err := worktree.Ensure(ctx, s.repoMutationRunner(root), ritualChannelID(edictID), root, edictID, s.ignoreCopyGlobs())
 	return rel, err
 }
 

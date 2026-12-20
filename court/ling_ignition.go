@@ -130,7 +130,7 @@ func (s *Court) ensureEdictWorktree(ctx context.Context, edictID uint) (string, 
 	if root == "" {
 		return "", fmt.Errorf("ling ignition: project root not set")
 	}
-	abs, _, _, _, err := worktree.Ensure(ctx, s.repoMutationRunner(root), root, edictID, s.ignoreCopyGlobs())
+	abs, _, _, _, err := worktree.Ensure(ctx, s.repoMutationRunner(root), ritualChannelID(edictID), root, edictID, s.ignoreCopyGlobs())
 	if err != nil {
 		return "", err
 	}
@@ -479,7 +479,7 @@ func (s *Court) sweepLingWorktrees(ctx context.Context, edictID uint) {
 			continue
 		}
 		branch := fmt.Sprintf("%s/%s", worktree.Branch(edictID), e.Name())
-		if err := worktree.Remove(ctx, r, root, child, branch); err != nil {
+		if err := worktree.Remove(ctx, r, ritualChannelID(edictID), root, child, branch); err != nil {
 			s.logger.Warn("could not sweep nested ling worktree", "edict", edictID, "path", e.Name(), "error", err)
 		}
 	}

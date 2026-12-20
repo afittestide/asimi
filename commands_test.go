@@ -729,6 +729,34 @@ func TestSaveProjectNameAndInit(t *testing.T) {
 	assert.Nil(t, cmd)
 }
 
+// TestSwitchResolveCarriesNoChannel pins e1175's ruling for the Ruler's
+// `:switch`: the only caller of worktree.Resolve is this command, whose output
+// belongs on the ACTIVE tab. It must therefore pass the empty channel (the
+// genuinely-unaddressed case that keeps the active-tab fallback, e1167's
+// standing rule) — never an invented channel. A channel here would strand the
+// Ruler's own command output.
+func TestSwitchResolveCarriesNoChannel(t *testing.T) {
+	src, err := os.ReadFile("commands.go")
+	require.NoError(t, err)
+	text := string(src)
+
+	// Pin the whole resolveSwitchTarget line: the call and its arguments are
+	// one statement, so matching the line leaves no room to drift.
+	var line string
+	for _, l := range strings.Split(text, "\n") {
+		if strings.Contains(l, "worktree.Resolve(") {
+			require.Empty(t, line, "more than one worktree.Resolve call in commands.go; review the ruling")
+			line = l
+		}
+	}
+	require.NotEmpty(t, line, "resolveSwitchTarget's worktree.Resolve call is gone; re-check the ruling")
+
+	got := strings.Join(strings.Fields(line), "")
+	want := strings.Join(strings.Fields(`return worktree.Resolve(ctx, runners.NewHostRunner(0, root), "", root, target)`), "")
+	assert.Equal(t, want, got,
+		":switch must resolve with the empty channel so its output stays on the active tab")
+}
+
 // testModelForSwitch builds a model whose repoInfo points at a temp project
 // root with a fake court recording SetContext/EnsureEdictWorktree calls.
 func testModelForSwitch(t *testing.T) (*TUIModel, *mockCourtClient, string) {

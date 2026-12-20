@@ -3455,7 +3455,10 @@ func newLingTestCourt(t *testing.T, db *gorm.DB) (*Court, *recordingProvider) {
 type lingMutationRunner struct {
 	mu       sync.Mutex
 	commands []string
-	root     string
+	// channelIDs records the ChannelID of every input issued, in order, so a
+	// test can pin the channel tag on a mutation-runner path (e1175).
+	channelIDs []string
+	root       string
 	// statusOutputs scripts successive `git status --porcelain` answers; the
 	// last entry repeats once the queue is exhausted. The first answer is the
 	// pre-run snapshot, the second the post-run dirty set.
@@ -3469,6 +3472,7 @@ type lingMutationRunner struct {
 func (r *lingMutationRunner) Run(_ context.Context, in runners.Input) (runners.Output, error) {
 	r.mu.Lock()
 	r.commands = append(r.commands, in.Command)
+	r.channelIDs = append(r.channelIDs, in.ChannelID)
 	out := ""
 	onAdd := r.onAdd
 	switch {
@@ -3533,6 +3537,13 @@ func (r *lingMutationRunner) snapshot() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string{}, r.commands...)
+}
+
+// snapshotChannels returns the ChannelID of every input issued, in order.
+func (r *lingMutationRunner) snapshotChannels() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string{}, r.channelIDs...)
 }
 
 // newLingTestCourtPerMinister is like newLingTestCourt but gives each minister
@@ -5082,6 +5093,80 @@ func TestEnsureEdictWorktree_UsesMutationRunner(t *testing.T) {
 	assert.Equal(t, worktree.RelPath(531), rel)
 	assert.Contains(t, mutation.joined(), "worktree add -B", "creation mutates via the host mutation runner")
 	assert.Empty(t, courtRunner.commands, "creation must not touch the Court-wide runner")
+}
+
+// TestEnsureEdictWorktree_TagsEdictChannel pins e1175 on the Court's
+// worktree-create path: the commands issued on the mutation runner must be
+// tagged with the edict's channel ("e<ID>"), never "". The mutation runner is a
+// fresh HostRunner with no message channel, so the output stays silent as
+// today — the tag is what keeps the path from ever leaking onto another tab.
+func TestEnsureEdictWorktree_TagsEdictChannel(t *testing.T) {
+	root := t.TempDir()
+	mutation := &worktreeTestRunner{}
+	s := &Court{
+		logger:         slog.Default(),
+		runner:         &worktreeTestRunner{},
+		mutationRunner: mutation,
+		config:         &config.CourtConfig{Project: "p"}, username: "u",
+	}
+	s.ritualGuard = &RitualGuard{MinisterBase: &MinisterBase{repoInfo: repo.RepoInfo{ProjectRoot: root}}}
+
+	_, err := s.EnsureEdictWorktree(context.Background(), 531)
+	require.NoError(t, err)
+	mutation.assertAllChannel(t, "e531")
+}
+
+// TestLingIgnitionEnsureWorktree_TagsEdictChannel pins e1175 on
+// court/ling_ignition.go's ensureEdictWorktree: the edict worktree it creates
+// before dispatching lings must tag every command with "e<ID>".
+func TestLingIgnitionEnsureWorktree_TagsEdictChannel(t *testing.T) {
+	db := setupCourtTestDB(t)
+	s, _ := newLingTestCourt(t, db)
+	mut := s.mutationRunner.(*lingMutationRunner)
+
+	_, err := s.ensureEdictWorktree(context.Background(), 56)
+	require.NoError(t, err)
+
+	assertTaggedByCommand(t, mut.snapshot(), mut.snapshotChannels(), "e56",
+		"worktree add", "just install", "git ls-files")
+}
+
+// TestSweepLingWorktrees_TagsEdictChannel pins e1175 on the legacy nested-ling
+// sweep: the Remove it issues before the edict worktree is retired must carry
+// the edict's channel, never "".
+func TestSweepLingWorktrees_TagsEdictChannel(t *testing.T) {
+	db := setupCourtTestDB(t)
+	s, _, mut := newLingWorktreeCourt(t, db, 54)
+
+	parent := filepath.Join(s.projectRoot(), worktree.RelPath(54))
+	child := filepath.Join(parent, "ling-legacy")
+	require.NoError(t, os.MkdirAll(child, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(child, ".git"), []byte("gitdir: x\n"), 0o644))
+
+	s.sweepLingWorktrees(context.Background(), 54)
+
+	assertTaggedByCommand(t, mut.snapshot(), mut.snapshotChannels(), "e54",
+		"worktree remove", "worktree prune", "update-ref -d")
+}
+
+// assertTaggedByCommand fails unless every issued command that mentions any of
+// subs carries want as its ChannelID, and at least one command matched (so the
+// assertion can never be vacuous).
+func assertTaggedByCommand(t *testing.T, commands, channels []string, want string, subs ...string) {
+	t.Helper()
+	require.Equal(t, len(commands), len(channels), "command/channel records must align")
+	matched := 0
+	for i, c := range commands {
+		for _, sub := range subs {
+			if strings.Contains(c, sub) {
+				matched++
+				assert.Equal(t, want, channels[i],
+					"command %q must be tagged with the edict channel", c)
+				break
+			}
+		}
+	}
+	require.NotZero(t, matched, "no command matched %v; the assertion would be vacuous: %v", subs, commands)
 }
 
 // TestMergeEdictWorktree_RetriesTransientCorruptLooseObject: a rebase that
