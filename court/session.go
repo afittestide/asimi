@@ -573,6 +573,15 @@ type Session struct {
 	// Provider-reported token usage (from last LLM response)
 	lastPromptTokens int // total input tokens reported by provider
 
+	// Cumulative LLM usage for the whole session. Not reusing the
+	// responseChoice path: per-response tokens live on each choice and only
+	// the last prompt total (lastPromptTokens) survives, while the message
+	// log's usage would need a full walk under lock.
+	usageMu           sync.Mutex
+	totalModelTime    time.Duration
+	totalInputTokens  int
+	totalOutputTokens int
+
 	// Session timing
 	startTime time.Time
 
@@ -2286,6 +2295,12 @@ func (s *Session) classifyOverflow(window int, cause error) error {
 // doGenerateLLMResponse performs a single provider request without overflow
 // recovery.
 func (s *Session) doGenerateLLMResponse(ctx context.Context, stream bool) (*responseChoice, error) {
+	requestStart := time.Now()
+	defer func() {
+		// Every attempt spends real wall time on the provider, successful or
+		// not — the session's model-time total sums them all.
+		s.addModelTime(time.Since(requestStart))
+	}()
 	// Remove any unmatched tool calls from context before sending to API
 	s.sanitizeMessages()
 
@@ -2570,6 +2585,31 @@ func (s *Session) appendMessage(choice *responseChoice) {
 	if choice.PromptTokens > 0 {
 		s.lastPromptTokens = choice.PromptTokens
 	}
+
+	// Accumulate provider-reported usage across every response in the
+	// session (streamed usage included — it lands here the same way, on the
+	// choice). Retries within generateLLMResponse that error out never
+	// produce a choice, so nothing is double-counted.
+	s.recordUsage(choice)
+}
+
+func (s *Session) recordUsage(choice *responseChoice) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	s.totalInputTokens += choice.PromptTokens
+	s.totalOutputTokens += choice.CompletionTokens
+}
+
+func (s *Session) addModelTime(d time.Duration) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	s.totalModelTime += d
+}
+
+func (s *Session) totalUsage() (time.Duration, int, int) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	return s.totalModelTime, s.totalInputTokens, s.totalOutputTokens
 }
 
 // --- Tool Call Loop Detection ---

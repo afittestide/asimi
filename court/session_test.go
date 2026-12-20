@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"log/slog"
+
 	"github.com/afittestide/asimi/court/tools"
 	internalconfig "github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/mocks"
@@ -209,6 +211,168 @@ func TestSession_AskWithStreaming_StreamsReasoningChunks(t *testing.T) {
 	assert.Len(t, streamReasonings, 2, "should have received exactly 2 reasoning chunks")
 	assert.Equal(t, []string{"I think... ", " More reasoning."}, streamReasonings)
 	assert.Equal(t, []string{"Here is the answer.", " More content."}, streamTexts)
+}
+
+// TestSession_UsageTotalsSumAcrossResponses verifies the session's cumulative
+// usage counters: every response adds its provider-reported tokens, including
+// streamed usage that arrives on a separate chunk without choices.
+func TestSession_UsageTotalsSumAcrossResponses(t *testing.T) {
+	mockLLM := mocks.NewLLMProviderWithChunks([]mocks.StreamingChunk{
+		{Content: "Hello ", FinishReason: "stop"},
+	})
+	sess, err := NewSession(mockLLM, &SessionConfig{}, nil, nil, func(any) {}, "You are a helpful assistant", "test-channel")
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	// First turn: usage rides the last chunk (mock sets 100/50 by default).
+	_, err = sess.AskWithStreaming(ctx, "Hello", nil)
+	require.NoError(t, err)
+	modelTime, inputTokens, outputTokens := sess.totalUsage()
+	assert.Greater(t, modelTime, time.Duration(0), "model time should be recorded")
+	assert.Equal(t, 100, inputTokens)
+	assert.Equal(t, 50, outputTokens)
+
+	// Second turn: usage arrives on a separate chunk without any choices,
+	// like some providers send it after the final content chunk.
+	sess.model = &choicelessUsageProvider{MockProvider: *mockLLM, usage: &schemas.BifrostLLMUsage{PromptTokens: 130, CompletionTokens: 45}}
+	_, err = sess.AskWithStreaming(ctx, "More", nil)
+	require.NoError(t, err)
+	_, inputTokens, outputTokens = sess.totalUsage()
+	assert.Equal(t, 230, inputTokens, "100+130 input tokens")
+	assert.Equal(t, 95, outputTokens, "50+45 output tokens")
+}
+
+// choicelessUsageProvider delivers content chunks without usage, then a
+// final chunk carrying only usage (no choices) — the way some providers
+// report streamed usage after the last content chunk. It exercises the
+// choice-less usage branch in doGenerateLLMResponse's stream loop.
+type choicelessUsageProvider struct {
+	mocks.MockProvider
+	usage *schemas.BifrostLLMUsage
+}
+
+func (p *choicelessUsageProvider) ChatCompletionStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	ch, bifrostErr := p.MockProvider.ChatCompletionStreamRequest(ctx, req)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	out := make(chan *schemas.BifrostStreamChunk)
+	go func() {
+		defer close(out)
+		for chunk := range ch {
+			if chunk.BifrostChatResponse != nil {
+				chunk.BifrostChatResponse.Usage = nil
+			}
+			out <- chunk
+		}
+		out <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{Usage: p.usage}}
+	}()
+	return out, nil
+}
+
+func TestSession_ModelTimeSumsFailedAndSuccessfulRequests(t *testing.T) {
+	mockLLM := mocks.NewLLMProvider()
+	sess, err := NewSession(mockLLM, &SessionConfig{}, nil, nil, func(any) {}, "You are a helpful assistant", "test-channel")
+	require.NoError(t, err)
+
+	before, _, _ := sess.totalUsage()
+	_, err = sess.AskWithStreaming(context.Background(), "Hello", nil)
+	require.NoError(t, err)
+	after, _, _ := sess.totalUsage()
+	assert.Greater(t, after, before, "a successful request adds model time")
+
+	mockLLM.SetError(&schemas.BifrostError{})
+	_, err = sess.AskWithStreaming(context.Background(), "Again", nil)
+	require.Error(t, err)
+	finalTime, _, _ := sess.totalUsage()
+	assert.Greater(t, finalTime, after, "a failed request still spends wall time")
+}
+
+// TestRitualRunner_CollectStepUsage proves the delta guard: step sessions
+// are reused across retries, so re-collection without the guard would
+// double-count the whole session.
+func TestRitualRunner_CollectStepUsage(t *testing.T) {
+	prov := mocks.NewLLMProvider()
+	sess, err := NewSession(prov, &SessionConfig{}, nil, nil, func(any) {}, "You are a test assistant", "test-channel")
+	require.NoError(t, err)
+
+	runner := &RitualRunner{logger: slog.Default()}
+	exec := &RitualExecution{
+		EdictID:     1,
+		CurrentStep: 0,
+		stepStates: []RitualStepState{
+			{Name: "work", Session: sess},
+		},
+	}
+
+	// Run one turn against the mock (usage defaults 100/50 per response).
+	_, err = sess.AskWithStreaming(context.Background(), "do the work", nil)
+	require.NoError(t, err)
+
+	runner.collectStepUsage(exec)
+	assert.Equal(t, 100, exec.inputTokens)
+	assert.Equal(t, 50, exec.outputTokens)
+	assert.Greater(t, exec.modelTime, time.Duration(0), "step model time is collected")
+
+	// Collecting again without new requests must not double-count.
+	runner.collectStepUsage(exec)
+	assert.Equal(t, 100, exec.inputTokens)
+	assert.Equal(t, 50, exec.outputTokens)
+
+	// A re-run (retry) adds only its delta: one more response of 100/50.
+	_, err = sess.AskWithStreaming(context.Background(), "retry the work", nil)
+	require.NoError(t, err)
+	runner.collectStepUsage(exec)
+	assert.Equal(t, 200, exec.inputTokens)
+	assert.Equal(t, 100, exec.outputTokens)
+
+	// No session wired: no usage collected, and no panic on nil.
+	emptyExec := &RitualExecution{EdictID: 1, CurrentStep: 0, stepStates: []RitualStepState{{Name: "work"}}}
+	runner.collectStepUsage(emptyExec)
+	assert.Equal(t, time.Duration(0), emptyExec.modelTime)
+	assert.Equal(t, 0, emptyExec.inputTokens)
+	assert.Equal(t, 0, emptyExec.outputTokens)
+}
+
+func TestRitualRunner_WaitForZhengmingAccumulatesRulerWait(t *testing.T) {
+	db := setupRitualTestDB(t)
+
+	runner := &RitualRunner{logger: slog.Default(), db: db}
+	exec := &RitualExecution{ID: "exec-rulerwait", RitualName: "wait", EdictID: 1, CurrentStep: 0}
+
+	firstPause := 15 * time.Millisecond
+	secondPause := 10 * time.Millisecond
+	calls := 0
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		calls++
+		switch calls {
+		case 1:
+			time.Sleep(firstPause)
+		case 2:
+			time.Sleep(secondPause)
+		}
+		return "answer", nil
+	}
+
+	_, err := runner.waitForZhengming(context.Background(), exec, "req-1")
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, exec.rulerWait, firstPause, "first pause is recorded")
+
+	_, err = runner.waitForZhengming(context.Background(), exec, "req-2")
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, exec.rulerWait, firstPause+secondPause, "pauses are summed")
+}
+
+func TestSummaryMessage(t *testing.T) {
+	exec := &RitualExecution{
+		modelTime:    10 * time.Millisecond,
+		inputTokens:  100,
+		outputTokens: 50,
+		rulerWait:    15 * time.Millisecond,
+	}
+	msg := summaryMessage(exec, time.Second)
+	assert.Equal(t, "1s (ruler-wait 15ms, model time 10ms, tokens 100 in/50 out)", msg)
 }
 
 func TestSession_AskWithStreaming_WithToolExecution(t *testing.T) {
