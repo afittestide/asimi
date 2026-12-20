@@ -1108,6 +1108,18 @@ func handleGatesCommand(model *TUIModel, args []string) tea.Cmd {
 				// the list must not offer it for answering.
 				continue
 			}
+			req, err := model.court.GetZhengming(requestID)
+			if err == nil && req != nil && req.Status != storage.ZhengmingPending {
+				// The Court dismissed or answered it after this prompt took
+				// it: take it off the dialog too, and do not list it.
+				model.retireAnsweredGate(requestID)
+				active = p.ActiveAnsweringRequest()
+				continue
+			}
+			var edictID uint
+			if err == nil && req != nil {
+				edictID = req.EdictID
+			}
 			if i, ok := seen[requestID]; ok {
 				// Already listed via another prompt — keep the earlier entry,
 				// but remember the channel it is held on.
@@ -1119,6 +1131,7 @@ func handleGatesCommand(model *TUIModel, args []string) tea.Cmd {
 			}
 			gates = append(gates, GateItem{
 				RequestID: requestID,
+				EdictID:   edictID,
 				ChannelID: target,
 				OnScreen:  requestID == active,
 				Priority:  string(storage.PriorityNormal),

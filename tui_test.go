@@ -11580,6 +11580,65 @@ func TestGatesCommandPrunesStaleRequests(t *testing.T) {
 		"a stale gate must never reach the Ruler, and a live gate must stay listed")
 }
 
+// TestGatesCommandDropsDismissedPromptGate covers issue #207: the daemon
+// dismissed a request that a local prompt still holds. The Court no longer
+// lists it as pending, and its record says dismissed, so :gates must not list
+// it (it would otherwise show under e0 and reopen as a loop).
+func TestGatesCommandDropsDismissedPromptGate(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{getZhengmingFn: func(id string) (*storage.Zhengming, error) {
+		return &storage.Zhengming{RequestID: id, Status: storage.ZhengmingDismissed}, nil
+	}}
+	model.tabs.DismissWelcome()
+	model.tabs.Add("Secretary", "minister", "secretary")
+	model.tabs.SwitchToTabType("minister")
+	model.setPendingZhengming("secretary", "dismissed-gate")
+	model.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "dismissed-gate",
+		ChannelID:  "secretary",
+		MinisterID: "secretary",
+		Questions:  storage.ZhengmingQuestions{{Text: "q", Summary: "q", Options: []string{"A"}}},
+	})
+
+	cmd := handleGatesCommand(model, nil)
+	require.NotNil(t, cmd)
+	msg, ok := cmd().(gatesLoadedMsg)
+	require.True(t, ok)
+	var listed []string
+	for _, g := range msg.gates {
+		listed = append(listed, g.RequestID)
+	}
+	assert.Empty(t, listed, "a request the Court dismissed must leave :gates")
+	assert.NotContains(t, model.prompt().OpenAnsweringRequests(), "dismissed-gate",
+		"a request the Court dismissed must leave the on-screen dialog")
+}
+
+// TestGatesCommandShowsRealEdictForPromptGate: a gate held only by a prompt
+// takes its edict from the Court's record, not e0.
+func TestGatesCommandShowsRealEdictForPromptGate(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{getZhengmingFn: func(id string) (*storage.Zhengming, error) {
+		return &storage.Zhengming{RequestID: id, EdictID: 10, Status: storage.ZhengmingPending}, nil
+	}}
+	model.tabs.DismissWelcome()
+	model.tabs.Add("Secretary", "minister", "secretary")
+	model.tabs.SwitchToTabType("minister")
+	model.setPendingZhengming("secretary", "live-gate")
+	model.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "live-gate",
+		ChannelID:  "secretary",
+		MinisterID: "secretary",
+		Questions:  storage.ZhengmingQuestions{{Text: "q", Summary: "q", Options: []string{"A"}}},
+	})
+
+	cmd := handleGatesCommand(model, nil)
+	require.NotNil(t, cmd)
+	msg, ok := cmd().(gatesLoadedMsg)
+	require.True(t, ok)
+	require.Len(t, msg.gates, 1)
+	assert.Equal(t, uint(10), msg.gates[0].EdictID)
+}
+
 // TestGateAnswerRendersRulerReturnedLine pins e1087's A2: answering a gate
 // from the :gates view frames the truth for the resumed session — the Ruler
 // returned after XY days, answered, and awaits a summary. The line names the
