@@ -573,12 +573,10 @@ type Session struct {
 	// Provider-reported token usage (from last LLM response)
 	lastPromptTokens int // total input tokens reported by provider
 
-	// Cumulative LLM usage counters for the whole session: every provider
-	// response (streamed or not) adds its request wall time and its
-	// provider-reported input/output tokens. The ritual runner reads them
-	// once a step session finishes. usageMu guards the three totals —
-	// appendMessage writes them from the streaming goroutine while readers
-	// (e.g. the ritual runner at step end) read from another.
+	// Cumulative LLM usage for the whole session. Not reusing the
+	// responseChoice path: per-response tokens live on each choice and only
+	// the last prompt total (lastPromptTokens) survives, while the message
+	// log's usage would need a full walk under lock.
 	usageMu           sync.Mutex
 	totalModelTime    time.Duration
 	totalInputTokens  int
@@ -2595,8 +2593,6 @@ func (s *Session) appendMessage(choice *responseChoice) {
 	s.recordUsage(choice)
 }
 
-// recordUsage adds one response's provider-reported input/output tokens to
-// the session's cumulative totals.
 func (s *Session) recordUsage(choice *responseChoice) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
@@ -2604,34 +2600,16 @@ func (s *Session) recordUsage(choice *responseChoice) {
 	s.totalOutputTokens += choice.CompletionTokens
 }
 
-// addModelTime adds one request's wall time to the session's model-time total.
 func (s *Session) addModelTime(d time.Duration) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
 	s.totalModelTime += d
 }
 
-// TotalModelTime returns the sum of LLM request wall time for the session.
-func (s *Session) TotalModelTime() time.Duration {
+func (s *Session) totalUsage() (time.Duration, int, int) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
-	return s.totalModelTime
-}
-
-// TotalInputTokens returns the sum of provider-reported input tokens across
-// all responses in the session.
-func (s *Session) TotalInputTokens() int {
-	s.usageMu.Lock()
-	defer s.usageMu.Unlock()
-	return s.totalInputTokens
-}
-
-// TotalOutputTokens returns the sum of provider-reported output tokens across
-// all responses in the session.
-func (s *Session) TotalOutputTokens() int {
-	s.usageMu.Lock()
-	defer s.usageMu.Unlock()
-	return s.totalOutputTokens
+	return s.totalModelTime, s.totalInputTokens, s.totalOutputTokens
 }
 
 // --- Tool Call Loop Detection ---

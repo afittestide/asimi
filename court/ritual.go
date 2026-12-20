@@ -979,18 +979,15 @@ type RitualExecution struct {
 	repoLease *repoLease `gorm:"-"`
 
 	// Cumulative LLM usage for this execution (runtime only, not
-	// persisted). ModelTime is the summed request wall time, InputTokens
-	// and OutputTokens the summed provider-reported token counts. They
-	// accumulate across steps AND retries — a re-run of a step adds its
-	// usage rather than resetting the totals. Written only by the Run
-	// goroutine via collectStepUsage; read after Run returns.
+	// persisted). It accumulates across steps AND retries — a re-run
+	// adds its usage rather than resetting the totals. Written only by
+	// the Run goroutine via collectStepUsage; read after Run returns.
 	modelTime    time.Duration `gorm:"-"`
 	inputTokens  int           `gorm:"-"`
 	outputTokens int           `gorm:"-"`
 	// rulerWait accumulates the time the execution spent paused in
-	// waitForZhengming — the wait for the Ruler's answer. Runtime only,
-	// like the usage totals; read by summaryMessage when the ritual
-	// completes.
+	// waitForZhengming (runtime only, not persisted; read by
+	// summaryMessage).
 	rulerWait time.Duration `gorm:"-"`
 }
 
@@ -1042,9 +1039,7 @@ func (r *RitualRunner) collectStepUsage(exec *RitualExecution) {
 	if sess == nil {
 		return
 	}
-	modelTime := sess.TotalModelTime()
-	inputTokens := sess.TotalInputTokens()
-	outputTokens := sess.TotalOutputTokens()
+	modelTime, inputTokens, outputTokens := sess.totalUsage()
 
 	exec.modelTime += modelTime - state.collectedModelTime
 	exec.inputTokens += inputTokens - state.collectedInputTokens
@@ -1055,10 +1050,8 @@ func (r *RitualRunner) collectStepUsage(exec *RitualExecution) {
 	state.collectedOutputTokens = outputTokens
 }
 
-// summaryMessage renders the ritual_completed message both renderers (TUI
-// and headless) print from the notification's Message: total duration, then
-// the breakdown issue #186 asks for — ruler-wait (zhengming waits), model
-// time (LLM request wall time), and token totals.
+// summaryMessage renders the ritual_completed message both renderers print:
+// total duration, then ruler-wait, model time, and token totals (#186).
 func summaryMessage(exec *RitualExecution, duration time.Duration) string {
 	return fmt.Sprintf("%s (ruler-wait %s, model time %s, tokens %d in/%d out)",
 		duration, exec.rulerWait.Round(time.Millisecond), exec.modelTime.Round(time.Millisecond),
