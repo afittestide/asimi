@@ -105,6 +105,58 @@ func TestHeadlessSink_RitualStepCompleted_FinishesZero(t *testing.T) {
 	}
 }
 
+// TestHeadlessSink_RitualCompleted_StatsBreakdown verifies the headless
+// output renders the stats breakdown lines under the completion line (#186).
+func TestHeadlessSink_RitualCompleted_StatsBreakdown(t *testing.T) {
+	var out bytes.Buffer
+	sink := newHeadlessSink(nil)
+	sink.stdout = &out
+
+	sink.handleRitualStep(court.RitualStepMsg{
+		Status:     "ritual_completed",
+		RitualName: "swift-strike",
+		EdictID:    6,
+		Message:    "4h27m51s",
+		Stats: &court.RitualStats{
+			ModelTime:    3 * time.Minute,
+			ToolTime:     9*time.Minute + 27*time.Second,
+			RulerWait:    3*time.Hour + 58*time.Minute,
+			InputTokens:  412000,
+			OutputTokens: 18000,
+			StepRetries: []court.StepRetries{
+				{Step: "drafting", Count: 4},
+				{Step: "judging"},
+			},
+		},
+	})
+
+	text := out.String()
+	assert.Contains(t, text, "[ritual swift-strike completed in 4h27m51s]")
+	assert.Contains(t, text, "net 12m27s (model 3m0s + tools 9m27s) + ruler wait 3h58m0s = 4h10m27s")
+	assert.Contains(t, text, "tokens: 412000 in / 18000 out - retries: drafting: 4")
+	assert.NotContains(t, text, "judging: 0", "zero-retry steps are not listed")
+}
+
+// TestHeadlessSink_RitualCompleted_NoStats verifies a completion without
+// stats still renders the completion line only.
+func TestHeadlessSink_RitualCompleted_NoStats(t *testing.T) {
+	var out bytes.Buffer
+	sink := newHeadlessSink(nil)
+	sink.stdout = &out
+
+	sink.handleRitualStep(court.RitualStepMsg{
+		Status:     "ritual_completed",
+		RitualName: "swift-strike",
+		EdictID:    6,
+		Message:    "5s",
+	})
+
+	text := out.String()
+	assert.Contains(t, text, "[ritual swift-strike completed in 5s]")
+	assert.NotContains(t, text, "net ")
+	assert.NotContains(t, text, "tokens:")
+}
+
 // TestHeadlessSink_RitualStepFailed_FinishesOne verifies that
 // RitualStepMsg with status "ritual_failed" signals exit 1.
 func TestHeadlessSink_RitualStepFailed_FinishesOne(t *testing.T) {

@@ -629,6 +629,9 @@ func (s *headlessSink) handleRitualStep(msg court.RitualStepMsg) {
 
 	case "ritual_completed":
 		fmt.Fprintf(s.out(), "\n[ritual %s completed in %s]\n", msg.RitualName, msg.Message)
+		for _, line := range msg.Stats.Summary() {
+			fmt.Fprintln(s.out(), line)
+		}
 		if s.eventMode {
 			s.onEventRitualDone(msg.RitualName, msg.EdictID, false)
 		} else {

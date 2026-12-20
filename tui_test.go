@@ -7410,6 +7410,60 @@ func TestRitualCompleted_ClearsChatMode(t *testing.T) {
 	assert.False(t, tab.ChatMode, "ChatMode should be cleared on ritual_completed")
 }
 
+func TestRitualCompleted_RendersStatsBreakdown(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	model.tabs.Add("Ritual:e6", "ritual", "e6")
+	msg := court.RitualStepMsg{
+		ChannelID:  "e6",
+		RitualName: "swift-strike",
+		Status:     "ritual_completed",
+		EdictID:    6,
+		Message:    "4h27m51s",
+		Stats: &court.RitualStats{
+			ModelTime:    3 * time.Minute,
+			ToolTime:     9*time.Minute + 27*time.Second,
+			RulerWait:    3*time.Hour + 58*time.Minute,
+			InputTokens:  412000,
+			OutputTokens: 18000,
+			StepRetries:  []court.StepRetries{{Step: "drafting", Count: 4}},
+		},
+	}
+	newModel, _ := model.handleCustomMessages(msg)
+	updated := newModel.(TUIModel)
+
+	chat := updated.tabs.ChatByTab("e6")
+	var texts []string
+	for _, m := range chat.Messages {
+		texts = append(texts, m.Content)
+	}
+	joined := strings.Join(texts, "\n")
+	assert.Contains(t, joined, "completed in 4h27m51s")
+	assert.Contains(t, joined, "net 12m27s (model 3m0s + tools 9m27s) + ruler wait 3h58m0s = 4h10m27s")
+	assert.Contains(t, joined, "tokens: 412000 in / 18000 out - retries: drafting: 4")
+}
+
+func TestRitualCompleted_NoStatsStillRendersCompletion(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	model.tabs.Add("Ritual:e6", "ritual", "e6")
+	msg := court.RitualStepMsg{
+		ChannelID:  "e6",
+		RitualName: "swift-strike",
+		Status:     "ritual_completed",
+		EdictID:    6,
+		Message:    "5s",
+	}
+	newModel, _ := model.handleCustomMessages(msg)
+	updated := newModel.(TUIModel)
+
+	chat := updated.tabs.ChatByTab("e6")
+	require.NotEmpty(t, chat.Messages)
+	assert.Contains(t, chat.Messages[0].Content, "completed in 5s")
+}
+
 func TestRitualFailed_ClearsChatMode(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()

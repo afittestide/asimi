@@ -3299,6 +3299,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			text := fmt.Sprintf("%sRitual %s for edict %d completed in %s",
 				ritualPrefix, msg.RitualName, msg.EdictID, msg.Message)
 			chat.AddMessage(text)
+			for _, line := range msg.Stats.Summary() {
+				chat.AddMessage(line)
+			}
 			chat.Indent--
 			m.clearStreamingTab(msg.ChannelID)
 			m.clearTabExecutionID(msg.ChannelID)
