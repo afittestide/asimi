@@ -1538,6 +1538,21 @@ func setupIsolatedEventEnv(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("ASIMI_HOME", home)
+	// The headless run dials MCP servers (gopls), whose go list children
+	// default their build cache to $HOME/.cache/go-build — inside the temp
+	// HOME above. t.TempDir's RemoveAll then races those writes and fails
+	// intermittently (edict 13). Pin the Go caches to a directory outside
+	// the temp HOME, mirroring runners.GoCacheEnv's shared-cache approach.
+	cacheDir, err := os.MkdirTemp("", "asimi-gocache-")
+	if err != nil {
+		t.Fatalf("create go cache dir: %v", err)
+	}
+	t.Setenv("GOCACHE", filepath.Join(cacheDir, "gocache"))
+	t.Setenv("GOMODCACHE", filepath.Join(cacheDir, "gomodcache"))
+	t.Cleanup(func() {
+		// Errors ignored: an MCP child may still hold the dir briefly.
+		_ = os.RemoveAll(cacheDir)
+	})
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "")
