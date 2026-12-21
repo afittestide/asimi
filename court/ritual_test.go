@@ -1,6 +1,7 @@
 package court
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -7220,4 +7221,99 @@ func TestDraftingRitual_RulerRevisionFeedbackLoop(t *testing.T) {
 	hasRulerSeal, err := storage.NewSealService(db).HasSeal(edict.Key(), "ruler", "intent")
 	require.NoError(t, err)
 	assert.True(t, hasRulerSeal)
+}
+
+// TestRitualCompletedEventCarriesStats pins edict 7 (#186): the ritual_completed
+// Tian event payload carries the same RitualStats breakdown the notification
+// layer renders, under the documented snake_case wire names with nanosecond
+// durations.
+func TestRitualCompletedEventCarriesStats(t *testing.T) {
+	db := setupRitualTestDB(t)
+
+	ritual := &RitualDef{
+		Name: "stats-test",
+		Steps: []RitualStep{
+			{Name: "work", Minister: "forge", Task: "do work"},
+		},
+	}
+	registry := NewRitualRegistry()
+	registry.Register(ritual)
+
+	court := newRitualTestCourt(t, "step-done\n", nil)
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	runner := NewRitualRunner(registry, court.GetMinister, nil, db, &mockCallCountRunner{}, logger, repo.RepoInfo{})
+
+	ctx := context.Background()
+	exec, err := runner.Start(ctx, "stats-test", testEK(186), nil, func(any) {})
+	require.NoError(t, err)
+
+	exec.modelTime = 2 * time.Second
+	exec.rulerWait = 500 * time.Millisecond
+	exec.inputTokens = 123
+	exec.outputTokens = 45
+	exec.stepStates[0].RetryCount = 2
+
+	require.NoError(t, runner.Run(ctx, exec))
+
+	var event storage.TianEvent
+	require.NoError(t, db.Where("event_type = ?", storage.EventRitualCompleted).First(&event).Error)
+	raw, err := json.Marshal(event.Payload)
+	require.NoError(t, err)
+	var payload map[string]interface{}
+	require.NoError(t, json.Unmarshal(raw, &payload))
+
+	stats, ok := payload["stats"].(map[string]interface{})
+	require.True(t, ok, "payload must carry a stats object, got %v", payload["stats"])
+	assert.Contains(t, payload, "duration")
+	_, durationIsString := payload["duration"].(string)
+	assert.True(t, durationIsString, "top-level duration stays a human string, got %T", payload["duration"])
+	statsKeys := make([]string, 0, len(stats))
+	for k := range stats {
+		statsKeys = append(statsKeys, k)
+	}
+	sort.Strings(statsKeys)
+	assert.Equal(t, []string{"input_tokens", "model_time", "other_time", "output_tokens", "ruler_wait", "step_retries"}, statsKeys,
+		"stats carries exactly the documented snake_case names")
+	assert.Equal(t, float64(2*time.Second), stats["model_time"])
+	assert.Equal(t, float64(500*time.Millisecond), stats["ruler_wait"])
+	assert.Equal(t, float64(123), stats["input_tokens"])
+	assert.Equal(t, float64(45), stats["output_tokens"])
+	_, hasOther := stats["other_time"]
+	assert.True(t, hasOther, "other_time remainder must be present")
+	_, hasLabel := stats["tool_time"]
+	assert.False(t, hasLabel, "other_time must not be labelled tool_time")
+
+	retries, ok := stats["step_retries"].([]interface{})
+	require.True(t, ok, "step_retries must be a list, got %v", stats["step_retries"])
+	require.Len(t, retries, 1)
+	entry := retries[0].(map[string]interface{})
+	assert.Equal(t, "work", entry["step"])
+	assert.Equal(t, float64(2), entry["count"])
+
+	// The runner's "ritual completed" log line must carry the same breakdown
+	// under the same wire names (edict 7 requires both wires).
+	var logLine map[string]interface{}
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		var rec map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(line), &rec))
+		if rec["msg"] == "ritual completed" {
+			logLine = rec
+		}
+	}
+	require.NotNil(t, logLine, "expected a 'ritual completed' log line, got %s", logBuf.String())
+	assert.Contains(t, logLine, "duration", "top-level duration key stays")
+	logStats, ok := logLine["stats"].(map[string]interface{})
+	require.True(t, ok, "log line must carry a stats object, got %v", logLine["stats"])
+	assert.Equal(t, float64(2*time.Second), logStats["model_time"])
+	assert.Equal(t, float64(500*time.Millisecond), logStats["ruler_wait"])
+	assert.Equal(t, float64(123), logStats["input_tokens"])
+	assert.Equal(t, float64(45), logStats["output_tokens"])
+	assert.Contains(t, logStats, "other_time")
+	logRetries, ok := logStats["step_retries"].([]interface{})
+	require.True(t, ok, "log step_retries must be a list, got %v", logStats["step_retries"])
+	require.Len(t, logRetries, 1)
+	logEntry := logRetries[0].(map[string]interface{})
+	assert.Equal(t, "work", logEntry["step"])
+	assert.Equal(t, float64(2), logEntry["count"])
 }

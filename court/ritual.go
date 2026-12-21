@@ -116,20 +116,20 @@ type RitualStepMsg struct {
 // else (worktree prep, lease/pause waits, DB saves, fork-item time), not a
 // tool-call measurement.
 type RitualStats struct {
-	ModelTime    time.Duration `msgpack:"model_time"`
-	OtherTime    time.Duration `msgpack:"other_time"`
-	RulerWait    time.Duration `msgpack:"ruler_wait"`
-	InputTokens  int           `msgpack:"input_tokens"`
-	OutputTokens int           `msgpack:"output_tokens"`
+	ModelTime    time.Duration `msgpack:"model_time" json:"model_time"`
+	OtherTime    time.Duration `msgpack:"other_time" json:"other_time"`
+	RulerWait    time.Duration `msgpack:"ruler_wait" json:"ruler_wait"`
+	InputTokens  int           `msgpack:"input_tokens" json:"input_tokens"`
+	OutputTokens int           `msgpack:"output_tokens" json:"output_tokens"`
 	// StepRetries lists steps that retried, in ritual order.
-	StepRetries []StepRetries `msgpack:"step_retries,omitempty"`
+	StepRetries []StepRetries `msgpack:"step_retries,omitempty" json:"step_retries,omitempty"`
 }
 
 // StepRetries is a single step's retry count, kept as an ordered pair rather
 // than a map so the summary lists retries in ritual order.
 type StepRetries struct {
-	Step  string `msgpack:"step"`
-	Count int    `msgpack:"count"`
+	Step  string `msgpack:"step" json:"step"`
+	Count int    `msgpack:"count" json:"count"`
 }
 
 // BlessedBranchWaitOn is the WaitOn value marking a wait for the repo-scoped
@@ -1769,11 +1769,13 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 
 	duration := time.Since(exec.CreatedAt).Round(time.Millisecond)
 
+	stats := ritualStats(exec, duration)
+
 	exec.Notify(RitualStepMsg{
 		StepIndex: len(exec.def.Steps),
 		Status:    "ritual_completed",
 		Message:   duration.String(),
-		Stats:     ritualStats(exec, duration),
+		Stats:     stats,
 	})
 	// Emit ritual_completed Tian event
 	lastStepOutput := getLastStepOutput(exec)
@@ -1782,13 +1784,15 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 		"execution_id":     exec.ID,
 		"last_step_output": lastStepOutput,
 		"duration":         duration.String(),
+		"stats":            stats,
 	})
 
 	r.logger.Info("ritual completed",
 		"ritual", exec.RitualName,
 		"execution_id", exec.ID,
 		"edict_id", exec.EdictID,
-		"duration", duration)
+		"duration", duration,
+		"stats", stats)
 
 	return nil
 }
