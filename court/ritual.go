@@ -110,40 +110,26 @@ type RitualStepMsg struct {
 }
 
 // RitualStats is the breakdown carried to the notification layer on
-// ritual_completed: where the ritual's wall-clock time went, plus the model
-// usage and per-step retries (#186). Net is model + tools; gross is net +
-// ruler wait and should equal (or be just under) the total duration.
+// ritual_completed: where the ritual's wall-clock time actually went, plus
+// the model usage and per-step retries (#186). ModelTime and RulerWait are
+// measured; OtherTime is the remainder of the total duration — everything
+// else (worktree prep, lease/pause waits, DB saves, fork-item time), not a
+// tool-call measurement.
 type RitualStats struct {
-	ModelTime    time.Duration
-	ToolTime     time.Duration
-	RulerWait    time.Duration
-	InputTokens  int
-	OutputTokens int
-	// StepRetries maps step name to retry count, in step order.
-	StepRetries []StepRetries
+	ModelTime    time.Duration `msgpack:"model_time"`
+	OtherTime    time.Duration `msgpack:"other_time"`
+	RulerWait    time.Duration `msgpack:"ruler_wait"`
+	InputTokens  int           `msgpack:"input_tokens"`
+	OutputTokens int           `msgpack:"output_tokens"`
+	// StepRetries lists steps that retried, in ritual order.
+	StepRetries []StepRetries `msgpack:"step_retries,omitempty"`
 }
 
 // StepRetries is a single step's retry count, kept as an ordered pair rather
 // than a map so the summary lists retries in ritual order.
 type StepRetries struct {
-	Step  string
-	Count int
-}
-
-// Net is model + tool time: the time the work itself took.
-func (s *RitualStats) Net() time.Duration {
-	if s == nil {
-		return 0
-	}
-	return s.ModelTime + s.ToolTime
-}
-
-// Gross is net time plus ruler wait: the whole wall-clock span.
-func (s *RitualStats) Gross() time.Duration {
-	if s == nil {
-		return 0
-	}
-	return s.Net() + s.RulerWait
+	Step  string `msgpack:"step"`
+	Count int    `msgpack:"count"`
 }
 
 // BlessedBranchWaitOn is the WaitOn value marking a wait for the repo-scoped
@@ -1028,8 +1014,7 @@ type RitualExecution struct {
 	inputTokens  int           `gorm:"-"`
 	outputTokens int           `gorm:"-"`
 	// rulerWait accumulates the time the execution spent paused in
-	// waitForZhengming (runtime only, not persisted; read by
-	// summaryMessage).
+	// waitForZhengming (runtime only, not persisted; read by ritualStats).
 	rulerWait time.Duration `gorm:"-"`
 }
 
@@ -1092,16 +1077,10 @@ func (r *RitualRunner) collectStepUsage(exec *RitualExecution) {
 	state.collectedOutputTokens = outputTokens
 }
 
-// summaryMessage renders the ritual_completed message both renderers print:
-// total duration only, so renderers can show it first and follow with the
-// stats breakdown lines. Tests assert on the "completed in" text (tui_test.go).
-func summaryMessage(exec *RitualExecution, duration time.Duration) string {
-	return duration.String()
-}
-
 // ritualStats snapshots the execution's runtime accounting into the
-// RitualStats the notification layer renders. Tool time is the total minus
-// model time and ruler wait — the exact time tool calls spent executing.
+// RitualStats the notification layer renders. OtherTime is the duration
+// remainder after model time and ruler wait — everything else the ritual
+// spent, not a tool-call measurement.
 func ritualStats(exec *RitualExecution, duration time.Duration) *RitualStats {
 	stats := &RitualStats{
 		ModelTime:    exec.modelTime.Round(time.Millisecond),
@@ -1109,13 +1088,10 @@ func ritualStats(exec *RitualExecution, duration time.Duration) *RitualStats {
 		InputTokens:  exec.inputTokens,
 		OutputTokens: exec.outputTokens,
 	}
-	// Tool time cannot be negative even if the accounting drifts.
-	if tool := duration - stats.RulerWait - stats.ModelTime; tool > 0 {
-		stats.ToolTime = tool.Round(time.Millisecond)
-	}
+	stats.OtherTime = (duration - stats.RulerWait - stats.ModelTime).Round(time.Millisecond)
 	for i := range exec.stepStates {
 		state := &exec.stepStates[i]
-		if state.RetryCount > 0 || state.Session != nil || i == exec.CurrentStep {
+		if state.RetryCount > 0 {
 			stats.StepRetries = append(stats.StepRetries, StepRetries{
 				Step:  state.Name,
 				Count: state.RetryCount,
@@ -1126,15 +1102,17 @@ func ritualStats(exec *RitualExecution, duration time.Duration) *RitualStats {
 }
 
 // Summary renders the multi-line stats breakdown both surfaces print after
-// the completion line (#186): net (model + tools) vs gross (net + ruler
-// wait), then tokens and per-step retries. Plain ASCII only.
+// the completion line (#186): model time, ruler wait, then the remainder
+// labelled as what it is. Fork steps' model time and ruler wait are not
+// captured (#211), so the remainder is deliberately "other", not "tools".
+// Plain ASCII only.
 func (s *RitualStats) Summary() []string {
 	if s == nil {
 		return nil
 	}
 	lines := []string{
-		fmt.Sprintf("  net %s (model %s + tools %s) + ruler wait %s = %s",
-			s.Net(), s.ModelTime, s.ToolTime, s.RulerWait, s.Gross()),
+		fmt.Sprintf("  model %s, ruler wait %s, other %s",
+			s.ModelTime, s.RulerWait, s.OtherTime),
 	}
 	tokenLine := fmt.Sprintf("  tokens: %d in / %d out", s.InputTokens, s.OutputTokens)
 	parts := make([]string, 0, len(s.StepRetries))
@@ -1794,7 +1772,7 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 	exec.Notify(RitualStepMsg{
 		StepIndex: len(exec.def.Steps),
 		Status:    "ritual_completed",
-		Message:   summaryMessage(exec, duration),
+		Message:   duration.String(),
 		Stats:     ritualStats(exec, duration),
 	})
 	// Emit ritual_completed Tian event

@@ -7423,7 +7423,7 @@ func TestRitualCompleted_RendersStatsBreakdown(t *testing.T) {
 		Message:    "4h27m51s",
 		Stats: &court.RitualStats{
 			ModelTime:    3 * time.Minute,
-			ToolTime:     9*time.Minute + 27*time.Second,
+			OtherTime:    9*time.Minute + 27*time.Second,
 			RulerWait:    3*time.Hour + 58*time.Minute,
 			InputTokens:  412000,
 			OutputTokens: 18000,
@@ -7440,7 +7440,7 @@ func TestRitualCompleted_RendersStatsBreakdown(t *testing.T) {
 	}
 	joined := strings.Join(texts, "\n")
 	assert.Contains(t, joined, "completed in 4h27m51s")
-	assert.Contains(t, joined, "net 12m27s (model 3m0s + tools 9m27s) + ruler wait 3h58m0s = 4h10m27s")
+	assert.Contains(t, joined, "model 3m0s, ruler wait 3h58m0s, other 9m27s")
 	assert.Contains(t, joined, "tokens: 412000 in / 18000 out - retries: drafting: 4")
 }
 

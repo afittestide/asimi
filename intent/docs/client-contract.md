@@ -309,6 +309,14 @@ identity**, and a client must use it to tell a replayed terminal event for a
 stale execution from the result of the prompt it just sent. Rendering a replay
 as the live tab's result is a known incident class.
 
+On `ritual_completed`, `RitualStepMsg` carries an optional `stats` payload —
+`{model_time, other_time, ruler_wait, input_tokens, output_tokens, step_retries[]}`
+(msgpack snake_case tags, like the neighbouring fields; durations are
+nanoseconds). `model_time` and `ruler_wait` are measured; `other_time` is the
+remainder of the total duration — worktree prep, lease/pause waits, DB saves,
+fork-item time — and must never be labelled "tool time". `step_retries` lists
+only the steps that retried, in ritual order.
+
 ### 4.7 Edicts
 
 `draft` → `intent-approved` → `active` → `sealed`; plus `blocked` (awaiting

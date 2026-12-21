@@ -364,17 +364,6 @@ func TestRitualRunner_WaitForZhengmingAccumulatesRulerWait(t *testing.T) {
 	assert.GreaterOrEqual(t, exec.rulerWait, firstPause+secondPause, "pauses are summed")
 }
 
-func TestSummaryMessage(t *testing.T) {
-	exec := &RitualExecution{
-		modelTime:    10 * time.Millisecond,
-		inputTokens:  100,
-		outputTokens: 50,
-		rulerWait:    15 * time.Millisecond,
-	}
-	msg := summaryMessage(exec, time.Second)
-	assert.Equal(t, "1s", msg)
-}
-
 func TestRitualStatsSummary(t *testing.T) {
 	exec := &RitualExecution{
 		modelTime:    3 * time.Minute,
@@ -391,7 +380,7 @@ func TestRitualStatsSummary(t *testing.T) {
 
 	lines := stats.Summary()
 	require.Len(t, lines, 2)
-	assert.Contains(t, lines[0], "net 1h27m51s (model 3m0s + tools 1h24m51s) + ruler wait 3h0m0s = 4h27m51s")
+	assert.Equal(t, "  model 3m0s, ruler wait 3h0m0s, other 1h24m51s", lines[0])
 	assert.Equal(t, "  tokens: 412000 in / 18000 out - retries: drafting: 4", lines[1])
 
 	// Zero retries: no retries suffix on the tokens line.
@@ -400,25 +389,10 @@ func TestRitualStatsSummary(t *testing.T) {
 	assert.NotContains(t, lines[1], "retries")
 }
 
-func TestRitualStatsToolTimeClamped(t *testing.T) {
-	// Accounting can drift (e.g. rounding, or wait spanning the finish):
-	// tool time must clamp to zero, never go negative and corrupt the sum.
-	exec := &RitualExecution{
-		modelTime: 5 * time.Second,
-		rulerWait: 4 * time.Second,
-	}
-	stats := ritualStats(exec, 8*time.Second)
-	assert.Equal(t, time.Duration(0), stats.ToolTime)
-	// Net still sums model + tools and gross stays plausible.
-	assert.Equal(t, 5*time.Second, stats.Net())
-}
-
 func TestRitualStatsNilSummary(t *testing.T) {
 	// A missing stats payload (old events, pre-stats ritual) renders nothing.
 	var stats *RitualStats
 	assert.Nil(t, stats.Summary())
-	assert.Equal(t, time.Duration(0), stats.Net())
-	assert.Equal(t, time.Duration(0), stats.Gross())
 }
 
 func TestSession_AskWithStreaming_WithToolExecution(t *testing.T) {

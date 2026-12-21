@@ -32,12 +32,12 @@ type EventEntry struct {
 
 // ZhengmingEntry represents a pending clarification request for dashboard display.
 type ZhengmingEntry struct {
-	RequestID  string    `msgpack:"request_id"`
-	EdictID    uint      `msgpack:"edict_id,omitempty"`
-	MinisterID string    `msgpack:"minister_id"`
-	Questions  []string  `msgpack:"questions,omitempty"`
-	Priority   string    `msgpack:"priority,omitempty"`
-	Status     string    `msgpack:"status,omitempty"`
+	RequestID  string   `msgpack:"request_id"`
+	EdictID    uint     `msgpack:"edict_id,omitempty"`
+	MinisterID string   `msgpack:"minister_id"`
+	Questions  []string `msgpack:"questions,omitempty"`
+	Priority   string   `msgpack:"priority,omitempty"`
+	Status     string   `msgpack:"status,omitempty"`
 	// Stale marks a request with neither a live waiter in the Court's
 	// zhengming dispatch map nor a live ritual for its edict — nobody will
 	// ever receive an answer to it. The :gates view prunes stale entries on

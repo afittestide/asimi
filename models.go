@@ -824,7 +824,7 @@ func (s *EdictSelectWindow) RenderList(selectedIndex, scrollOffset, visibleSlots
 				intentWidth = 0
 			}
 
-			cleaned :=  strings.TrimLeft(edict.Intent, " \t\r\n#")
+			cleaned := strings.TrimLeft(edict.Intent, " \t\r\n#")
 			intent := lipgloss.NewStyle().Inline(true).MaxWidth(intentWidth).Render(" " + cleaned)
 
 			style := lipgloss.NewStyle().Inline(true).MaxWidth(s.Width)
