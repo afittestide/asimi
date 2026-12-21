@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/afittestide/asimi/storage"
 )
@@ -85,6 +86,13 @@ func (r *RitualRunner) recoverFromPreviousExec(ctx context.Context, ritualName s
 				exec.PreviousExecutionID = previousExec.ID
 				exec.CurrentStep = firstIncompleteStep
 				exec.Data = previousExec.Data
+				// Carry the predecessor's Ruler-wait total forward: the
+				// recovering execution is a NEW row (fresh CreatedAt), and the
+				// aborted row emits no completion event, so this is the only
+				// path by which the wait reaches a report. Its justification is
+				// not a duration identity — the wait precedes this execution's
+				// CreatedAt — it is that the wait is otherwise unaccounted.
+				exec.RulerWait += previousExec.RulerWait
 
 				r.logger.Info("marked previous recovering execution as completed",
 					"previous_execution_id", previousExec.ID)
@@ -453,7 +461,16 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 			continue
 		}
 
+		// The guard's waitForZhengming is not RitualRunner.waitForZhengming,
+		// so this pause bypasses the runner's choke-point measurement. Time it
+		// here and add it to the aborted row's accumulator, saving the row
+		// before the error check — like RitualRunner.waitForZhengming — so the
+		// wait is recorded even when the wait itself errors or the answer
+		// carries an invalid step.
+		waitStart := time.Now()
 		answer, err := rg.waitForZhengming(ctx, requestID)
+		exec.RulerWait += time.Since(waitStart)
+		rg.db.Save(&exec)
 		if err != nil {
 			rg.logger.Warn("failed waiting for zhengming answer", "execution_id", exec.ID, "error", err)
 			continue

@@ -314,7 +314,10 @@ On `ritual_completed`, `RitualStepMsg` carries an optional `stats` payload —
 (msgpack snake_case tags, like the neighbouring fields; durations are
 nanoseconds). `model_time` and `ruler_wait` are measured; `other_time` is the
 remainder of the total duration — worktree prep, lease/pause waits, DB saves,
-fork-item time — and must never be labelled "tool time". `step_retries` lists
+fork-item time — and must never be labelled "tool time". On a recovered
+execution the remainder is floored at zero: the folded predecessor
+`ruler_wait` precedes the execution's own start, so the remainder can be
+negative otherwise. `step_retries` lists
 only the steps that retried, in ritual order.
 
 ### 4.7 Edicts

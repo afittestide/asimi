@@ -210,6 +210,10 @@ func (db *DB) runMigrations(currentVersion int) error {
 			if err := db.migrateV8toV9(); err != nil {
 				return fmt.Errorf("migration v8→v9 failed: %w", err)
 			}
+		case 10:
+			if err := db.migrateV9toV10(); err != nil {
+				return fmt.Errorf("migration v9→v10 failed: %w", err)
+			}
 		default:
 			return fmt.Errorf("unknown migration version: %d", v)
 		}
@@ -532,6 +536,44 @@ func (db *DB) migrateV8toV9() error {
 		return fmt.Errorf("record version 9: %w", err)
 	}
 	slog.Debug("migrated schema v8→v9: added realm column to seals and backfilled intent/earth realms")
+	return nil
+}
+
+// migrateV9toV10 adds the ruler_wait column to ritual_executions. The column
+// persists the accumulator of time an execution spent paused in a Ruler wait
+// (zhengming), so the total survives a process restart and can be folded into
+// the recovering execution after an abort-recovery prompt.
+func (db *DB) migrateV9toV10() error {
+	var tableExists bool
+	err := db.conn.QueryRow(
+		"SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='ritual_executions'",
+	).Scan(&tableExists)
+	if err != nil {
+		return fmt.Errorf("check ritual_executions existence: %w", err)
+	}
+
+	if tableExists {
+		var colExists bool
+		err := db.conn.QueryRow(
+			"SELECT COUNT(*) > 0 FROM pragma_table_info('ritual_executions') WHERE name = 'ruler_wait'",
+		).Scan(&colExists)
+		if err != nil {
+			return fmt.Errorf("check ruler_wait column existence: %w", err)
+		}
+		if !colExists {
+			if _, err := db.conn.Exec(`ALTER TABLE ritual_executions ADD COLUMN ruler_wait INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return fmt.Errorf("add ruler_wait column: %w", err)
+			}
+		}
+	}
+
+	if _, err := db.conn.Exec(
+		"INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, unixepoch())",
+		10,
+	); err != nil {
+		return fmt.Errorf("record version 10: %w", err)
+	}
+	slog.Debug("migrated schema v9→v10: added ruler_wait column to ritual_executions")
 	return nil
 }
 

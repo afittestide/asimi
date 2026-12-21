@@ -7249,7 +7249,7 @@ func TestRitualCompletedEventCarriesStats(t *testing.T) {
 	require.NoError(t, err)
 
 	exec.modelTime = 2 * time.Second
-	exec.rulerWait = 500 * time.Millisecond
+	exec.RulerWait = 500 * time.Millisecond
 	exec.inputTokens = 123
 	exec.outputTokens = 45
 	exec.stepStates[0].RetryCount = 2
@@ -7316,4 +7316,76 @@ func TestRitualCompletedEventCarriesStats(t *testing.T) {
 	logEntry := logRetries[0].(map[string]interface{})
 	assert.Equal(t, "work", logEntry["step"])
 	assert.Equal(t, float64(2), logEntry["count"])
+}
+
+// TestRitualCompletedEventCarriesRecoveredRulerWait pins the ruler_wait value a
+// recovered execution reports: Ruler wait accumulated by the aborted predecessor
+// (including the abort-recovery prompt wait) is folded into the recovering
+// execution's accumulator and therefore rides its ritual_completed payload and
+// log line under the existing ruler_wait key.
+func TestRitualCompletedEventCarriesRecoveredRulerWait(t *testing.T) {
+	db := setupRitualTestDB(t)
+
+	ritual := &RitualDef{
+		Name: "recovered-stats-test",
+		Steps: []RitualStep{
+			{Name: "draft", Minister: "forge", Task: "do draft"},
+			{Name: "work", Minister: "forge", Task: "do work"},
+		},
+	}
+	registry := NewRitualRegistry()
+	registry.Register(ritual)
+
+	const previousExecID = "recovered-stats-previous"
+	const previousWait = 90 * time.Minute
+	require.NoError(t, db.Create(&RitualExecution{
+		ID: previousExecID, RitualName: "recovered-stats-test", EdictID: 186,
+		Username: "testuser", Project: "testproject", CurrentStep: 1,
+		State:     RitualStateRecovering,
+		RulerWait: previousWait,
+		Data:      storage.JSON{"inputs": map[string]interface{}{"edict_id": 186}},
+	}).Error)
+	db.Create(&RitualStepState{ExecutionID: previousExecID, StepIndex: 0, Name: "draft", Status: "completed", Message: "ok"})
+	db.Create(&RitualStepState{ExecutionID: previousExecID, StepIndex: 1, Name: "work", Status: "pending"})
+
+	court := newRitualTestCourt(t, "step-done\n", nil)
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	runner := NewRitualRunner(registry, court.GetMinister, nil, db, &mockCallCountRunner{}, logger, repo.RepoInfo{})
+
+	ctx := context.Background()
+	exec, err := runner.Start(ctx, "recovered-stats-test", testEK(186), nil, func(any) {})
+	require.NoError(t, err)
+	require.True(t, exec.RecoveryMode, "expected the recovering execution to resume")
+
+	require.NoError(t, runner.Run(ctx, exec))
+
+	var event storage.TianEvent
+	require.NoError(t, db.Where("event_type = ?", storage.EventRitualCompleted).First(&event).Error)
+	raw, err := json.Marshal(event.Payload)
+	require.NoError(t, err)
+	var payload map[string]interface{}
+	require.NoError(t, json.Unmarshal(raw, &payload))
+	stats, ok := payload["stats"].(map[string]interface{})
+	require.True(t, ok, "payload must carry a stats object, got %v", payload["stats"])
+	assert.GreaterOrEqual(t, stats["ruler_wait"].(float64), float64(previousWait),
+		"the predecessor's Ruler wait must reach the recovered execution's ruler_wait payload value")
+	assert.Equal(t, float64(0), stats["other_time"].(float64),
+		"the out-of-window folded wait is floored at zero, not negative")
+	assert.Contains(t, payload, "duration", "duration stays a top-level key")
+
+	var logLine map[string]interface{}
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		var rec map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(line), &rec))
+		if rec["msg"] == "ritual completed" {
+			logLine = rec
+		}
+	}
+	require.NotNil(t, logLine, "expected a 'ritual completed' log line, got %s", logBuf.String())
+	logStats, ok := logLine["stats"].(map[string]interface{})
+	require.True(t, ok, "log line must carry a stats object")
+	assert.GreaterOrEqual(t, logStats["ruler_wait"].(float64), float64(previousWait))
+	assert.Equal(t, float64(0), logStats["other_time"].(float64),
+		"the log line's other_time is floored at zero too")
 }
