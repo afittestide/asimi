@@ -364,15 +364,35 @@ func TestRitualRunner_WaitForZhengmingAccumulatesRulerWait(t *testing.T) {
 	assert.GreaterOrEqual(t, exec.rulerWait, firstPause+secondPause, "pauses are summed")
 }
 
-func TestSummaryMessage(t *testing.T) {
+func TestRitualStatsSummary(t *testing.T) {
 	exec := &RitualExecution{
-		modelTime:    10 * time.Millisecond,
-		inputTokens:  100,
-		outputTokens: 50,
-		rulerWait:    15 * time.Millisecond,
+		modelTime:    3 * time.Minute,
+		inputTokens:  412000,
+		outputTokens: 18000,
+		rulerWait:    3 * time.Hour,
 	}
-	msg := summaryMessage(exec, time.Second)
-	assert.Equal(t, "1s (ruler-wait 15ms, model time 10ms, tokens 100 in/50 out)", msg)
+	exec.stepStates = []RitualStepState{
+		{Name: "drafting", RetryCount: 4},
+		{Name: "judging"},
+		{Name: "reviewing"},
+	}
+	stats := ritualStats(exec, 4*time.Hour+27*time.Minute+51*time.Second)
+
+	lines := stats.Summary()
+	require.Len(t, lines, 2)
+	assert.Equal(t, "  model 3m0s, ruler wait 3h0m0s, other 1h24m51s", lines[0])
+	assert.Equal(t, "  tokens: 412000 in / 18000 out - retries: drafting: 4", lines[1])
+
+	// Zero retries: no retries suffix on the tokens line.
+	exec.stepStates[0].RetryCount = 0
+	lines = ritualStats(exec, time.Second).Summary()
+	assert.NotContains(t, lines[1], "retries")
+}
+
+func TestRitualStatsNilSummary(t *testing.T) {
+	// A missing stats payload (old events, pre-stats ritual) renders nothing.
+	var stats *RitualStats
+	assert.Nil(t, stats.Summary())
 }
 
 func TestSession_AskWithStreaming_WithToolExecution(t *testing.T) {

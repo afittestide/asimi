@@ -287,3 +287,47 @@ func TestRemainingTerminalMsgLingAttributionRoundTrip(t *testing.T) {
 		t.Fatalf("overflow round trip: got %+v want %+v", outOverflow, inOverflow)
 	}
 }
+
+// TestRitualStepMsgStatsRoundTrip locks the RitualStats payload onto the
+// daemon-to-TUI wire: the completion breakdown (including time.Duration
+// fields and step retries) must survive a msgpack round trip unchanged.
+func TestRitualStepMsgStatsRoundTrip(t *testing.T) {
+	in := RitualStepMsg{
+		ChannelID:   "e14",
+		RitualName:  "swift-strike",
+		ExecutionID: "exec-1",
+		StepIndex:   3,
+		TotalSteps:  3,
+		Status:      "ritual_completed",
+		Message:     "4h27m51s",
+		Stats: &RitualStats{
+			ModelTime:    3 * time.Minute,
+			OtherTime:    9*time.Minute + 27*time.Second,
+			RulerWait:    3 * time.Hour,
+			InputTokens:  412000,
+			OutputTokens: 18000,
+			StepRetries:  []StepRetries{{Step: "drafting", Count: 4}},
+		},
+	}
+	b, err := msgpack.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out RitualStepMsg
+	if err := msgpack.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Stats == nil {
+		t.Fatalf("stats round trip: stats is nil")
+	}
+	if out.Stats.ModelTime != in.Stats.ModelTime ||
+		out.Stats.OtherTime != in.Stats.OtherTime ||
+		out.Stats.RulerWait != in.Stats.RulerWait ||
+		out.Stats.InputTokens != in.Stats.InputTokens ||
+		out.Stats.OutputTokens != in.Stats.OutputTokens {
+		t.Fatalf("stats round trip: got %+v want %+v", *out.Stats, *in.Stats)
+	}
+	if len(out.Stats.StepRetries) != 1 || out.Stats.StepRetries[0] != (StepRetries{Step: "drafting", Count: 4}) {
+		t.Fatalf("step retries round trip: got %+v", out.Stats.StepRetries)
+	}
+}

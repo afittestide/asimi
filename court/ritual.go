@@ -102,6 +102,34 @@ type RitualStepMsg struct {
 	// wait from rendering as "waiting for another ritual to finish", which
 	// would be untrue.
 	WaitOn string `msgpack:"wait_on,omitempty"`
+
+	// Stats carries the ritual stats breakdown (ritual_completed only) so
+	// both renderers print the multi-line summary without re-reading state
+	// from the Tian event.
+	Stats *RitualStats `msgpack:"stats,omitempty"`
+}
+
+// RitualStats is the breakdown carried to the notification layer on
+// ritual_completed: where the ritual's wall-clock time actually went, plus
+// the model usage and per-step retries (#186). ModelTime and RulerWait are
+// measured; OtherTime is the remainder of the total duration — everything
+// else (worktree prep, lease/pause waits, DB saves, fork-item time), not a
+// tool-call measurement.
+type RitualStats struct {
+	ModelTime    time.Duration `msgpack:"model_time"`
+	OtherTime    time.Duration `msgpack:"other_time"`
+	RulerWait    time.Duration `msgpack:"ruler_wait"`
+	InputTokens  int           `msgpack:"input_tokens"`
+	OutputTokens int           `msgpack:"output_tokens"`
+	// StepRetries lists steps that retried, in ritual order.
+	StepRetries []StepRetries `msgpack:"step_retries,omitempty"`
+}
+
+// StepRetries is a single step's retry count, kept as an ordered pair rather
+// than a map so the summary lists retries in ritual order.
+type StepRetries struct {
+	Step  string `msgpack:"step"`
+	Count int    `msgpack:"count"`
 }
 
 // BlessedBranchWaitOn is the WaitOn value marking a wait for the repo-scoped
@@ -986,8 +1014,7 @@ type RitualExecution struct {
 	inputTokens  int           `gorm:"-"`
 	outputTokens int           `gorm:"-"`
 	// rulerWait accumulates the time the execution spent paused in
-	// waitForZhengming (runtime only, not persisted; read by
-	// summaryMessage).
+	// waitForZhengming (runtime only, not persisted; read by ritualStats).
 	rulerWait time.Duration `gorm:"-"`
 }
 
@@ -1050,12 +1077,55 @@ func (r *RitualRunner) collectStepUsage(exec *RitualExecution) {
 	state.collectedOutputTokens = outputTokens
 }
 
-// summaryMessage renders the ritual_completed message both renderers print:
-// total duration, then ruler-wait, model time, and token totals (#186).
-func summaryMessage(exec *RitualExecution, duration time.Duration) string {
-	return fmt.Sprintf("%s (ruler-wait %s, model time %s, tokens %d in/%d out)",
-		duration, exec.rulerWait.Round(time.Millisecond), exec.modelTime.Round(time.Millisecond),
-		exec.inputTokens, exec.outputTokens)
+// ritualStats snapshots the execution's runtime accounting into the
+// RitualStats the notification layer renders. OtherTime is the duration
+// remainder after model time and ruler wait — everything else the ritual
+// spent, not a tool-call measurement.
+func ritualStats(exec *RitualExecution, duration time.Duration) *RitualStats {
+	stats := &RitualStats{
+		ModelTime:    exec.modelTime.Round(time.Millisecond),
+		RulerWait:    exec.rulerWait.Round(time.Millisecond),
+		InputTokens:  exec.inputTokens,
+		OutputTokens: exec.outputTokens,
+	}
+	stats.OtherTime = (duration - stats.RulerWait - stats.ModelTime).Round(time.Millisecond)
+	for i := range exec.stepStates {
+		state := &exec.stepStates[i]
+		if state.RetryCount > 0 {
+			stats.StepRetries = append(stats.StepRetries, StepRetries{
+				Step:  state.Name,
+				Count: state.RetryCount,
+			})
+		}
+	}
+	return stats
+}
+
+// Summary renders the multi-line stats breakdown both surfaces print after
+// the completion line (#186): model time, ruler wait, then the remainder
+// labelled as what it is. Fork steps' model time and ruler wait are not
+// captured (#211), so the remainder is deliberately "other", not "tools".
+// Plain ASCII only.
+func (s *RitualStats) Summary() []string {
+	if s == nil {
+		return nil
+	}
+	lines := []string{
+		fmt.Sprintf("  model %s, ruler wait %s, other %s",
+			s.ModelTime, s.RulerWait, s.OtherTime),
+	}
+	tokenLine := fmt.Sprintf("  tokens: %d in / %d out", s.InputTokens, s.OutputTokens)
+	parts := make([]string, 0, len(s.StepRetries))
+	for _, sr := range s.StepRetries {
+		if sr.Count > 0 {
+			parts = append(parts, fmt.Sprintf("%s: %d", sr.Step, sr.Count))
+		}
+	}
+	if len(parts) > 0 {
+		tokenLine += " - retries: " + strings.Join(parts, ", ")
+	}
+	lines = append(lines, tokenLine)
+	return lines
 }
 
 // TableName returns the table name for RitualExecution
@@ -1702,7 +1772,8 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 	exec.Notify(RitualStepMsg{
 		StepIndex: len(exec.def.Steps),
 		Status:    "ritual_completed",
-		Message:   summaryMessage(exec, duration),
+		Message:   duration.String(),
+		Stats:     ritualStats(exec, duration),
 	})
 	// Emit ritual_completed Tian event
 	lastStepOutput := getLastStepOutput(exec)

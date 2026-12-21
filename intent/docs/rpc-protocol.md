@@ -220,7 +220,7 @@ in `internal/rpc/notifications.go`.
 | `zhengming.pending`         | `{request_id, edict_key, minister_id, channel_id?, questions, kind?, priority?}` (used for clarifications, intent approvals, edict suggestions/replacements, and general `propose` gates including `mcp_classification` with `edict_key.id = 0` and `minister_id = "rites"`) |
 | `zhengming.answered`        | `{request_id, answer?}`                                                          |
 | `zhengming.triage`          | `{retired, ascended, cancelled, superseded, awaiting, text}` — one summary of a reconnect triage pass |
-| `ritual.step`                    | `{channel_id, ritual_name, execution_id, edict_id?, step_name?, minister_id?, step_index, total_steps, fork_item?, status?, message?, queue_len?, wait_on?}` |
+| `ritual.step`                    | `{channel_id, ritual_name, execution_id, edict_id?, step_name?, minister_id?, step_index, total_steps, fork_item?, status?, message?, queue_len?, wait_on?, stats?}` — `stats` rides `ritual_completed` only: `{model_time, other_time, ruler_wait, input_tokens, output_tokens, step_retries[]}` (durations nanoseconds; `other_time` is the remainder after model time and ruler wait, not a tool measurement) |
 | `runner.container_launched`      | `{message, container_id}`                                                        |
 | `toolcall.scheduled`             | `{channel_id, call_id, tool_name, input, status, formatted?, ling_id?, minister_id?}` |
 | `toolcall.executing`             | `{channel_id, call_id, tool_name, input, status, formatted?, ling_id?, minister_id?}` |

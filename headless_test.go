@@ -105,6 +105,58 @@ func TestHeadlessSink_RitualStepCompleted_FinishesZero(t *testing.T) {
 	}
 }
 
+// TestHeadlessSink_RitualCompleted_StatsBreakdown verifies the headless
+// output renders the stats breakdown lines under the completion line (#186).
+func TestHeadlessSink_RitualCompleted_StatsBreakdown(t *testing.T) {
+	var out bytes.Buffer
+	sink := newHeadlessSink(nil)
+	sink.stdout = &out
+
+	sink.handleRitualStep(court.RitualStepMsg{
+		Status:     "ritual_completed",
+		RitualName: "swift-strike",
+		EdictID:    6,
+		Message:    "4h27m51s",
+		Stats: &court.RitualStats{
+			ModelTime:    3 * time.Minute,
+			OtherTime:    9*time.Minute + 27*time.Second,
+			RulerWait:    3*time.Hour + 58*time.Minute,
+			InputTokens:  412000,
+			OutputTokens: 18000,
+			StepRetries: []court.StepRetries{
+				{Step: "drafting", Count: 4},
+				{Step: "judging"},
+			},
+		},
+	})
+
+	text := out.String()
+	assert.Contains(t, text, "[ritual swift-strike completed in 4h27m51s]")
+	assert.Contains(t, text, "model 3m0s, ruler wait 3h58m0s, other 9m27s")
+	assert.Contains(t, text, "tokens: 412000 in / 18000 out - retries: drafting: 4")
+	assert.NotContains(t, text, "judging: 0", "zero-retry steps are not listed")
+}
+
+// TestHeadlessSink_RitualCompleted_NoStats verifies a completion without
+// stats still renders the completion line only.
+func TestHeadlessSink_RitualCompleted_NoStats(t *testing.T) {
+	var out bytes.Buffer
+	sink := newHeadlessSink(nil)
+	sink.stdout = &out
+
+	sink.handleRitualStep(court.RitualStepMsg{
+		Status:     "ritual_completed",
+		RitualName: "swift-strike",
+		EdictID:    6,
+		Message:    "5s",
+	})
+
+	text := out.String()
+	assert.Contains(t, text, "[ritual swift-strike completed in 5s]")
+	assert.NotContains(t, text, "net ")
+	assert.NotContains(t, text, "tokens:")
+}
+
 // TestHeadlessSink_RitualStepFailed_FinishesOne verifies that
 // RitualStepMsg with status "ritual_failed" signals exit 1.
 func TestHeadlessSink_RitualStepFailed_FinishesOne(t *testing.T) {
@@ -1389,6 +1441,21 @@ func setupIsolatedEventEnv(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("ASIMI_HOME", home)
+	// The headless run dials MCP servers (gopls), whose go list children
+	// default their build cache to $HOME/.cache/go-build — inside the temp
+	// HOME above. t.TempDir's RemoveAll then races those writes and fails
+	// intermittently (edict 13). Pin the Go caches to a directory outside
+	// the temp HOME, mirroring runners.GoCacheEnv's shared-cache approach.
+	cacheDir, err := os.MkdirTemp("", "asimi-gocache-")
+	if err != nil {
+		t.Fatalf("create go cache dir: %v", err)
+	}
+	t.Setenv("GOCACHE", filepath.Join(cacheDir, "gocache"))
+	t.Setenv("GOMODCACHE", filepath.Join(cacheDir, "gomodcache"))
+	t.Cleanup(func() {
+		// Errors ignored: an MCP child may still hold the dir briefly.
+		_ = os.RemoveAll(cacheDir)
+	})
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "")

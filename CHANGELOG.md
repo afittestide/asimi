@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Ritual completions print a stats breakdown** — a completed ritual now follows its "completed in 4h27m51s" line with `model 3m0s, ruler wait 3h58m0s, other 9m27s` and `tokens: 412000 in / 18000 out - retries: drafting: 4`, in both the TUI and headless mode. The breakdown rides `RitualStepMsg` as `stats` (msgpack snake_case tags, documented in the client contract); `other` is the remainder of the total duration after model time and ruler wait — everything else, never labelled "tool time" — and per-step retries list only steps that retried (e212)
+
 - **`ruler_revised_intent` is a ledger event of its own** — when the Ruler saves an edit at the intent gate (or answers the gate with freeform feedback), the Tian ledger records `ruler_revised_intent` instead of `step_failed`, carrying `ritual`, `execution_id`, `step`, `step_index` and — for the `$EDITOR` path — the byte count actually persisted. Its cell and detail columns name the step and the byte count (`ruler_revised_intent step #1: reviewing (21,386 bytes saved)`), so the act is legible in `tian_ledger` output and a failures query no longer matches it (e1168)
 
 ### Changed
@@ -44,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **Draft edicts and the builtin `drafting` ritual** — every new edict now passes through the Chancellor before it reaches the Ruler. `new_edict` no longer raises a Ruler prompt against edict `0`: it allocates a real edict ID through an injectable allocator seam, writes a row that derives as `draft`, and publishes `edict_drafted`, which triggers the new builtin `drafting` ritual (Secretary authors or revises the intent, Chancellor reviews it and grants `(chancellor, intent)`, then the Ruler is asked). Title-first drafts with an empty intent share the same primitive, `replace_edict` updates a draft in place with no `$EDITOR` detour and no Ruler prompt, `intent_review` precedents no longer grant an Earth seal, and Earth rituals and Earth seals refuse a still-`draft` edict — so an intent the Ruler has not approved can never forge (e1009)
 - **`gopls mcp` wired as a project MCP server** — this repository's `.agents/asimi.conf` now offers Go's own semantic server alongside `ht-mcp`, giving ministers symbol, reference, and diagnostic intelligence through the existing stdio MCP bridge and Three Realms gate; no tools are pre-classified in project config, so each discovered tool is still classified by Rites and sealed by the Ruler (e1126)
 
@@ -64,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.18.0] - 2026-11-29
 
 ### Added
+
 
 - **`release-version` ritual preflight gate** — the ritual now opens with a `verify-worktree` gate (clean worktree, `main` pushed to `origin`, no failed CI runs via `just get-runs`) so a release can never be cut from dirty or red state; and a post-release `verify-release` step checks the GitHub release workflow, the one-liner installer, and Homebrew after the Ruler confirms the push
 - **`review-contribution` built-in ritual** — reviews a foreign contributor's GitHub pull request (`pr` input) without checking out or executing untrusted code: the Judge reviews correctness, test coverage, and build/CI safety, the Chancellor checks adherence to the Imperial Code, and the Secretary synthesizes both reports to post an atomic GitHub review (`APPROVE` or `REQUEST_CHANGES`) with inline diff comments (0bb5c5fa4)
@@ -113,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **Minister of Rites (禮部)** — a new minister owns all documentation, and the docs tree moves to `intent/docs/` (e1017)
 - **Retry on tranient provider errors** - completly with configs and exponential backoff timer
 - **Trust dialog** — a genuinely untrusted or unknown seam request now opens an explicit trust dialog instead of being silently granted; the dialog applies the restrictive mandate with a disclosure toast so the Ruler can see exactly what a request was trusted to do (e1059)
@@ -139,6 +144,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.16.1] - 2026-11-10
 
 ### Added
+
 
 - **Per-ling attribution and transcripts** — `StreamChunkMsg` now carries the originating ling and minister, and per-ling transcripts are persisted, so a ling's streamed output can be attributed and replayed rather than merged into one undifferentiated channel (e994)
 - **gcloud in the sandbox** — this repo's sandbox image now installs the Google Cloud CLI and `.agents/asimi.conf` bind-mounts the host's gcloud Application Default Credentials (read-write, so token refresh works, at the cost that a sandbox `gcloud` write mutates the host's real credentials); a missing `additional_mounts` source is now warned about and skipped instead of being silently auto-created on the host (e1023)
@@ -176,6 +182,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.15.0] - 2026-11-1
 
 ### Added
+
 
 - **Per-edict git worktrees** — each edict now gets its own worktree at `.agents/worktrees/e{ID}` on branch `asimi/e{ID}`, created on first use and reused by every ritual of that edict, so concurrent edicts no longer mutate each other's working tree. The file tools (`read_file`, `write_file`, …) and `run_shell_command` run inside the edict's worktree instead of the project root, and the worktree is removed when the edict seals (e531, e943, e987)
 - **`:switch <target>`** — move the whole Court between branches and edict worktrees in place, without exiting Asimi and starting a new instance: `:switch e123` enters (creating it when missing) edict 123's worktree on `asimi/e123`, `:switch main` returns to the main working tree, and `:switch <branch>` resolves a named branch to its linked worktree via `git worktree list`. The switch re-targets every minister, the RitualRunner, and the shell runner through the existing `SetContext` path, then resets all tabs to the default minister tabs; it refuses while any tab is streaming (e952)
@@ -236,6 +243,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **Private-network provider egress opt-in** — a new `llm.allow_private_network` config option lets the provider SDK reach RFC1918 (`10.x`/`172.16.x`/`192.168.x`) and ULA endpoints for self-hosted/on-prem models. Off by default because enabling it relaxes the SDK's SSRF egress guard for every provider; link-local/metadata addresses (`169.254.0.0/16`, `fe80::`) remain blocked regardless (e912)
 
 ### Fixed
@@ -246,6 +254,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.14.1] - 2026-10-06
 
 ### Added
+
 
 - **Live model picker** — `:models` (alias `:model`) now enumerates models live from every configured provider's `/v1/models` and caches the catalog for the session (reopening is instant and makes no network calls); `:models refresh` forces a refetch. Rows carry per-model metadata (context window, price), list the current provider's models first followed by the others alphabetically, show provider icons, and render a dim `unavailable: <provider>` line when a provider cannot be reached (e903, e906, e910)
 - **Direct model selection** — `:model <provider>/<name>`, `:model <provider> <name>`, and `:model <name>` (current provider) select a model without opening the picker; the picker also ends with a "Type a model name…" row for `provider/model` input (e903, e906, e910)
@@ -273,6 +282,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **Gitless ground as a first-class mode** — `RepoInfo` now carries `HasVCS` as the single authoritative VCS-detection flag, so Asimi runs cleanly in a plain directory with no git repository: the project slug falls back to the directory basename, branch slugs stay empty, earth expressions and heaven snapshots report the condition explicitly, borderland manifests are built from a file inventory, and the honest "no VCS detected" log line replaces the previous false "git repository detected" (e888)
 
 ### Changed
@@ -290,6 +300,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.13.5] - 2026-09-29
 
 ### Added
+
 
 - **Ling execution engine (built, default off)** — lings (task orders) can now execute over a shared DAG engine that honors declared dependencies; lings carry an owning minister and batches of `insert_ling` calls with satisfied dependencies can be ignited automatically. Ignition creates/reuses the edict's worktree and runs each ling inside it, so concurrent lings never share a working tree; on success a ling commits its own paths on the edict branch under a per-edict commit mutex (e923). **Ignition stays disabled by default** (`ling_ignition_enabled = false`) — flipping the default is a separate ruling (e923). The concurrent-ling bound is `court.ling_parallelism` (default 5)
 - **Kimi K3** — added Moonshot's Kimi K3 to the model roster/config defaults
@@ -319,6 +330,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **Minister communication over the Tian ledger** — ministers can now communicate through the Tian ledger
 
 ### Fixed
@@ -341,6 +353,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **`--reasoning-effort` flag** — new `--reasoning-effort` CLI flag (plus `ASIMI_REASONING_EFFORT` env, subcommand, and `[llm]` config plumbing) for setting the reasoning effort / model thinking level on supported providers, useful for harness-driven and headless runs (e798)
 
 ### Changed
@@ -359,6 +372,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **`--model` & `--provider` CLI flags** — new `--model` and `--provider` flags plus
   `ASIMI_MODEL` / `ASIMI_PROVIDER` environment-variable overrides, so the model can be
   selected from the command line or environment for harness-driven runs (terminal-bench).
@@ -371,6 +385,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.12.0] - 2026-08-28
 
 ### Added
+
 
 - **ATIF recording** — new `--atif` flag and an ATIF session recorder for capturing sessions (e746)
 
@@ -393,6 +408,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **Skills discovery** — added support for the Agent Skills open standard (https://agentskills.io), a lightweight file-based format for giving AI agents specialized knowledge and workflows. Skills live in `.agents/skills/<skill-name>/SKILL.md` with optional supporting files and optional per-minister targeting (e662)
 
 ### Fixed
@@ -402,6 +418,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.10.1] - 2026-08-05
 
 ### Added
+
 
 - **Transient scratchpad** — court history (precedents, manifests, verdicts, seals, lings) is now loaded before each ritual step and injected into the next user message, then cleared. This makes court history visible to the minister on every turn, including during tool calls, without baking it into the immutable system prompt (e723)
 - **Vi-like quit commands** — `:quit` now closes the current tab (or quits the application if it's the last tab). `:qa` and `:quitall` always quit the application, matching Vim conventions (e744)
@@ -424,6 +441,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.10.0] - 2026-07-29
 
 ### Added
+
 
 - **Classic ministers** — renamed ministers to align with the 三省六部 (Three Departments and Six Ministries) system: Sage → Chancellor (門下侍中), Strategist → War (兵部), Chancellor → Secretary (中書令). Seal chain is now Judge → Chancellor → Ruler (e629)
 - **Zhengming as common tool** — `request_zhengming` is now a shared tool available to all ministers, not restricted to specific roles
@@ -462,6 +480,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **Minister consultation** — all ministers can now consult another minister, enabling cross-minister collaboration (e653)
 - **Chat action on edicts** — added a Chat action when interacting with an edict, allowing direct conversation within an edict context (e672)
 
@@ -482,6 +501,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.9.1] - 2026-07-19
 
 ### Added
+
 - **Parallel shell command execution** — sandbox shell now executes commands concurrently for faster builds (e657)
 - **20+ LLM provider support** — expanded from 5 to 20+ supported providers (e658)
 - **Clean-slate ritual** — review uncommitted changes, split them into logical commits, and link them to edicts
@@ -534,6 +554,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **Context-aware onboarding** — onboarding flow now detects what's actually missing and provides targeted guidance (e617)
 
 ### Changed
@@ -559,6 +580,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - **API keyring storage** — API keys are now stored securely in the OS keyring (e518)
 - **Welcome screen** — dismissible on any key press, with restored home page
 - **Ritual aborted message** — clear feedback when a ritual is aborted (e517)
@@ -583,6 +605,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.6.0] - 2026-06-17
 
 ### Added
+
 
 - **Daemon mode** — `asimi daemon` subcommand serves the Shogunate over a Unix socket with msgpack-RPC, enabling persistent sessions, multi-project support, and TUI reconnection
 - **TUI ↔ Daemon bridge** — bidirectional RPC with `ASIMI_DAEMON=1` auto-start and `ASIMI_DAEMON_SOCKET` for connecting a running TUI to an existing daemon
@@ -649,6 +672,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+
 - Supporting `r` key in normal mode to replace character under cursor (#76)
 - Adding tool execution and streaming support to Shogunate Session
 
@@ -691,6 +715,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.4.0] - 2025-12-28
 
 ### Added
+
 - A one char gutter with top & bottom indicators for hidden lines
 - One-liner installer script (`curl -fsSL https://asimi.dev/installer | bash`)
 - Prompt now grows to `ui.prompt_expanded_height` (default:10) lines when user input is more than one line (including wrapped long text), and returns to 2-line height when in scroll mode or cleared (#31)
@@ -712,6 +737,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.1] - 2025-12-14
 
 ### Added
+
 - Alt+Enter (Option+Enter on Mac) now inserts a newline in the prompt instead of submitting (#101)
 - `:logout` command to sign out from the current provider
 
@@ -743,6 +769,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0] - 2025-12-04
 
 ### Added
+
 
 - `:update` command to check for and install updates from GitHub releases
 - Automatic update checking on startup (non-blocking, 5-second timeout)

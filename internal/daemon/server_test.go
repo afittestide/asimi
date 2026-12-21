@@ -1584,4 +1584,3 @@ func TestCreateCourt_SessionRetentionPassthrough(t *testing.T) {
 		})
 	}
 }
-
