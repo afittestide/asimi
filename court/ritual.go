@@ -924,7 +924,7 @@ func (r *RitualRunner) waitForZhengming(ctx context.Context, exec *RitualExecuti
 
 	waitStart := time.Now()
 	answerText, err := r.waitZhengming(ctx, requestID)
-	exec.rulerWait += time.Since(waitStart)
+	exec.RulerWait += time.Since(waitStart)
 
 	exec.State = RitualStateRunning
 	r.saveExecution(exec)
@@ -1013,9 +1013,14 @@ type RitualExecution struct {
 	modelTime    time.Duration `gorm:"-"`
 	inputTokens  int           `gorm:"-"`
 	outputTokens int           `gorm:"-"`
-	// rulerWait accumulates the time the execution spent paused in
-	// waitForZhengming (runtime only, not persisted; read by ritualStats).
-	rulerWait time.Duration `gorm:"-"`
+	// RulerWait accumulates the time the execution spent paused in a
+	// waitForZhengming (read by ritualStats). It is persisted as the
+	// ritual_executions.ruler_wait column, so the total survives a process
+	// restart and the abort-recovery prompt can fold a dead execution's wait
+	// into the execution that recovers it. Limitation (#211): fork items run
+	// in a private execution copy whose time is never folded back, so a
+	// per-execution ruler-wait total is not fork-complete.
+	RulerWait time.Duration `gorm:"column:ruler_wait"`
 }
 
 // repoLease is one ritual run's hold on the repository root (the blessed
@@ -1080,15 +1085,21 @@ func (r *RitualRunner) collectStepUsage(exec *RitualExecution) {
 // ritualStats snapshots the execution's runtime accounting into the
 // RitualStats the notification layer renders. OtherTime is the duration
 // remainder after model time and ruler wait — everything else the ritual
-// spent, not a tool-call measurement.
+// spent, not a tool-call measurement. It is floored at zero: a recovered
+// execution carries the predecessor's folded ruler_wait, which precedes its
+// own CreatedAt, so the remainder can be negative (Ruler ruling, edict 8).
 func ritualStats(exec *RitualExecution, duration time.Duration) *RitualStats {
 	stats := &RitualStats{
 		ModelTime:    exec.modelTime.Round(time.Millisecond),
-		RulerWait:    exec.rulerWait.Round(time.Millisecond),
+		RulerWait:    exec.RulerWait.Round(time.Millisecond),
 		InputTokens:  exec.inputTokens,
 		OutputTokens: exec.outputTokens,
 	}
-	stats.OtherTime = (duration - stats.RulerWait - stats.ModelTime).Round(time.Millisecond)
+	other := (duration - stats.RulerWait - stats.ModelTime).Round(time.Millisecond)
+	if other < 0 {
+		other = 0
+	}
+	stats.OtherTime = other
 	for i := range exec.stepStates {
 		state := &exec.stepStates[i]
 		if state.RetryCount > 0 {

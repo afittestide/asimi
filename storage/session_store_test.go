@@ -1082,6 +1082,127 @@ func TestMigrateV7toV8_TableAbsentStillRecordsVersion(t *testing.T) {
 	require.False(t, tableExists, "the migration must not create the ritual_executions table")
 }
 
+// TestMigrateV9toV10_AddsRulerWait verifies that the v9→v10 migration adds the
+// ruler_wait column to ritual_executions, persists a value through it, and is
+// idempotent — a DB already carrying the column must migrate cleanly.
+func TestMigrateV9toV10_AddsRulerWait(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "migration_v9v10_test.db")
+
+	// A v9 database whose ritual_executions predates ruler_wait.
+	conn, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = conn.Exec(`CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER)`)
+	require.NoError(t, err)
+	_, err = conn.Exec(`INSERT INTO schema_version (version, applied_at) VALUES (9, unixepoch())`)
+	require.NoError(t, err)
+	_, err = conn.Exec(`CREATE TABLE ritual_executions (
+		id TEXT PRIMARY KEY,
+		ritual_name TEXT NOT NULL,
+		edict_id INTEGER NOT NULL,
+		username TEXT NOT NULL DEFAULT '',
+		project TEXT NOT NULL DEFAULT '',
+		session_id TEXT,
+		current_step INTEGER NOT NULL DEFAULT 0,
+		state TEXT NOT NULL DEFAULT 'pending',
+		data TEXT NOT NULL DEFAULT '{}',
+		owner_pid INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+		updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+	)`)
+	require.NoError(t, err)
+	_, err = conn.Exec(`INSERT INTO ritual_executions (id, ritual_name, edict_id, state) VALUES ('r1', 'swift-strike', 1, 'aborted')`)
+	require.NoError(t, err)
+	conn.Close()
+
+	db, err := InitDB(dbPath)
+	require.NoError(t, err)
+	defer db.Close()
+
+	var version int
+	require.NoError(t, db.conn.QueryRow("SELECT MAX(version) FROM schema_version").Scan(&version))
+	require.Equal(t, SchemaVersion, version)
+
+	// The column exists with the zero default, and a value written through it
+	// survives a save/load round-trip.
+	var rulerWait int64
+	require.NoError(t, db.conn.QueryRow("SELECT ruler_wait FROM ritual_executions WHERE id = 'r1'").Scan(&rulerWait))
+	require.Equal(t, int64(0), rulerWait, "legacy rows have no measured Ruler wait")
+	_, err = db.conn.Exec("UPDATE ritual_executions SET ruler_wait = ? WHERE id = 'r1'", int64(3*time.Second))
+	require.NoError(t, err)
+	require.NoError(t, db.conn.QueryRow("SELECT ruler_wait FROM ritual_executions WHERE id = 'r1'").Scan(&rulerWait))
+	require.Equal(t, int64(3*time.Second), rulerWait)
+
+	// Idempotency: re-running the migration with the column already present
+	// must not fail on a duplicate column and must not duplicate schema rows.
+	_, err = db.conn.Exec("DELETE FROM schema_version WHERE version = 10")
+	require.NoError(t, err)
+	require.NoError(t, db.runMigrations(9))
+
+	var columnCount int
+	require.NoError(t, db.conn.QueryRow(
+		"SELECT COUNT(*) FROM pragma_table_info('ritual_executions') WHERE name = 'ruler_wait'",
+	).Scan(&columnCount))
+	require.Equal(t, 1, columnCount, "ruler_wait must exist exactly once")
+	require.NoError(t, db.conn.QueryRow("SELECT ruler_wait FROM ritual_executions WHERE id = 'r1'").Scan(&rulerWait))
+	require.Equal(t, int64(3*time.Second), rulerWait, "re-running the migration must preserve stored waits")
+}
+
+// TestFreshSchema_RitualExecutionsHasRulerWait pins the hand-written
+// ritual_executions DDL: a fresh InitDB must create ruler_wait with a zero
+// default. GORM AutoMigrate would otherwise mask a deleted DDL column.
+func TestFreshSchema_RitualExecutionsHasRulerWait(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "fresh_schema_ruler_wait.db")
+
+	db, err := InitDB(dbPath)
+	require.NoError(t, err)
+	defer db.Close()
+
+	var columnCount int
+	require.NoError(t, db.conn.QueryRow(
+		"SELECT COUNT(*) FROM pragma_table_info('ritual_executions') WHERE name = 'ruler_wait'",
+	).Scan(&columnCount))
+	require.Equal(t, 1, columnCount, "fresh schema must declare ruler_wait exactly once")
+
+	_, err = db.conn.Exec(`INSERT INTO ritual_executions (id, ritual_name, edict_id) VALUES ('fresh-1', 'swift-strike', 1)`)
+	require.NoError(t, err)
+	var rulerWait int64
+	require.NoError(t, db.conn.QueryRow("SELECT ruler_wait FROM ritual_executions WHERE id = 'fresh-1'").Scan(&rulerWait))
+	require.Equal(t, int64(0), rulerWait, "ruler_wait must default to 0")
+}
+
+// TestMigrateV9toV10_TableAbsentStillRecordsVersion verifies that migrateV9toV10
+// records the version when ritual_executions does not exist, mirroring the
+// v7→v8 table-absent precedent — otherwise such a database could never advance
+// past v9 and every startup would re-run the migration.
+func TestMigrateV9toV10_TableAbsentStillRecordsVersion(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "migration_v9v10_no_table.db")
+
+	conn, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	_, err = conn.Exec(`CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER)`)
+	require.NoError(t, err)
+	_, err = conn.Exec(`INSERT INTO schema_version (version, applied_at) VALUES (9, unixepoch())`)
+	require.NoError(t, err)
+	conn.Close()
+
+	db, err := InitDB(dbPath)
+	require.NoError(t, err, "migration must succeed when ritual_executions does not exist")
+	defer db.Close()
+
+	var version int
+	require.NoError(t, db.conn.QueryRow("SELECT MAX(version) FROM schema_version").Scan(&version))
+	require.Equal(t, SchemaVersion, version)
+
+	var tableExists bool
+	require.NoError(t, db.conn.QueryRow(
+		"SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='ritual_executions'",
+	).Scan(&tableExists))
+	require.False(t, tableExists, "the migration must not create the ritual_executions table")
+}
+
 // TestPostGormMigrate_RenamesSageSeals verifies that PostGormMigrate
 // renames all seals with minister_id='sage' to minister_id='chancellor'.
 func TestPostGormMigrate_RenamesSageSeals(t *testing.T) {

@@ -357,11 +357,11 @@ func TestRitualRunner_WaitForZhengmingAccumulatesRulerWait(t *testing.T) {
 
 	_, err := runner.waitForZhengming(context.Background(), exec, "req-1")
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, exec.rulerWait, firstPause, "first pause is recorded")
+	assert.GreaterOrEqual(t, exec.RulerWait, firstPause, "first pause is recorded")
 
 	_, err = runner.waitForZhengming(context.Background(), exec, "req-2")
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, exec.rulerWait, firstPause+secondPause, "pauses are summed")
+	assert.GreaterOrEqual(t, exec.RulerWait, firstPause+secondPause, "pauses are summed")
 }
 
 func TestRitualStatsSummary(t *testing.T) {
@@ -369,7 +369,7 @@ func TestRitualStatsSummary(t *testing.T) {
 		modelTime:    3 * time.Minute,
 		inputTokens:  412000,
 		outputTokens: 18000,
-		rulerWait:    3 * time.Hour,
+		RulerWait:    3 * time.Hour,
 	}
 	exec.stepStates = []RitualStepState{
 		{Name: "drafting", RetryCount: 4},

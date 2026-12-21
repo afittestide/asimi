@@ -1862,6 +1862,7 @@ func TestPromptForAbortedRituals_WaitForZhengmingFails(t *testing.T) {
 			return "req-wait-fail", nil
 		},
 		func(ctx context.Context, requestID string) (string, error) {
+			time.Sleep(15 * time.Millisecond)
 			return "", fmt.Errorf("zhengming wait failed")
 		},
 	)
@@ -1884,6 +1885,10 @@ func TestPromptForAbortedRituals_WaitForZhengmingFails(t *testing.T) {
 	}
 	if exec.State != RitualStateAborted {
 		t.Errorf("expected state %s, got %s", RitualStateAborted, exec.State)
+	}
+	if exec.RulerWait < 15*time.Millisecond {
+		t.Errorf("expected the guard's Ruler wait (%v) persisted on the aborted row despite the wait error, got %v",
+			15*time.Millisecond, exec.RulerWait)
 	}
 }
 
@@ -2255,6 +2260,124 @@ func TestRecoverFromPreviousExec_Step0MarksCompleted(t *testing.T) {
 	if prevExec.State != RitualStateCompleted {
 		t.Errorf("expected previous execution state %q, got %q (zombie state)",
 			RitualStateCompleted, prevExec.State)
+	}
+}
+
+// TestPromptForAbortedRituals_RecordsGuardWait verifies that the guard's own
+// Ruler wait (its injected waitForZhengming bypasses RitualRunner's choke-point
+// measurement) is added to the aborted row's persisted ruler_wait accumulator.
+func TestPromptForAbortedRituals_RecordsGuardWait(t *testing.T) {
+	db := setupRecoveryTestDB(t)
+
+	edict := storage.Edict{Intent: "Test guard wait accounting", Username: "testuser", Project: "testproject"}
+	if err := db.Create(&edict).Error; err != nil {
+		t.Fatalf("failed to create edict: %v", err)
+	}
+
+	const abortedExecID = "aborted-guard-wait"
+	abortedExec := &RitualExecution{
+		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
+		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
+	}
+	if err := db.Save(abortedExec).Error; err != nil {
+		t.Fatalf("failed to create aborted ritual: %v", err)
+	}
+	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "completed", Message: "ok"})
+	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 1, Name: "step1", Status: "pending"})
+
+	const guardWait = 20 * time.Millisecond
+	chancellor := newMockZhengmingMinister(
+		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+			return "req-guard-wait", nil
+		},
+		func(ctx context.Context, requestID string) (string, error) {
+			time.Sleep(guardWait)
+			return "Mark as completed", nil
+		},
+	)
+
+	rg := newTestRitualGuard(t, db, func(id string) Minister {
+		if id == "secretary" {
+			return chancellor
+		}
+		return nil
+	}, chancellor)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rg.promptForAbortedRituals(ctx)
+
+	var exec RitualExecution
+	if err := db.First(&exec, "id = ?", abortedExecID).Error; err != nil {
+		t.Fatalf("failed to find ritual: %v", err)
+	}
+	if exec.RulerWait < guardWait {
+		t.Fatalf("expected the guard's Ruler wait (%v) on the aborted row, got %v", guardWait, exec.RulerWait)
+	}
+}
+
+// TestRecoverFromPreviousExec_FoldsRulerWait verifies that the persisted
+// ruler_wait total of the aborted execution is folded into the new recovering
+// execution's accumulator, so it reaches that execution's ruler_wait surface.
+func TestRecoverFromPreviousExec_FoldsRulerWait(t *testing.T) {
+	db := setupRitualTestDB(t)
+
+	if err := db.AutoMigrate(&storage.Edict{}); err != nil {
+		t.Fatalf("failed to migrate edict table: %v", err)
+	}
+	edict := storage.Edict{Intent: "Test ruler wait fold", Username: "testuser", Project: "testproject"}
+	if err := db.Create(&edict).Error; err != nil {
+		t.Fatalf("failed to create edict: %v", err)
+	}
+
+	ritual := &RitualDef{
+		Name: "test-ruler-wait-fold",
+		Steps: []RitualStep{
+			{Name: "step1", Minister: "forge", Act: "Do step 1"},
+			{Name: "step2", Minister: "judge", Act: "Do step 2"},
+		},
+	}
+
+	const previousExecID = "ritual-recovering-ruler-wait"
+	const previousWait = 3 * time.Hour
+	if err := db.Create(&RitualExecution{
+		ID: previousExecID, RitualName: "test-ruler-wait-fold", EdictID: edict.ID,
+		Username: "testuser", Project: "testproject", CurrentStep: 1,
+		State:     RitualStateRecovering,
+		RulerWait: previousWait,
+		Data:      storage.JSON{"inputs": map[string]interface{}{"edict_id": edict.ID}},
+	}).Error; err != nil {
+		t.Fatalf("failed to create recovering execution: %v", err)
+	}
+	db.Create(&RitualStepState{ExecutionID: previousExecID, StepIndex: 0, Name: "step1", Status: "completed", Message: "ok"})
+	db.Create(&RitualStepState{ExecutionID: previousExecID, StepIndex: 1, Name: "step2", Status: "pending"})
+
+	registry := NewRitualRegistry()
+	if err := registry.Register(ritual); err != nil {
+		t.Fatalf("failed to register ritual: %v", err)
+	}
+	runner := NewRitualRunner(registry, nil, nil, db, nil, slog.Default(), repo.RepoInfo{})
+
+	exec, err := runner.Start(context.Background(), "test-ruler-wait-fold", edict.Key(), map[string]string{}, nil)
+	if err != nil {
+		t.Fatalf("failed to start ritual: %v", err)
+	}
+	if !exec.RecoveryMode {
+		t.Fatalf("expected recovery mode")
+	}
+	if exec.RulerWait < previousWait {
+		t.Fatalf("expected the predecessor's wait (%v) folded into the recovering execution, got %v", previousWait, exec.RulerWait)
+	}
+
+	// The fold must also be persisted: the recovered execution's own row
+	// carries the carried-forward total for the ruler_wait surface.
+	var reloaded RitualExecution
+	if err := db.First(&reloaded, "id = ?", exec.ID).Error; err != nil {
+		t.Fatalf("failed to reload recovering execution: %v", err)
+	}
+	if reloaded.RulerWait < previousWait {
+		t.Fatalf("expected persisted ruler_wait >= %v on the recovering row, got %v", previousWait, reloaded.RulerWait)
 	}
 }
 
