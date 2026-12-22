@@ -497,6 +497,86 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	assert.NotContains(t, act, "a chancellor finding",
 		"the Ruler's text is not a finding to address")
 
+	// --- kind: the altitude of the draft, never a ritual -------------------
+	strikeInstruction := "Write the complete draft intent for edict"
+	siegeWording := "Describe the castle"
+	draftsAt := func(kind string, includeKind bool, data storage.JSON, stepStates []RitualStepState) string {
+		d := storage.JSON{
+			"edict": map[string]interface{}{"intent": ""},
+		}
+		for k, v := range data {
+			d[k] = v
+		}
+		inputs := map[string]string{"edict_id": "42"}
+		if includeKind {
+			inputs["kind"] = kind
+		}
+		d["inputs"] = inputs
+		e := &RitualExecution{ID: "exec-kind", RitualName: "drafting", EdictID: 42, Data: d, stepStates: stepStates}
+		return runner.expandTemplate(drafting.Steps[0].Act, e)
+	}
+	// expandTemplate rebuilds step_results from the execution's completed steps,
+	// so a previous reviewing result is modelled as a step state, not as Data.
+	reviewed := []RitualStepState{
+		{Name: "drafting", Status: "completed"},
+		{Name: "reviewing", Status: "completed", Message: "found something"},
+	}
+
+	// Absent, strike, and an unknown value all render today's strike wording.
+	for _, tc := range []struct {
+		name        string
+		kind        string
+		includeKind bool
+	}{
+		{"absent kind", "", false},
+		{"kind=strike", "strike", true},
+		{"kind=bogus", "bogus", true},
+	} {
+		rendered := draftsAt(tc.kind, tc.includeKind, nil, nil)
+		assert.Contains(t, rendered, strikeInstruction, tc.name+" must render the strike instruction")
+		assert.Contains(t, rendered, "using replace_edict", tc.name+" must render the strike instruction")
+		assert.NotContains(t, rendered, siegeWording, tc.name+" must not render siege wording")
+		assert.NotContains(t, rendered, "{{", tc.name+" render must not be a raw template on error")
+	}
+	assert.Equal(t, draftsAt("", false, nil, nil), draftsAt("strike", true, nil, nil),
+		"absent kind and kind=strike must render identically")
+
+	// kind=siege renders the high-level wording only.
+	siege := draftsAt("siege", true, nil, nil)
+	assert.Contains(t, siege, siegeWording, "kind=siege must render the high-level wording")
+	assert.NotContains(t, siege, strikeInstruction, "kind=siege must not render the strike instruction")
+	assert.NotContains(t, siege, "{{", "kind=siege render must not be a raw template on error")
+
+	// Revision pass: both kinds replace the revision instruction text, keep findings and draft.
+	for _, kind := range []string{"strike", "siege"} {
+		rendered := draftsAt(kind, true, storage.JSON{
+			"edict": map[string]interface{}{"intent": "The current draft."},
+			"error": "a chancellor finding",
+		}, reviewed)
+		assert.Contains(t, rendered, "Revisions were requested", "kind="+kind+" revision pass must render")
+		assert.Contains(t, rendered, "a chancellor finding", "kind="+kind+" must hand over the findings")
+		assert.Contains(t, rendered, "The current draft.", "kind="+kind+" must hand over the current draft")
+		assert.NotContains(t, rendered, "{{", "kind="+kind+" render must not be a raw template on error")
+	}
+
+	// Populated, unrevised draft renders empty for every kind.
+	for _, kind := range []string{"strike", "siege", "bogus"} {
+		rendered := draftsAt(kind, true, storage.JSON{
+			"edict": map[string]interface{}{"intent": "A populated, unrevised draft."},
+		}, nil)
+		assert.Empty(t, strings.TrimSpace(rendered), "kind="+kind+" populated draft must render empty")
+	}
+
+	// Ruler-edit branch renders the Ruler's text verbatim for both kinds.
+	for _, kind := range []string{"strike", "siege"} {
+		rendered := draftsAt(kind, true, storage.JSON{
+			"edict":        map[string]interface{}{"intent": "The Ruler's own words."},
+			"ruler_edited": true,
+		}, nil)
+		assert.Contains(t, rendered, "The Ruler's own words.", "kind="+kind+" must show the Ruler's text")
+		assert.NotContains(t, rendered, "{{", "kind="+kind+" render must not be a raw template on error")
+	}
+
 	// One-shot: a successful drafting step clears the flag. This source check is
 	// a SUPPLEMENT, not the proof — the behaviour is asserted by
 	// TestRulerEditedFlagIsClearedBySuccessfulStep below, which runs a real step
@@ -509,6 +589,81 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	require.Contains(t, text, `delete(exec.Data, "ruler_edited")`,
 		"the Ruler-edit flag must be cleared exactly where a stale .error is cleared (supplement to the behavioural test)")
 	assert.Contains(t, text, `delete(exec.Data, "error")`)
+}
+
+// TestReviewingActSiegeCompletenessBar asserts the one-line review bar added
+// for a siege draft — completeness means the castle is stated, not the plan —
+// and that the rest of the reviewing act (bar, seals, loop back to drafting)
+// is untouched for strike, absent, and unknown kinds.
+func TestReviewingActSiegeCompletenessBar(t *testing.T) {
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	var drafting *RitualDef
+	var reviewing RitualStep
+	var found bool
+	for _, r := range builtins {
+		if r.Name != "drafting" {
+			continue
+		}
+		drafting = r
+		for _, s := range r.Steps {
+			if s.Name == "reviewing" {
+				reviewing, found = s, true
+			}
+		}
+	}
+	require.NotNil(t, drafting, "the drafting ritual must exist")
+	require.True(t, found, "the drafting ritual must have a reviewing step")
+
+	db := setupRitualTestDB(t)
+	runner := NewRitualRunner(NewRitualRegistry(), nil, nil, db, nil, slog.Default(), repo.RepoInfo{})
+	reviewAt := func(kind string, includeKind bool) string {
+		inputs := map[string]string{"edict_id": "42"}
+		if includeKind {
+			inputs["kind"] = kind
+		}
+		e := &RitualExecution{ID: "exec-review-kind", RitualName: "drafting", EdictID: 42, Data: storage.JSON{
+			"inputs": inputs,
+			"edict":  map[string]interface{}{"intent": "The draft."},
+		}}
+		return runner.expandTemplate(reviewing.Act, e)
+	}
+
+	siegeBar := "completeness means the castle is stated"
+	for _, tc := range []struct {
+		name        string
+		kind        string
+		includeKind bool
+	}{
+		{"absent kind", "", false},
+		{"kind=strike", "strike", true},
+		{"kind=bogus", "bogus", true},
+	} {
+		rendered := reviewAt(tc.kind, tc.includeKind)
+		assert.Contains(t, rendered, "Check for clarity, completeness, scope and alignment",
+			tc.name+" must keep the existing review bar")
+		assert.Contains(t, rendered, "Call record_precedent ONCE",
+			tc.name+" must keep the reviewing instructions")
+		assert.NotContains(t, rendered, siegeBar, tc.name+" must not render the siege review bar")
+		assert.NotContains(t, rendered, "{{", tc.name+" render must not be a raw template on error")
+	}
+
+	siege := reviewAt("siege", true)
+	assert.Contains(t, siege, siegeBar, "kind=siege must state that completeness means the castle, not the plan")
+	assert.Contains(t, siege, "Check for clarity, completeness, scope and alignment",
+		"kind=siege must keep the existing review bar alongside the siege line")
+	assert.Contains(t, siege, "Do NOT call replace_edict or new_edict",
+		"kind=siege must keep the rest of the reviewing instructions")
+	assert.Contains(t, siege, "The draft.", "kind=siege must still hand over the draft")
+	assert.NotContains(t, siege, "{{", "kind=siege render must not be a raw template on error")
+
+	// The seals and the loop back to drafting are the same for both kinds.
+	assert.Equal(t, "drafting", drafting.Steps[0].Name)
+	assert.Equal(t, "goto", reviewing.OnFailure)
+	assert.Equal(t, "drafting", reviewing.OnFailureTarget)
+	assert.Contains(t, reviewing.Then, "the precedent is approved")
+	assert.Contains(t, reviewing.Then, "record the chancellor's intent seal")
+	assert.Contains(t, reviewing.Then, "request ruler intent approval")
 }
 
 // TestRulerEditedFlagIsClearedBySuccessfulStep asserts the one-shot nature of

@@ -1423,6 +1423,19 @@ func TestLoadBuiltinRituals(t *testing.T) {
 
 	// Verify swift-strike uses ritual-level background given
 	for _, r := range rituals {
+		if r.Name == "drafting" {
+			kind, ok := r.Inputs["kind"]
+			if !ok {
+				t.Errorf("drafting: expected a kind input, got %v", r.Inputs)
+				continue
+			}
+			if kind.Required {
+				t.Errorf("drafting kind: expected optional (required: false), got required: true")
+			}
+			if kind.Default != "strike" {
+				t.Errorf("drafting kind: expected default 'strike', got %q", kind.Default)
+			}
+		}
 		if r.Name == "swift-strike" {
 			if len(r.Steps) < 2 {
 				t.Errorf("swift-strike: expected at least 2 steps, got %d", len(r.Steps))
