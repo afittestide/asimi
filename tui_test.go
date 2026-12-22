@@ -8989,6 +8989,105 @@ func TestMaybeScheduleRenderTick_NilChat(t *testing.T) {
 	assert.False(t, model.renderTickPending, "renderTickPending should remain false")
 }
 
+// TestRenderTickInterval_PacedByMeasuredFlushCost covers edict 1189's cadence
+// remedy: a tick must never re-arm faster than a flush can be served. The
+// configured interval stays the floor, and a flush that takes longer than the
+// floor pushes the next tick out past it.
+func TestRenderTickInterval_PacedByMeasuredFlushCost(t *testing.T) {
+	const floor = 100 * time.Millisecond
+
+	assert.Equal(t, floor, renderTickInterval(floor, 0),
+		"with no measured flush cost the configured floor stands")
+	assert.Equal(t, floor, renderTickInterval(floor, 20*time.Millisecond),
+		"a flush cheaper than the floor must not stretch the cadence")
+	assert.Equal(t, 234*time.Millisecond, renderTickInterval(floor, 117*time.Millisecond),
+		"a 117 ms flush (the live median) must pace the next tick past its own cost, not re-arm at 100 ms")
+	assert.Equal(t, 600*time.Millisecond, renderTickInterval(floor, 300*time.Millisecond),
+		"a 300 ms flush (the live max) must not re-arm at the floor either")
+}
+
+// TestRenderTickInterval_NeverFasterThanFlush proves the invariant the pacing
+// exists for: whatever the floor, the next tick is never scheduled before the
+// last flush finished.
+func TestRenderTickInterval_NeverFasterThanFlush(t *testing.T) {
+	for _, floor := range []time.Duration{time.Millisecond, 100 * time.Millisecond, time.Second} {
+		for _, cost := range []time.Duration{0, time.Millisecond, 37 * time.Millisecond, 117 * time.Millisecond, 308 * time.Millisecond} {
+			got := renderTickInterval(floor, cost)
+			require.GreaterOrEqual(t, got, floor, "the configured interval is the floor")
+			if cost > 0 {
+				require.GreaterOrEqual(t, got, cost,
+					"a tick must never re-arm faster than the flush it follows (floor=%v cost=%v)", floor, cost)
+			}
+		}
+	}
+}
+
+// TestMaybeScheduleRenderTick_PacesByRecordedFlushCost proves the wiring, not
+// just the helper: maybeScheduleRenderTick must schedule with the paced
+// interval, so a recorded flush cost dominates the configured floor.
+func TestMaybeScheduleRenderTick_PacesByRecordedFlushCost(t *testing.T) {
+	model := newTestModel(t)
+	model.config.UI.TickInterval = time.Millisecond
+	model.lastFlushCost = 60 * time.Millisecond
+	chat := model.tabs.Content().Chat
+	chat.contentDirty = true
+	model.renderTickPending = false
+
+	cmd := model.maybeScheduleRenderTick(chat)
+	require.NotNil(t, cmd, "dirty chat without pending tick must schedule a render tick")
+
+	start := time.Now()
+	cmdMsg := cmd()
+	assert.IsType(t, chatRenderTickMsg{}, cmdMsg)
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("scheduled tick fired after %v: the recorded 60 ms flush cost must pace the next tick, not the 1 ms floor", elapsed)
+	}
+}
+
+// TestChatRenderTickMsg_FlushCostPacesNextTick is the end-to-end cadence
+// invariant: the cost measured by the tick handler is what the next scheduled
+// tick waits off — a tick never re-arms faster than the flush it follows.
+func TestChatRenderTickMsg_FlushCostPacesNextTick(t *testing.T) {
+	model := newTestModel(t)
+	model.config.UI.TickInterval = time.Millisecond
+	model.renderTickPending = true
+	// A transcript-shaped chat whose flush measurably costs more than the 1 ms
+	// floor, so the pacing bound is the measured cost and not the floor.
+	chat := model.tabs.Content().Chat
+	*chat = *buildLiveShapedChat(120)
+	chat.contentDirty = true
+
+	newModel, _ := model.Update(chatRenderTickMsg{})
+	m := newModel.(TUIModel)
+	require.Greater(t, m.lastFlushCost, time.Millisecond,
+		"the tick handler must record a measured flush cost above the 1 ms floor")
+
+	m.renderTickPending = false
+	chat.contentDirty = true
+	cmd := m.maybeScheduleRenderTick(chat)
+	require.NotNil(t, cmd, "dirty chat after a flush must schedule the next tick")
+
+	start := time.Now()
+	cmd()
+	elapsed := time.Since(start)
+	assert.GreaterOrEqual(t, elapsed, m.lastFlushCost,
+		"the next tick (%v) re-armed faster than the flush (%v) that preceded it", elapsed, m.lastFlushCost)
+}
+
+// TestChatRenderTickMsg_RecordsFlushCost asserts the tick handler records the
+// measured flush cost that paces the next tick.
+func TestChatRenderTickMsg_RecordsFlushCost(t *testing.T) {
+	model := newTestModel(t)
+	model.renderTickPending = true
+	model.lastFlushCost = 0
+
+	newModel, _ := model.Update(chatRenderTickMsg{})
+	m := newModel.(TUIModel)
+	assert.False(t, m.renderTickPending, "the tick handler must clear renderTickPending")
+	assert.Greater(t, m.lastFlushCost, time.Duration(0),
+		"the tick handler must record the measured flush cost for the next tick's pacing")
+}
+
 func TestToolCallScheduledMsg_DebouncedRenderScheduling(t *testing.T) {
 	model := newTestModel(t)
 
