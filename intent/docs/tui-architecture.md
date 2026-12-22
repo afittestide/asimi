@@ -348,6 +348,7 @@ type (
     acceptCompletionMsg   struct{}                   // Accept selected completion
     navigateHistoryMsg    struct{ direction int }    // Navigate history
     yesNoResponseMsg      struct{ answer bool }     // true for yes, false for no
+    AnsweredMsg           struct{ RequestID string; Answers []string } // a gate's deliberate answer, identified by request
     inputResponseMsg      struct{ text string }     // Response from free text input
     apiKeyPromptMsg       struct{ provider string } // Request API key input
     apiKeySavedMsg        struct{ provider string } // API key saved to keyring
