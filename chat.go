@@ -1068,8 +1068,9 @@ func (c *ChatComponent) OwnerMinisterFor(lingID string) string {
 // (its own fields, the live width, the theme, the ling ordinal, the neighbour's
 // indent) and reused until one of them changes. The per-message render —
 // sanitize, glamour, wordwrap, lipgloss, table layout, indent — therefore runs
-// only for messages whose inputs changed; the whole-transcript JoinVertical +
-// SetContent stays, since assembling the viewport is inherently whole-session.
+// only for messages whose inputs changed; when every message reused its cached
+// form the full joined content is byte-identical, and the expensive
+// JoinVertical + SetContent (viewport's O(n) longest-line scan) is skipped.
 func (c *ChatComponent) UpdateContent() {
 	c.contentDirty = false
 	// Ordinal assignment must not depend on cache state: hand out every
@@ -1081,6 +1082,10 @@ func (c *ChatComponent) UpdateContent() {
 
 	cache := make([]cachedRender, len(c.Messages))
 	messageViews := make([]string, 0, len(c.Messages))
+	// Track whether every message was a full cache hit. When all messages
+	// reuse their previous rendered form, the joined content is byte-identical
+	// to the last call and we can skip the expensive JoinVertical + SetContent.
+	allCached := len(c.renderCache) == len(c.Messages)
 	for msgIdx, msg := range c.Messages {
 		// The indent pass decides isLastAtIndent from the NEXT message's
 		// Indent, so the neighbour's indent is part of this message's view
@@ -1104,6 +1109,7 @@ func (c *ChatComponent) UpdateContent() {
 			// Nothing this message's view depends on changed: reuse it.
 			body, rendered = entry.body, entry.rendered
 		default:
+			allCached = false
 			if entry.bodyKey == bodyKey {
 				// Only the indent inputs changed; skip the expensive render.
 				body = entry.body
@@ -1127,6 +1133,13 @@ func (c *ChatComponent) UpdateContent() {
 		messageViews = append(messageViews, rendered)
 	}
 	c.renderCache = cache
+
+	// When every message reused its cached form, the full joined content is
+	// identical to the last call — skip the expensive JoinVertical and the
+	// viewport's O(n) longest-line scan.
+	if allCached {
+		return
+	}
 
 	content := lipgloss.JoinVertical(lipgloss.Left, messageViews...)
 	c.Viewport.SetContent(content)
