@@ -55,7 +55,7 @@ func RelPath(edictID uint) string {
 //
 // ignoreGlobs is the allowlist of gitignore-style globs whose ignored files are
 // carried into the worktree; nil or empty copies nothing.
-func Ensure(ctx context.Context, r runners.Runner, root string, edictID uint, ignoreGlobs []string) (abs, rel, branch string, created bool, err error) {
+func Ensure(ctx context.Context, r runners.Runner, channelID, root string, edictID uint, ignoreGlobs []string) (abs, rel, branch string, created bool, err error) {
 	if root == "" {
 		return "", "", "", false, fmt.Errorf("worktree: empty project root")
 	}
@@ -77,19 +77,19 @@ func Ensure(ctx context.Context, r runners.Runner, root string, edictID uint, ig
 	}
 
 	addCmd := fmt.Sprintf("git worktree add -B %s %s", shellescape.Quote(branch), shellescape.Quote(abs))
-	if _, err := run(ctx, r, addCmd, "create secluded worktree for edict"); err != nil {
+	if _, err := run(ctx, r, channelID, addCmd, "create secluded worktree for edict"); err != nil {
 		return "", "", "", false, err
 	}
 
 	// Past this point the worktree directory exists: every failure must
 	// discard it so the reuse guard cannot accept a half-built tree.
 	installCmd := fmt.Sprintf("cd %s && just install", shellescape.Quote(abs))
-	if _, err := run(ctx, r, installCmd, "install dependencies in worktree"); err != nil {
-		return "", "", "", false, failEnsure(ctx, r, root, abs, branch, err)
+	if _, err := run(ctx, r, channelID, installCmd, "install dependencies in worktree"); err != nil {
+		return "", "", "", false, failEnsure(ctx, r, channelID, root, abs, branch, err)
 	}
 
-	if err := CopyIgnored(ctx, r, root, abs, ignoreGlobs); err != nil {
-		return "", "", "", false, failEnsure(ctx, r, root, abs, branch, err)
+	if err := CopyIgnored(ctx, r, channelID, root, abs, ignoreGlobs); err != nil {
+		return "", "", "", false, failEnsure(ctx, r, channelID, root, abs, branch, err)
 	}
 
 	return abs, rel, branch, true, nil
@@ -98,8 +98,8 @@ func Ensure(ctx context.Context, r runners.Runner, root string, edictID uint, ig
 // failEnsure discards a worktree that failed to finish preparing and returns
 // err, annotated when the discard itself fails so the operator knows the
 // directory may still be present (never silently poisoned).
-func failEnsure(ctx context.Context, r runners.Runner, root, abs, branch string, cause error) error {
-	if discardErr := discardPartialWorktree(ctx, r, root, abs, branch); discardErr != nil {
+func failEnsure(ctx context.Context, r runners.Runner, channelID, root, abs, branch string, cause error) error {
+	if discardErr := discardPartialWorktree(ctx, r, channelID, root, abs, branch); discardErr != nil {
 		return fmt.Errorf("%w (discard partial worktree: %v)", cause, discardErr)
 	}
 	return cause
@@ -110,19 +110,19 @@ func failEnsure(ctx context.Context, r runners.Runner, root, abs, branch string,
 // (e.g. partially installed dependencies) and the sandbox forbids --force, so
 // when the clean removal fails the directory is dropped directly and its
 // metadata pruned — the point is that no reusable directory survives.
-func discardPartialWorktree(ctx context.Context, r runners.Runner, root, abs, branch string) error {
+func discardPartialWorktree(ctx context.Context, r runners.Runner, channelID, root, abs, branch string) error {
 	removeCmd := fmt.Sprintf("git -C %s worktree remove %s", shellescape.Quote(root), shellescape.Quote(abs))
-	if _, err := run(ctx, r, removeCmd, "discard partial worktree"); err != nil {
+	if _, err := run(ctx, r, channelID, removeCmd, "discard partial worktree"); err != nil {
 		if rmErr := os.RemoveAll(abs); rmErr != nil {
 			return fmt.Errorf("git worktree remove: %v; remove dir: %w", err, rmErr)
 		}
 	}
 	pruneCmd := fmt.Sprintf("git -C %s worktree prune", shellescape.Quote(root))
-	if _, err := run(ctx, r, pruneCmd, "prune partial worktree metadata"); err != nil {
+	if _, err := run(ctx, r, channelID, pruneCmd, "prune partial worktree metadata"); err != nil {
 		return err
 	}
 	branchCmd := fmt.Sprintf("git -C %s update-ref -d refs/heads/%s", shellescape.Quote(root), shellescape.Quote(branch))
-	if _, err := run(ctx, r, branchCmd, "delete partial worktree branch"); err != nil {
+	if _, err := run(ctx, r, channelID, branchCmd, "delete partial worktree branch"); err != nil {
 		return err
 	}
 	return nil
@@ -140,7 +140,7 @@ func discardPartialWorktree(ctx context.Context, r runners.Runner, root, abs, br
 // loop skips an individual unreadable (or vanished) entry and still exits zero,
 // and each skipped entry is surfaced as a slog.Warn naming its path. A single
 // bad ignored file must not sink a ritual.
-func CopyIgnored(ctx context.Context, r runners.Runner, root, abs string, globs []string) error {
+func CopyIgnored(ctx context.Context, r runners.Runner, channelID, root, abs string, globs []string) error {
 	if r == nil {
 		return fmt.Errorf("worktree: no runner configured")
 	}
@@ -170,7 +170,7 @@ func CopyIgnored(ctx context.Context, r runners.Runner, root, abs string, globs 
 			"fi; "+
 			"done",
 		shellescape.Quote(root), strings.Join(quoted, " "), shellescape.Quote(abs))
-	out, err := run(ctx, r, cmd, "copy gitignored files into worktree")
+	out, err := run(ctx, r, channelID, cmd, "copy gitignored files into worktree")
 	if err != nil {
 		return err
 	}
@@ -232,7 +232,7 @@ func LooseObjectCorruptMessage(msg string) bool {
 // common case and is treated as success (abort has nothing to undo), so the
 // caller never needs to probe the git dir. A real abort failure is returned: the
 // retry must not proceed on stale in-progress rebase state.
-func AbortRebase(ctx context.Context, r runners.Runner, abs string) error {
+func AbortRebase(ctx context.Context, r runners.Runner, channelID, abs string) error {
 	if r == nil {
 		return fmt.Errorf("worktree: no runner configured")
 	}
@@ -244,6 +244,7 @@ func AbortRebase(ctx context.Context, r runners.Runner, abs string) error {
 	out, err := r.Run(ctx, runners.Input{
 		Command:        abortCmd,
 		Description:    description,
+		ChannelID:      channelID,
 		BypassApproval: true,
 	})
 	if err != nil {
@@ -288,7 +289,7 @@ func NoRebaseInProgress(msg string) bool {
 // and the edict ascends with its worktree retired.
 //
 // The caller owns the commit message shape (AGENTS.md: feat:/bug:/chore: … e<N>).
-func SquashMergeToDefault(ctx context.Context, r runners.Runner, root, abs, branch, summary string) error {
+func SquashMergeToDefault(ctx context.Context, r runners.Runner, channelID, root, abs, branch, summary string) error {
 	if r == nil {
 		return fmt.Errorf("worktree: no runner configured")
 	}
@@ -296,15 +297,15 @@ func SquashMergeToDefault(ctx context.Context, r runners.Runner, root, abs, bran
 		return fmt.Errorf("worktree: missing root, path or branch")
 	}
 
-	defaultBranch := DefaultBranch(ctx, r, root)
+	defaultBranch := DefaultBranch(ctx, r, channelID, root)
 
 	rebaseCmd := fmt.Sprintf("git -C %s %s rebase %s", shellescape.Quote(abs), fsyncLooseObjects, shellescape.Quote(defaultBranch))
-	if _, err := run(ctx, r, rebaseCmd, "rebase edict worktree onto default branch"); err != nil {
+	if _, err := run(ctx, r, channelID, rebaseCmd, "rebase edict worktree onto default branch"); err != nil {
 		return fmt.Errorf("rebase onto %s failed (worktree left intact): %w", defaultBranch, err)
 	}
 
 	mergeCmd := fmt.Sprintf("git -C %s %s merge --squash %s", shellescape.Quote(root), fsyncLooseObjects, shellescape.Quote(branch))
-	if _, err := run(ctx, r, mergeCmd, "squash-merge edict worktree"); err != nil {
+	if _, err := run(ctx, r, channelID, mergeCmd, "squash-merge edict worktree"); err != nil {
 		return fmt.Errorf("squash-merge failed: %w", err)
 	}
 
@@ -313,7 +314,7 @@ func SquashMergeToDefault(ctx context.Context, r runners.Runner, root, abs, bran
 	// fails with "no changes added to commit" and the seal would report a false
 	// failure; an empty index means the work is already landed.
 	stagedCmd := fmt.Sprintf("git -C %s diff --cached --name-only", shellescape.Quote(root))
-	staged, err := run(ctx, r, stagedCmd, "check squash-merge staged changes")
+	staged, err := run(ctx, r, channelID, stagedCmd, "check squash-merge staged changes")
 	if err != nil {
 		return fmt.Errorf("inspect staged changes: %w", err)
 	}
@@ -326,7 +327,7 @@ func SquashMergeToDefault(ctx context.Context, r runners.Runner, root, abs, bran
 		msg = "chore: merge edict worktree"
 	}
 	commitCmd := fmt.Sprintf("git -C %s %s commit -m %s", shellescape.Quote(root), fsyncLooseObjects, shellescape.Quote(msg))
-	if _, err := run(ctx, r, commitCmd, "commit squashed edict worktree"); err != nil {
+	if _, err := run(ctx, r, channelID, commitCmd, "commit squashed edict worktree"); err != nil {
 		return fmt.Errorf("squash commit failed: %w", err)
 	}
 
@@ -341,20 +342,20 @@ func SquashMergeToDefault(ctx context.Context, r runners.Runner, root, abs, bran
 // worktree (the forge commits its work before the ruler's seal) and the branch
 // is deleted via the update-ref plumbing instead. Removal failures are
 // surfaced to the caller, which leaves the worktree intact for inspection.
-func Remove(ctx context.Context, r runners.Runner, root, abs, branch string) error {
+func Remove(ctx context.Context, r runners.Runner, channelID, root, abs, branch string) error {
 	if r == nil {
 		return fmt.Errorf("worktree: no runner configured")
 	}
 	removeCmd := fmt.Sprintf("git -C %s %s worktree remove %s", shellescape.Quote(root), fsyncLooseObjects, shellescape.Quote(abs))
-	if _, err := run(ctx, r, removeCmd, "remove sealed worktree"); err != nil {
+	if _, err := run(ctx, r, channelID, removeCmd, "remove sealed worktree"); err != nil {
 		return err
 	}
 	pruneCmd := fmt.Sprintf("git -C %s %s worktree prune", shellescape.Quote(root), fsyncLooseObjects)
-	if _, err := run(ctx, r, pruneCmd, "prune worktree metadata"); err != nil {
+	if _, err := run(ctx, r, channelID, pruneCmd, "prune worktree metadata"); err != nil {
 		return err
 	}
 	branchCmd := fmt.Sprintf("git -C %s %s update-ref -d refs/heads/%s", shellescape.Quote(root), fsyncLooseObjects, shellescape.Quote(branch))
-	if _, err := run(ctx, r, branchCmd, "delete sealed worktree branch"); err != nil {
+	if _, err := run(ctx, r, channelID, branchCmd, "delete sealed worktree branch"); err != nil {
 		return err
 	}
 	return nil
@@ -372,25 +373,25 @@ func Remove(ctx context.Context, r runners.Runner, root, abs, branch string) err
 // local branch b, else the remote-tracking ref origin/b. Returning the bare b
 // when only origin/b exists makes git rebase/merge fail with "invalid upstream
 // 'b'" (see edict 955).
-func DefaultBranch(ctx context.Context, r runners.Runner, root string) string {
+func DefaultBranch(ctx context.Context, r runners.Runner, channelID, root string) string {
 	if r == nil || root == "" {
 		return "main"
 	}
 	head := fmt.Sprintf("git -C %s rev-parse --abbrev-ref HEAD", shellescape.Quote(root))
-	if out, err := run(ctx, r, head, "resolve default branch"); err == nil {
+	if out, err := run(ctx, r, channelID, head, "resolve default branch"); err == nil {
 		// "HEAD" means detached — no checked-out branch to merge into.
 		if b := strings.TrimSpace(out.Output); b != "" && b != "HEAD" {
 			return b
 		}
 	}
 	symRef := fmt.Sprintf("git -C %s symbolic-ref --short refs/remotes/origin/HEAD", shellescape.Quote(root))
-	if out, err := run(ctx, r, symRef, "resolve default branch"); err == nil {
+	if out, err := run(ctx, r, channelID, symRef, "resolve default branch"); err == nil {
 		if b := strings.TrimSpace(out.Output); b != "" {
 			b = strings.TrimPrefix(b, "origin/")
-			if RefExists(ctx, r, root, "refs/heads/"+b) {
+			if RefExists(ctx, r, channelID, root, "refs/heads/"+b) {
 				return b
 			}
-			if RefExists(ctx, r, root, "refs/remotes/origin/"+b) {
+			if RefExists(ctx, r, channelID, root, "refs/remotes/origin/"+b) {
 				return "origin/" + b
 			}
 		}
@@ -400,9 +401,9 @@ func DefaultBranch(ctx context.Context, r runners.Runner, root string) string {
 
 // RefExists reports whether ref resolves in root. It is exported so the
 // merge-worktree guard can fail fast on a missing edict branch.
-func RefExists(ctx context.Context, r runners.Runner, root, ref string) bool {
+func RefExists(ctx context.Context, r runners.Runner, channelID, root, ref string) bool {
 	cmd := fmt.Sprintf("git -C %s rev-parse --verify --quiet %s", shellescape.Quote(root), shellescape.Quote(ref))
-	out, err := run(ctx, r, cmd, "check ref "+ref)
+	out, err := run(ctx, r, channelID, cmd, "check ref "+ref)
 	if err != nil {
 		return false
 	}
@@ -412,10 +413,11 @@ func RefExists(ctx context.Context, r runners.Runner, root, ref string) bool {
 // run executes a command with approval bypassed and treats a non-zero exit
 // code as an error. Runners report command failures through ExitCode rather
 // than the returned error, so both must be checked.
-func run(ctx context.Context, r runners.Runner, command, description string) (runners.Output, error) {
+func run(ctx context.Context, r runners.Runner, channelID, command, description string) (runners.Output, error) {
 	out, err := r.Run(ctx, runners.Input{
 		Command:        command,
 		Description:    description,
+		ChannelID:      channelID,
 		BypassApproval: true,
 	})
 	if err != nil {

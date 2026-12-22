@@ -2407,6 +2407,131 @@ func awaitRitualQuiescence(t *testing.T, rg *RitualGuard, edictID uint) {
 	}, 3*time.Second, 10*time.Millisecond, "ritual of edict %d must unwind before the test returns", edictID)
 }
 
+// TestWaitRitualQuiescence_JoinsTheGoroutine pins the production join the
+// headless run uses (edict 1177) to the thing it claims to measure: it must
+// not return while a ritual goroutine is still unwinding — even one parked
+// after it delivered its terminal notification, as a test gate parks it — and
+// it must return once that goroutine exits. Without this, WaitRitualQuiescence
+// could be gutted to a no-op and the headless guard would still see the live
+// count drop to zero the moment the goroutine exits on its own.
+func TestWaitRitualQuiescence_JoinsTheGoroutine(t *testing.T) {
+	db := setupEventTestDB(t)
+	registry := NewRitualRegistry()
+	require.NoError(t, registry.Register(&RitualDef{
+		Name:  "quiesce-test",
+		Steps: []RitualStep{{Name: "echo", Out: "done"}},
+	}))
+
+	rg := &RitualGuard{
+		MinisterBase:   NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil),
+		ritualRegistry: registry,
+		ritualRunner: NewRitualRunner(
+			registry,
+			func(id string) Minister { return nil },
+			nil,
+			db, &mockCallCountRunner{}, slog.Default(), repo.RepoInfo{},
+		),
+		streamingCtx: func(string) context.Context { return context.Background() },
+	}
+
+	release := make(chan struct{})
+	var reached, exited sync.Once
+	reachedCh := make(chan struct{})
+	exitedCh := make(chan struct{})
+	SetRitualQuiescenceTestHooks(func() {
+		reached.Do(func() { close(reachedCh) })
+		<-release
+		exited.Do(func() { close(exitedCh) })
+	}, nil)
+	defer SetRitualQuiescenceTestHooks(nil, nil)
+
+	key := storage.EdictKey{ID: 612, Username: "testuser", Project: "testproject"}
+	rg.startRitual("quiesce-test", key, nil)
+	<-reachedCh
+
+	joined := make(chan error, 1)
+	go func() { joined <- rg.WaitRitualQuiescence(context.Background()) }()
+
+	select {
+	case err := <-joined:
+		t.Fatalf("WaitRitualQuiescence returned (err=%v) while the ritual goroutine was still unwinding", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case err := <-joined:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitRitualQuiescence did not return after the ritual goroutine exited")
+	}
+	select {
+	case <-exitedCh:
+	default:
+		t.Fatal("WaitRitualQuiescence returned before the ritual goroutine marked its exit")
+	}
+}
+
+// TestWaitRitualQuiescence_ReturnsImmediatelyWithNoRituals pins the trivial
+// case the headless run hits on most tests: no ritual goroutine was started,
+// so the join must not block.
+func TestWaitRitualQuiescence_ReturnsImmediatelyWithNoRituals(t *testing.T) {
+	db := setupEventTestDB(t)
+	rg := &RitualGuard{MinisterBase: NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil)}
+
+	done := make(chan error, 1)
+	go func() { done <- rg.WaitRitualQuiescence(context.Background()) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("WaitRitualQuiescence blocked with no ritual goroutine started")
+	}
+}
+
+// TestWaitRitualQuiescence_JoinsRunnerSpawnedGoroutines pins the second half
+// of the join: goroutines the ritual runner spawns itself (report_failure) are
+// tracked on RitualRunner.spawnedWG, and WaitRitualQuiescence must not return
+// while one of them is live. Without this, waitRunnerGoroutines could be
+// gutted to a no-op and the headless run would return with a report_failure
+// goroutine still writing into the HOME it is about to hand back (e1177).
+func TestWaitRitualQuiescence_JoinsRunnerSpawnedGoroutines(t *testing.T) {
+	db := setupEventTestDB(t)
+	registry := NewRitualRegistry()
+	rg := &RitualGuard{
+		MinisterBase:   NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil),
+		ritualRegistry: registry,
+		ritualRunner: NewRitualRunner(
+			registry,
+			func(id string) Minister { return nil },
+			nil,
+			db, &mockCallCountRunner{}, slog.Default(), repo.RepoInfo{},
+		),
+		streamingCtx: func(string) context.Context { return context.Background() },
+	}
+
+	rg.ritualRunner.spawnedWG.Add(1)
+
+	done := make(chan error, 1)
+	go func() { done <- rg.WaitRitualQuiescence(context.Background()) }()
+
+	select {
+	case err := <-done:
+		t.Fatalf("WaitRitualQuiescence returned (err=%v) while a runner-spawned goroutine was still live", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	rg.ritualRunner.spawnedWG.Done()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitRitualQuiescence did not return after the runner-spawned goroutine finished")
+	}
+}
+
 // TestAwaitRitualQuiescence_HoldsForTheLock pins the barrier to the thing it
 // claims to measure: it must not return while the edict's ritual lock is held,
 // and must return once that lock is released. Without this test the helper can

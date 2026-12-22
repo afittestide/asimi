@@ -11,6 +11,7 @@ import (
 	"github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/ministers"
 	"github.com/afittestide/asimi/internal/repo"
+	"github.com/afittestide/asimi/internal/types"
 	"github.com/afittestide/asimi/internal/worktree"
 	"github.com/afittestide/asimi/storage"
 	tea "github.com/charmbracelet/bubbletea"
@@ -728,6 +729,34 @@ func TestSaveProjectNameAndInit(t *testing.T) {
 	assert.Nil(t, cmd)
 }
 
+// TestSwitchResolveCarriesNoChannel pins e1175's ruling for the Ruler's
+// `:switch`: the only caller of worktree.Resolve is this command, whose output
+// belongs on the ACTIVE tab. It must therefore pass the empty channel (the
+// genuinely-unaddressed case that keeps the active-tab fallback, e1167's
+// standing rule) — never an invented channel. A channel here would strand the
+// Ruler's own command output.
+func TestSwitchResolveCarriesNoChannel(t *testing.T) {
+	src, err := os.ReadFile("commands.go")
+	require.NoError(t, err)
+	text := string(src)
+
+	// Pin the whole resolveSwitchTarget line: the call and its arguments are
+	// one statement, so matching the line leaves no room to drift.
+	var line string
+	for _, l := range strings.Split(text, "\n") {
+		if strings.Contains(l, "worktree.Resolve(") {
+			require.Empty(t, line, "more than one worktree.Resolve call in commands.go; review the ruling")
+			line = l
+		}
+	}
+	require.NotEmpty(t, line, "resolveSwitchTarget's worktree.Resolve call is gone; re-check the ruling")
+
+	got := strings.Join(strings.Fields(line), "")
+	want := strings.Join(strings.Fields(`return worktree.Resolve(ctx, runners.NewHostRunner(0, root), "", root, target)`), "")
+	assert.Equal(t, want, got,
+		":switch must resolve with the empty channel so its output stays on the active tab")
+}
+
 // testModelForSwitch builds a model whose repoInfo points at a temp project
 // root with a fake court recording SetContext/EnsureEdictWorktree calls.
 func testModelForSwitch(t *testing.T) (*TUIModel, *mockCourtClient, string) {
@@ -907,4 +936,74 @@ func TestAddMinisterTab_ToastReportsFinalLabel(t *testing.T) {
 	toasts = model.commandLine.ActiveToasts()
 	require.Len(t, toasts, 2)
 	assert.Equal(t, "Opened Secretary 3 tab", toasts[1].Message)
+}
+
+// TestHandleSwitchCommand_NoRepoInfo refuses loudly when the model has no repo
+// context: `:switch` must not nil-deref.
+func TestHandleSwitchCommand_NoRepoInfo(t *testing.T) {
+	model, mock, _ := testModelForSwitch(t)
+	model.repoInfo = nil
+
+	require.Nil(t, handleSwitchCommand(model, []string{"main"}))
+
+	toasts := model.commandLine.ActiveToasts()
+	require.Len(t, toasts, 1)
+	assert.Contains(t, toasts[0].Message, "No repository information")
+	assert.Equal(t, "error", toasts[0].Type)
+	assert.Empty(t, mock.setContextCalls)
+}
+
+// TestHandleSwitchCommand_ResolveErrorSurfacesToast reports a resolution failure
+// as a toast and leaves repoInfo untouched.
+func TestHandleSwitchCommand_ResolveErrorSurfacesToast(t *testing.T) {
+	model, mock, _ := testModelForSwitch(t)
+	prev := resolveSwitchTarget
+	resolveSwitchTarget = func(context.Context, string, string) (worktree.ResolvedTarget, error) {
+		return worktree.ResolvedTarget{}, fmt.Errorf("no such branch")
+	}
+	t.Cleanup(func() { resolveSwitchTarget = prev })
+
+	require.Nil(t, handleSwitchCommand(model, []string{"bogus"}))
+
+	toasts := model.commandLine.ActiveToasts()
+	require.Len(t, toasts, 1)
+	assert.Contains(t, toasts[0].Message, "Cannot switch to bogus")
+	assert.Contains(t, toasts[0].Message, "no such branch")
+	assert.Equal(t, "main", model.repoInfo.Branch, "repoInfo must be untouched on resolve failure")
+	assert.Empty(t, mock.setContextCalls)
+}
+
+// TestHandleSwitchCommand_EnsureFailureSurfacesToast: when the worktree cannot
+// be created, the switch aborts before touching repoInfo.
+func TestHandleSwitchCommand_EnsureFailureSurfacesToast(t *testing.T) {
+	model, mock, _ := testModelForSwitch(t)
+	mock.ensureWorktreeFn = func(uint) (string, error) { return "", fmt.Errorf("git worktree add failed") }
+
+	require.Nil(t, handleSwitchCommand(model, []string{"e999"}))
+
+	require.Equal(t, []uint{999}, mock.ensuredWorktreeIDs)
+	toasts := model.commandLine.ActiveToasts()
+	require.Len(t, toasts, 1)
+	assert.Contains(t, toasts[0].Message, "Failed to create worktree for edict 999")
+	assert.Equal(t, "main", model.repoInfo.Branch, "repoInfo must be untouched when Ensure fails")
+	assert.Empty(t, mock.setContextCalls)
+}
+
+// TestHandleSwitchCommand_SetContextFailureYieldsErrorToast: a failure to
+// re-target the court over the wire must surface as an error toast, not a
+// silent success.
+func TestHandleSwitchCommand_SetContextFailureYieldsErrorToast(t *testing.T) {
+	model, _, _ := testModelForSwitch(t)
+	model.court.(*mockCourtClient).setContextFn = func(types.SetContextParams) error {
+		return fmt.Errorf("daemon unreachable")
+	}
+
+	cmd := handleSwitchCommand(model, []string{"main"})
+	require.NotNil(t, cmd)
+
+	msg := cmd()
+	toast, ok := msg.(toastMsg)
+	require.True(t, ok, "SetContext failure must yield a toastMsg, got %T", msg)
+	assert.Contains(t, toast.message, "Switch failed")
+	assert.Equal(t, "error", toast.msgType)
 }

@@ -17,20 +17,38 @@ import (
 )
 
 // recordingRunner records every command it is asked to run and returns canned
-// output for commands matching a key substring.
+// output for commands matching a key substring. inputs holds the full
+// runners.Input issued, so tests can assert on fields (ChannelID) that are
+// not part of the command text.
 type recordingRunner struct {
 	commands []string
+	inputs   []runners.Input
 	outputs  map[string]runners.Output
+	// failOn, when set, makes any command containing it fail with exit 1.
+	failOn string
 }
 
 func (m *recordingRunner) Run(_ context.Context, input runners.Input) (runners.Output, error) {
 	m.commands = append(m.commands, input.Command)
+	m.inputs = append(m.inputs, input)
+	if m.failOn != "" && strings.Contains(input.Command, m.failOn) {
+		return runners.Output{Output: "boom", ExitCode: "1"}, nil
+	}
 	for sub, out := range m.outputs {
 		if strings.Contains(input.Command, sub) {
 			return out, nil
 		}
 	}
 	return runners.Output{ExitCode: "0"}, nil
+}
+
+// channels returns the ChannelID of every input issued, in order.
+func (m *recordingRunner) channels() []string {
+	out := make([]string, 0, len(m.inputs))
+	for _, in := range m.inputs {
+		out = append(out, in.ChannelID)
+	}
+	return out
 }
 
 func (m *recordingRunner) Restart(context.Context) error        { return nil }
@@ -54,7 +72,7 @@ func TestEnsure_CreatesWorktreeUnderProjectRoot(t *testing.T) {
 	root := t.TempDir()
 	mock := &recordingRunner{}
 
-	abs, rel, branch, created, err := Ensure(context.Background(), mock, root, 42, []string{".env"})
+	abs, rel, branch, created, err := Ensure(context.Background(), mock, "", root, 42, []string{".env"})
 	if err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
@@ -94,7 +112,7 @@ func TestEnsure_IdempotentReuse(t *testing.T) {
 	}
 
 	mock := &recordingRunner{}
-	gotAbs, _, _, created, err := Ensure(context.Background(), mock, root, 7, nil)
+	gotAbs, _, _, created, err := Ensure(context.Background(), mock, "", root, 7, nil)
 	if err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
@@ -110,7 +128,7 @@ func TestEnsure_IdempotentReuse(t *testing.T) {
 }
 
 func TestEnsure_EmptyRoot(t *testing.T) {
-	if _, _, _, _, err := Ensure(context.Background(), &recordingRunner{}, "", 1, nil); err == nil {
+	if _, _, _, _, err := Ensure(context.Background(), &recordingRunner{}, "", "", 1, nil); err == nil {
 		t.Error("expected error for empty project root")
 	}
 }
@@ -121,7 +139,7 @@ func TestCopyIgnored(t *testing.T) {
 	mock := &recordingRunner{}
 
 	globs := []string{".env", ".envrc", "*.local"}
-	if err := CopyIgnored(context.Background(), mock, root, abs, globs); err != nil {
+	if err := CopyIgnored(context.Background(), mock, "", root, abs, globs); err != nil {
 		t.Fatalf("CopyIgnored: %v", err)
 	}
 	joined := strings.Join(mock.commands, "\n")
@@ -159,7 +177,7 @@ func TestCopyIgnored_EmptyGlobsIsNoop(t *testing.T) {
 	mock := &recordingRunner{}
 
 	for _, globs := range [][]string{nil, {}} {
-		if err := CopyIgnored(context.Background(), mock, root, abs, globs); err != nil {
+		if err := CopyIgnored(context.Background(), mock, "", root, abs, globs); err != nil {
 			t.Fatalf("CopyIgnored(%v): %v", globs, err)
 		}
 	}
@@ -179,7 +197,7 @@ func TestCopyIgnored_WarnsOnSkippedEntry(t *testing.T) {
 		"git ls-files -z": {Output: "asimi-worktree-skipped: .venv/bin/python\n", ExitCode: "0"},
 	}}
 
-	if err := CopyIgnored(context.Background(), mock, root, abs, []string{".env"}); err != nil {
+	if err := CopyIgnored(context.Background(), mock, "", root, abs, []string{".env"}); err != nil {
 		t.Fatalf("a skipped entry must not fail the copy: %v", err)
 	}
 }
@@ -199,7 +217,7 @@ func TestCopyIgnored_WarnNamesSkippedPath(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	defer slog.SetDefault(prev)
 
-	if err := CopyIgnored(context.Background(), mock, root, abs, []string{".env"}); err != nil {
+	if err := CopyIgnored(context.Background(), mock, "", root, abs, []string{".env"}); err != nil {
 		t.Fatalf("CopyIgnored: %v", err)
 	}
 	if !strings.Contains(buf.String(), "node_modules/pkg/index.js") {
@@ -278,7 +296,7 @@ func TestCopyIgnored_RealGit_NestedSymlinkSpacesAndSkipped(t *testing.T) {
 
 	runner := &realLightRunner{root: root}
 	globs := []string{"*.env", "link.local"}
-	if err := CopyIgnored(context.Background(), runner, root, abs, globs); err != nil {
+	if err := CopyIgnored(context.Background(), runner, "", root, abs, globs); err != nil {
 		t.Fatalf("CopyIgnored must skip individual copy failures without failing: %v", err)
 	}
 
@@ -314,7 +332,7 @@ func TestCopyIgnored_RealGit_PipefailPropagatesGitError(t *testing.T) {
 	abs := t.TempDir()
 	runner := &realLightRunner{root: nonGitRoot}
 
-	if err := CopyIgnored(context.Background(), runner, nonGitRoot, abs, []string{".env"}); err == nil {
+	if err := CopyIgnored(context.Background(), runner, "", nonGitRoot, abs, []string{".env"}); err == nil {
 		t.Fatal("CopyIgnored must return an error when git ls-files fails")
 	}
 }
@@ -327,7 +345,7 @@ func TestSquashMergeToDefault_CommandSequence(t *testing.T) {
 		"diff --cached --name-only": {Output: "widget.go\n", ExitCode: "0"},
 	}}
 
-	if err := SquashMergeToDefault(context.Background(), mock, root, abs, "asimi/e3", "feat: widget e3"); err != nil {
+	if err := SquashMergeToDefault(context.Background(), mock, "", root, abs, "asimi/e3", "feat: widget e3"); err != nil {
 		t.Fatalf("SquashMergeToDefault: %v", err)
 	}
 	joined := strings.Join(mock.commands, "\n")
@@ -355,7 +373,7 @@ func TestSquashMergeToDefault_EmptySquashIsNoOp(t *testing.T) {
 		"diff --cached --name-only": {Output: "", ExitCode: "0"},
 	}}
 
-	if err := SquashMergeToDefault(context.Background(), mock, root, abs, "asimi/e967", "bug: already landed e967"); err != nil {
+	if err := SquashMergeToDefault(context.Background(), mock, "", root, abs, "asimi/e967", "bug: already landed e967"); err != nil {
 		t.Fatalf("empty squash must be a successful no-op, got: %v", err)
 	}
 	joined := strings.Join(mock.commands, "\n")
@@ -375,7 +393,7 @@ func TestSquashMergeToDefault_DefaultMessage(t *testing.T) {
 		"diff --cached --name-only": {Output: "widget.go\n", ExitCode: "0"},
 	}}
 
-	if err := SquashMergeToDefault(context.Background(), mock, root, abs, "asimi/e5", ""); err != nil {
+	if err := SquashMergeToDefault(context.Background(), mock, "", root, abs, "asimi/e5", ""); err != nil {
 		t.Fatalf("SquashMergeToDefault: %v", err)
 	}
 	if !mock.contains("commit -m") {
@@ -391,7 +409,7 @@ func TestSquashMerge_ConflictLeavesWorktreeIntact(t *testing.T) {
 		"rebase":       {Output: "CONFLICT", ExitCode: "1"},
 	}}
 
-	err := SquashMergeToDefault(context.Background(), mock, root, abs, "asimi/e9", "feat: x e9")
+	err := SquashMergeToDefault(context.Background(), mock, "", root, abs, "asimi/e9", "feat: x e9")
 	if err == nil {
 		t.Fatal("expected rebase conflict error")
 	}
@@ -451,7 +469,7 @@ func TestSquashMergeToDefault_FsyncsLooseObjects(t *testing.T) {
 		"diff --cached --name-only": {Output: "widget.go\n", ExitCode: "0"},
 	}}
 
-	if err := SquashMergeToDefault(context.Background(), mock, root, abs, "asimi/e42", "feat: widget e42"); err != nil {
+	if err := SquashMergeToDefault(context.Background(), mock, "", root, abs, "asimi/e42", "feat: widget e42"); err != nil {
 		t.Fatalf("SquashMergeToDefault: %v", err)
 	}
 	// Every object-writing command (rebase, merge, commit) must carry the flag.
@@ -478,7 +496,7 @@ func TestRemove_FsyncsLooseObjects(t *testing.T) {
 	abs := filepath.Join(root, ".agents", "worktrees", "e42")
 	mock := &recordingRunner{}
 
-	if err := Remove(context.Background(), mock, root, abs, "asimi/e42"); err != nil {
+	if err := Remove(context.Background(), mock, "", root, abs, "asimi/e42"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	for _, cmd := range mock.commands {
@@ -497,7 +515,7 @@ func TestAbortRebase_ClearsStateAndToleratesNone(t *testing.T) {
 	abs := filepath.Join(root, ".agents", "worktrees", "e984")
 
 	mock := &recordingRunner{}
-	if err := AbortRebase(context.Background(), mock, abs); err != nil {
+	if err := AbortRebase(context.Background(), mock, "", abs); err != nil {
 		t.Fatalf("AbortRebase: %v", err)
 	}
 	if len(mock.commands) != 1 || !strings.Contains(mock.commands[0], "rebase --abort") {
@@ -508,7 +526,7 @@ func TestAbortRebase_ClearsStateAndToleratesNone(t *testing.T) {
 	none := &recordingRunner{outputs: map[string]runners.Output{
 		"rebase --abort": {Output: "fatal: No rebase in progress?\n", ExitCode: "128"},
 	}}
-	if err := AbortRebase(context.Background(), none, abs); err != nil {
+	if err := AbortRebase(context.Background(), none, "", abs); err != nil {
 		t.Errorf("no rebase in progress must be a successful no-op, got: %v", err)
 	}
 
@@ -519,7 +537,7 @@ func TestAbortRebase_ClearsStateAndToleratesNone(t *testing.T) {
 	newer := &recordingRunner{outputs: map[string]runners.Output{
 		"rebase --abort": {Output: "fatal: no rebase in progress\n", ExitCode: "128"},
 	}}
-	if err := AbortRebase(context.Background(), newer, abs); err != nil {
+	if err := AbortRebase(context.Background(), newer, "", abs); err != nil {
 		t.Errorf("git 2.56's lowercase no-rebase answer must also be a successful no-op, got: %v", err)
 	}
 
@@ -527,7 +545,7 @@ func TestAbortRebase_ClearsStateAndToleratesNone(t *testing.T) {
 	broken := &recordingRunner{outputs: map[string]runners.Output{
 		"rebase --abort": {Output: "error: could not remove state", ExitCode: "1"},
 	}}
-	if err := AbortRebase(context.Background(), broken, abs); err == nil {
+	if err := AbortRebase(context.Background(), broken, "", abs); err == nil {
 		t.Error("a real abort failure must be returned")
 	}
 }
@@ -566,7 +584,7 @@ func TestRemove_CommandSequence(t *testing.T) {
 	abs := filepath.Join(root, ".agents", "worktrees", "e11")
 	mock := &recordingRunner{}
 
-	if err := Remove(context.Background(), mock, root, abs, "asimi/e11"); err != nil {
+	if err := Remove(context.Background(), mock, "", root, abs, "asimi/e11"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	joined := strings.Join(mock.commands, "\n")
@@ -583,7 +601,7 @@ func TestRemove_CommandSequence(t *testing.T) {
 
 func TestDefaultBranch_FallsBackToMain(t *testing.T) {
 	mock := &recordingRunner{}
-	if got := DefaultBranch(context.Background(), mock, t.TempDir()); got != "main" {
+	if got := DefaultBranch(context.Background(), mock, "", t.TempDir()); got != "main" {
 		t.Errorf("DefaultBranch = %q, want main", got)
 	}
 }
@@ -597,7 +615,7 @@ func TestDefaultBranch_StripsRemotePrefix(t *testing.T) {
 		"symbolic-ref":                {Output: "origin/trunk\n", ExitCode: "0"},
 		"refs/remotes/origin/trunk":   {Output: "abc123\n", ExitCode: "0"},
 	}}
-	if got := DefaultBranch(context.Background(), mock, t.TempDir()); got != "origin/trunk" {
+	if got := DefaultBranch(context.Background(), mock, "", t.TempDir()); got != "origin/trunk" {
 		t.Errorf("DefaultBranch = %q, want origin/trunk", got)
 	}
 }
@@ -612,7 +630,7 @@ func TestDefaultBranch_LocalBranchWins(t *testing.T) {
 		"refs/heads/trunk":            {Output: "abc123\n", ExitCode: "0"},
 		"refs/remotes/origin/trunk":   {Output: "abc123\n", ExitCode: "0"},
 	}}
-	if got := DefaultBranch(context.Background(), mock, t.TempDir()); got != "trunk" {
+	if got := DefaultBranch(context.Background(), mock, "", t.TempDir()); got != "trunk" {
 		t.Errorf("DefaultBranch = %q, want trunk", got)
 	}
 }
@@ -625,7 +643,7 @@ func TestDefaultBranch_PrefersCheckedOutBranch(t *testing.T) {
 		"rev-parse --abbrev-ref HEAD": {Output: "release\n", ExitCode: "0"},
 		"symbolic-ref":                {Output: "origin/trunk\n", ExitCode: "0"},
 	}}
-	if got := DefaultBranch(context.Background(), mock, t.TempDir()); got != "release" {
+	if got := DefaultBranch(context.Background(), mock, "", t.TempDir()); got != "release" {
 		t.Errorf("DefaultBranch = %q, want release", got)
 	}
 }
@@ -637,7 +655,7 @@ func TestDefaultBranch_FallsBackToMain_Detached(t *testing.T) {
 		"rev-parse --abbrev-ref HEAD": {Output: "HEAD\n", ExitCode: "0"},
 		"symbolic-ref":                {Output: "origin/trunk\n", ExitCode: "0"},
 	}}
-	if got := DefaultBranch(context.Background(), mock, t.TempDir()); got != "main" {
+	if got := DefaultBranch(context.Background(), mock, "", t.TempDir()); got != "main" {
 		t.Errorf("DefaultBranch = %q, want main", got)
 	}
 }
@@ -650,7 +668,7 @@ func TestDefaultBranch_QuotesRefInCommands(t *testing.T) {
 	mock := &recordingRunner{outputs: map[string]runners.Output{
 		"symbolic-ref": {Output: "origin/weird name\n", ExitCode: "0"},
 	}}
-	DefaultBranch(context.Background(), mock, t.TempDir())
+	DefaultBranch(context.Background(), mock, "", t.TempDir())
 
 	var found bool
 	for _, c := range mock.commands {
@@ -703,7 +721,7 @@ func TestDefaultBranch_RealGit_CheckedOutBranchWins(t *testing.T) {
 	runGit(t, root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
 
 	runner := &realLightRunner{root: root}
-	if got := DefaultBranch(context.Background(), runner, root); got != "main" {
+	if got := DefaultBranch(context.Background(), runner, "", root); got != "main" {
 		t.Fatalf("DefaultBranch = %q, want main (the squash-merge target)", got)
 	}
 
@@ -717,7 +735,7 @@ func TestDefaultBranch_RealGit_CheckedOutBranchWins(t *testing.T) {
 	runGit(t, abs, "add", ".")
 	runGit(t, abs, "commit", "-m", "bug: feature e955")
 
-	if err := SquashMergeToDefault(context.Background(), runner, root, abs, "asimi/e955", "bug: feature e955"); err != nil {
+	if err := SquashMergeToDefault(context.Background(), runner, "", root, abs, "asimi/e955", "bug: feature e955"); err != nil {
 		t.Fatalf("SquashMergeToDefault: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "feature.txt")); err != nil {
@@ -726,7 +744,7 @@ func TestDefaultBranch_RealGit_CheckedOutBranchWins(t *testing.T) {
 	if after := countCommits(t, root); after != before+1 {
 		t.Errorf("expected exactly one new commit (a squash), got %d", after-before)
 	}
-	if err := Remove(context.Background(), runner, root, abs, "asimi/e955"); err != nil {
+	if err := Remove(context.Background(), runner, "", root, abs, "asimi/e955"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 }
@@ -774,7 +792,7 @@ func TestSquashMergeToDefault_RealGit_SubsumedBranchIsNoOp(t *testing.T) {
 	before := countCommits(t, root)
 	runner := &realLightRunner{root: root}
 
-	if err := SquashMergeToDefault(context.Background(), runner, root, abs, "asimi/e967", "bug: fix e967"); err != nil {
+	if err := SquashMergeToDefault(context.Background(), runner, "", root, abs, "asimi/e967", "bug: fix e967"); err != nil {
 		t.Fatalf("subsumed branch must be a successful no-op, got: %v", err)
 	}
 	if after := countCommits(t, root); after != before {
@@ -793,7 +811,7 @@ func TestSquashMergeToDefault_RealGit_SubsumedBranchIsNoOp(t *testing.T) {
 		t.Errorf("main moved: HEAD=%s main=%s", head, mainHead)
 	}
 
-	if err := Remove(context.Background(), runner, root, abs, "asimi/e967"); err != nil {
+	if err := Remove(context.Background(), runner, "", root, abs, "asimi/e967"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	if _, err := os.Stat(abs); !os.IsNotExist(err) {
@@ -826,7 +844,7 @@ func TestDefaultBranch_RealGit_DetachedRemoteOnlyBranch(t *testing.T) {
 	runGit(t, root, "checkout", "--detach", "HEAD")
 
 	runner := &realLightRunner{root: root}
-	if got := DefaultBranch(context.Background(), runner, root); got != "origin/dev" {
+	if got := DefaultBranch(context.Background(), runner, "", root); got != "origin/dev" {
 		t.Fatalf("DefaultBranch = %q, want origin/dev", got)
 	}
 
@@ -838,13 +856,13 @@ func TestDefaultBranch_RealGit_DetachedRemoteOnlyBranch(t *testing.T) {
 	runGit(t, abs, "add", ".")
 	runGit(t, abs, "commit", "-m", "bug: feature e955")
 
-	if err := SquashMergeToDefault(context.Background(), runner, root, abs, "asimi/e955", "bug: feature e955"); err != nil {
+	if err := SquashMergeToDefault(context.Background(), runner, "", root, abs, "asimi/e955", "bug: feature e955"); err != nil {
 		t.Fatalf("SquashMergeToDefault: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "feature.txt")); err != nil {
 		t.Errorf("squash-merge did not land feature.txt: %v", err)
 	}
-	if err := Remove(context.Background(), runner, root, abs, "asimi/e955"); err != nil {
+	if err := Remove(context.Background(), runner, "", root, abs, "asimi/e955"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 }
@@ -942,7 +960,7 @@ func TestEnsure_RealGit(t *testing.T) {
 	if os.Getuid() != 0 {
 		globs = append(globs, "locked.local")
 	}
-	abs, _, branch, created, err := Ensure(context.Background(), runner, root, 123, globs)
+	abs, _, branch, created, err := Ensure(context.Background(), runner, "", root, 123, globs)
 	if err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
@@ -974,13 +992,13 @@ func TestEnsure_RealGit(t *testing.T) {
 	runGit(t, abs, "add", ".")
 	runGit(t, abs, "commit", "-m", "feat: feature e123")
 
-	if err := SquashMergeToDefault(context.Background(), runner, root, abs, branch, "feat: feature e123"); err != nil {
+	if err := SquashMergeToDefault(context.Background(), runner, "", root, abs, branch, "feat: feature e123"); err != nil {
 		t.Fatalf("SquashMergeToDefault: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "feature.txt")); err != nil {
 		t.Errorf("squash-merge did not land feature.txt on main: %v", err)
 	}
-	if err := Remove(context.Background(), runner, root, abs, branch); err != nil {
+	if err := Remove(context.Background(), runner, "", root, abs, branch); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	if _, err := os.Stat(abs); !os.IsNotExist(err) {
@@ -1049,7 +1067,7 @@ func TestEnsure_FailureAfterAddLeavesNoWorktree(t *testing.T) {
 	}
 
 	runner := &failingInstallRunner{realLightRunner: realLightRunner{root: root}}
-	abs, _, branch, _, err := Ensure(context.Background(), runner, root, 321, []string{"local.env"})
+	abs, _, branch, _, err := Ensure(context.Background(), runner, "", root, 321, []string{"local.env"})
 	if err == nil {
 		t.Fatal("expected the failed install to be reported")
 	}
@@ -1063,7 +1081,7 @@ func TestEnsure_FailureAfterAddLeavesNoWorktree(t *testing.T) {
 
 	// The next ritual sees no reusable worktree and creates a fresh one.
 	ok := &realLightRunner{root: root}
-	abs2, _, _, created, err := Ensure(context.Background(), ok, root, 321, nil)
+	abs2, _, _, created, err := Ensure(context.Background(), ok, "", root, 321, nil)
 	if err != nil {
 		t.Fatalf("re-run Ensure: %v", err)
 	}
@@ -1100,7 +1118,7 @@ func TestEnsure_FailureInCopyIgnoredDiscardsWorktree(t *testing.T) {
 	}
 
 	runner := &failingCopyRunner{realLightRunner: realLightRunner{root: root}}
-	abs, _, branch, _, err := Ensure(context.Background(), runner, root, 322, []string{"local.env"})
+	abs, _, branch, _, err := Ensure(context.Background(), runner, "", root, 322, []string{"local.env"})
 	if err == nil {
 		t.Fatal("expected the failed copy to be reported")
 	}
@@ -1126,7 +1144,7 @@ func TestDiscardPartialWorktree_RemovesDirWhenGitRefuses(t *testing.T) {
 	}
 	runner := &scriptedRunner{fail: []string{"worktree remove"}}
 
-	if err := discardPartialWorktree(context.Background(), runner, root, abs, "asimi/e9"); err != nil {
+	if err := discardPartialWorktree(context.Background(), runner, "", root, abs, "asimi/e9"); err != nil {
 		t.Fatalf("discardPartialWorktree: %v", err)
 	}
 	if _, err := os.Stat(abs); !os.IsNotExist(err) {
@@ -1156,7 +1174,7 @@ func TestFailEnsure_AnnotatesDiscardFailure(t *testing.T) {
 	runner := &scriptedRunner{fail: []string{"worktree prune"}}
 
 	cause := os.ErrInvalid
-	err := failEnsure(context.Background(), runner, root, abs, "asimi/e9", cause)
+	err := failEnsure(context.Background(), runner, "", root, abs, "asimi/e9", cause)
 	if err == nil {
 		t.Fatal("expected failEnsure to report the discard failure")
 	}
@@ -1220,7 +1238,7 @@ func TestResolve_MainAndMaster(t *testing.T) {
 		"symbolic-ref": {Output: "origin/main\n", ExitCode: "0"},
 	}}
 	for _, target := range []string{"main", "master"} {
-		got, err := Resolve(context.Background(), mock, t.TempDir(), target)
+		got, err := Resolve(context.Background(), mock, "", t.TempDir(), target)
 		if err != nil {
 			t.Fatalf("Resolve(%q): %v", target, err)
 		}
@@ -1231,7 +1249,7 @@ func TestResolve_MainAndMaster(t *testing.T) {
 }
 
 func TestResolve_EdictTarget(t *testing.T) {
-	got, err := Resolve(context.Background(), &recordingRunner{}, t.TempDir(), "e123")
+	got, err := Resolve(context.Background(), &recordingRunner{}, "", t.TempDir(), "e123")
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
@@ -1250,7 +1268,7 @@ func TestResolve_PlainBranchWithNoWorktree(t *testing.T) {
 	mock := &recordingRunner{outputs: map[string]runners.Output{
 		"worktree list": {Output: "worktree /tmp/repo\nbranch refs/heads/main\n", ExitCode: "0"},
 	}}
-	got, err := Resolve(context.Background(), mock, "/tmp/repo", "feature/x")
+	got, err := Resolve(context.Background(), mock, "", "/tmp/repo", "feature/x")
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
@@ -1266,7 +1284,7 @@ func TestResolve_PlainBranchMatchingLinkedWorktree(t *testing.T) {
 	mock := &recordingRunner{outputs: map[string]runners.Output{
 		"worktree list": {Output: porcelain, ExitCode: "0"},
 	}}
-	got, err := Resolve(context.Background(), mock, root, "feature/y")
+	got, err := Resolve(context.Background(), mock, "", root, "feature/y")
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
@@ -1286,7 +1304,7 @@ func TestResolve_RejectsWorktreeOutsideRoot(t *testing.T) {
 	mock := &recordingRunner{outputs: map[string]runners.Output{
 		"worktree list": {Output: porcelain, ExitCode: "0"},
 	}}
-	got, err := Resolve(context.Background(), mock, root, "feature/z")
+	got, err := Resolve(context.Background(), mock, "", root, "feature/z")
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
@@ -1296,7 +1314,249 @@ func TestResolve_RejectsWorktreeOutsideRoot(t *testing.T) {
 }
 
 func TestResolve_EmptyTarget(t *testing.T) {
-	if _, err := Resolve(context.Background(), &recordingRunner{}, t.TempDir(), "  "); err == nil {
+	if _, err := Resolve(context.Background(), &recordingRunner{}, "", t.TempDir(), "  "); err == nil {
 		t.Error("expected error for empty target")
+	}
+}
+
+// TestResolve_EmptyRootFails pins the guard that a worktree path is never
+// constructed from an empty project root. Resolve guards root == "" and nothing
+// else — relative roots are accepted for edict targets, so no relative-root
+// assertion is made here (recorded as a finding, not an assertion gap).
+func TestResolve_EmptyRootFails(t *testing.T) {
+	if _, err := Resolve(context.Background(), &recordingRunner{}, "", "", "e1"); err == nil {
+		t.Error("expected error for empty project root")
+	}
+}
+
+// TestWorktreeCommandsCarryChannel pins e1175: every shell command the worktree
+// package issues is tagged with the caller's channel, so a ritual's worktree
+// output can never paint onto the active tab. A site that drops the channel is
+// the leak this edict closes.
+func TestWorktreeCommandsCarryChannel(t *testing.T) {
+	const ch = "e42"
+
+	assertAllTagged := func(t *testing.T, mock *recordingRunner) {
+		t.Helper()
+		if len(mock.inputs) == 0 {
+			t.Fatal("no command was issued; the case proves nothing")
+		}
+		for i, got := range mock.channels() {
+			if got != ch {
+				t.Errorf("input %d (%q) ChannelID = %q, want %q",
+					i, mock.commands[i], got, ch)
+			}
+		}
+	}
+
+	t.Run("Ensure", func(t *testing.T) {
+		mock := &recordingRunner{}
+		if _, _, _, _, err := Ensure(context.Background(), mock, ch, t.TempDir(), 42, []string{".env"}); err != nil {
+			t.Fatalf("Ensure: %v", err)
+		}
+		assertAllTagged(t, mock)
+	})
+
+	t.Run("EnsureFailureDiscard", func(t *testing.T) {
+		// Install fails after `worktree add`: failEnsure -> discardPartialWorktree
+		// issues remove/prune/update-ref, and every one must stay tagged.
+		mock := &recordingRunner{failOn: "just install"}
+		if _, _, _, _, err := Ensure(context.Background(), mock, ch, t.TempDir(), 42, nil); err == nil {
+			t.Fatal("expected the failed install to be reported")
+		}
+		assertAllTagged(t, mock)
+		if !mock.contains("worktree remove") || !mock.contains("worktree prune") {
+			t.Fatalf("discard path did not run: %v", mock.commands)
+		}
+	})
+
+	t.Run("CopyIgnored", func(t *testing.T) {
+		mock := &recordingRunner{outputs: map[string]runners.Output{
+			"git ls-files -z": {Output: "", ExitCode: "0"},
+		}}
+		if err := CopyIgnored(context.Background(), mock, ch, t.TempDir(), t.TempDir(), []string{".env"}); err != nil {
+			t.Fatalf("CopyIgnored: %v", err)
+		}
+		assertAllTagged(t, mock)
+	})
+
+	t.Run("SquashMergeToDefault", func(t *testing.T) {
+		root := t.TempDir()
+		mock := &recordingRunner{outputs: map[string]runners.Output{
+			"symbolic-ref":              {Output: "origin/main\n", ExitCode: "0"},
+			"diff --cached --name-only": {Output: "widget.go\n", ExitCode: "0"},
+		}}
+		abs := filepath.Join(root, ".agents", "worktrees", "e42")
+		if err := SquashMergeToDefault(context.Background(), mock, ch, root, abs, "asimi/e42", "feat: widget e42"); err != nil {
+			t.Fatalf("SquashMergeToDefault: %v", err)
+		}
+		assertAllTagged(t, mock)
+	})
+
+	t.Run("Remove", func(t *testing.T) {
+		mock := &recordingRunner{}
+		root := t.TempDir()
+		abs := filepath.Join(root, ".agents", "worktrees", "e42")
+		if err := Remove(context.Background(), mock, ch, root, abs, "asimi/e42"); err != nil {
+			t.Fatalf("Remove: %v", err)
+		}
+		assertAllTagged(t, mock)
+	})
+
+	t.Run("AbortRebase", func(t *testing.T) {
+		mock := &recordingRunner{}
+		if err := AbortRebase(context.Background(), mock, ch, t.TempDir()); err != nil {
+			t.Fatalf("AbortRebase: %v", err)
+		}
+		assertAllTagged(t, mock)
+	})
+
+	t.Run("RefExists", func(t *testing.T) {
+		mock := &recordingRunner{outputs: map[string]runners.Output{
+			"rev-parse --verify": {Output: "abc123\n", ExitCode: "0"},
+		}}
+		if !RefExists(context.Background(), mock, ch, t.TempDir(), "refs/heads/asimi/e42") {
+			t.Fatal("RefExists = false, want true")
+		}
+		assertAllTagged(t, mock)
+	})
+
+	t.Run("DefaultBranch", func(t *testing.T) {
+		mock := &recordingRunner{outputs: map[string]runners.Output{
+			"rev-parse --abbrev-ref HEAD": {Output: "main\n", ExitCode: "0"},
+		}}
+		if got := DefaultBranch(context.Background(), mock, ch, t.TempDir()); got != "main" {
+			t.Fatalf("DefaultBranch = %q, want main", got)
+		}
+		assertAllTagged(t, mock)
+	})
+
+	t.Run("LinkedWorktreePath", func(t *testing.T) {
+		mock := &recordingRunner{outputs: map[string]runners.Output{
+			"worktree list": {Output: "worktree /tmp/repo\nbranch refs/heads/main\n", ExitCode: "0"},
+		}}
+		LinkedWorktreePath(context.Background(), mock, ch, t.TempDir(), "main")
+		assertAllTagged(t, mock)
+	})
+
+	t.Run("ResolvePassesChannelThrough", func(t *testing.T) {
+		// Resolve is `:switch`'s sole caller today: it carries its caller's
+		// channel unchanged — empty for the Ruler's command (active-tab
+		// fallback stays intact), non-empty when a ritual reaches it.
+		empty := &recordingRunner{outputs: map[string]runners.Output{
+			"worktree list": {Output: "worktree /tmp/repo\nbranch refs/heads/main\n", ExitCode: "0"},
+		}}
+		if _, err := Resolve(context.Background(), empty, "", t.TempDir(), "feature/x"); err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		for i, got := range empty.channels() {
+			if got != "" {
+				t.Errorf("input %d (%q) ChannelID = %q, want empty for a Ruler-typed :switch", i, empty.commands[i], got)
+			}
+		}
+
+		tagged := &recordingRunner{outputs: map[string]runners.Output{
+			"worktree list": {Output: "worktree /tmp/repo\nbranch refs/heads/main\n", ExitCode: "0"},
+		}}
+		if _, err := Resolve(context.Background(), tagged, ch, t.TempDir(), "feature/x"); err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		assertAllTagged(t, tagged)
+	})
+}
+
+// TestWorktreeInputLiteralsCarryChannel is the e1175 source guard: a new
+// runners.Input literal added to the worktree package must carry a ChannelID,
+// or the site becomes a silent active-tab leak the moment its runner gains a
+// message channel. The command text is unchanged by the tag, so only a source
+// scan can catch a forgotten field at a call site that no test drives.
+func TestWorktreeInputLiteralsCarryChannel(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	seen := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("read %s: %v", f, err)
+		}
+		text := string(src)
+		for _, block := range scanInputLiterals(text) {
+			seen++
+			flat := strings.Join(strings.Fields(block), "")
+			if !strings.Contains(flat, "ChannelID:") {
+				t.Errorf("%s: runners.Input literal without ChannelID:\n%s", f, block)
+				continue
+			}
+			if strings.Contains(flat, `ChannelID:"")`) || strings.Contains(flat, `ChannelID:""`) {
+				t.Errorf("%s: runners.Input literal with a hard-coded empty ChannelID:\n%s", f, block)
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("guard found no runners.Input literals; the scan needle is stale")
+	}
+}
+
+// scanInputLiterals returns every brace-balanced runners.Input{...} literal in
+// src.
+func scanInputLiterals(src string) (blocks []string) {
+	const needle = "runners.Input{"
+	for i := 0; ; {
+		idx := strings.Index(src[i:], needle)
+		if idx < 0 {
+			return blocks
+		}
+		start := i + idx
+		depth := 0
+		end := -1
+		for j := start + len(needle) - 1; j < len(src); j++ {
+			switch src[j] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					end = j
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return blocks
+		}
+		blocks = append(blocks, src[start:end+1])
+		i = end + 1
+	}
+}
+
+// TestRelativeWorktree_RejectsEscapeAndMainTree pins the security-critical
+// guards: the main tree itself and any path escaping root must be rejected;
+// a genuine child path must be accepted as a relative path.
+func TestRelativeWorktree_RejectsEscapeAndMainTree(t *testing.T) {
+	root := t.TempDir()
+
+	if _, ok := relativeWorktree(root, root); ok {
+		t.Error("the main tree itself must be rejected")
+	}
+	if _, ok := relativeWorktree(root, ""); ok {
+		t.Error("empty worktree path must be rejected")
+	}
+	if _, ok := relativeWorktree(root, filepath.Join(root, "..", "escape")); ok {
+		t.Error("a path escaping root must be rejected")
+	}
+	child := filepath.Join(root, ".agents", "worktrees", "e7")
+	rel, ok := relativeWorktree(root, child)
+	if !ok {
+		t.Fatalf("child worktree %q under root must be accepted", child)
+	}
+	if rel != filepath.Join(".agents", "worktrees", "e7") {
+		t.Errorf("rel = %q, want %q", rel, filepath.Join(".agents", "worktrees", "e7"))
 	}
 }

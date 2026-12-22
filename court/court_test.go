@@ -3455,7 +3455,10 @@ func newLingTestCourt(t *testing.T, db *gorm.DB) (*Court, *recordingProvider) {
 type lingMutationRunner struct {
 	mu       sync.Mutex
 	commands []string
-	root     string
+	// channelIDs records the ChannelID of every input issued, in order, so a
+	// test can pin the channel tag on a mutation-runner path (e1175).
+	channelIDs []string
+	root       string
 	// statusOutputs scripts successive `git status --porcelain` answers; the
 	// last entry repeats once the queue is exhausted. The first answer is the
 	// pre-run snapshot, the second the post-run dirty set.
@@ -3469,6 +3472,7 @@ type lingMutationRunner struct {
 func (r *lingMutationRunner) Run(_ context.Context, in runners.Input) (runners.Output, error) {
 	r.mu.Lock()
 	r.commands = append(r.commands, in.Command)
+	r.channelIDs = append(r.channelIDs, in.ChannelID)
 	out := ""
 	onAdd := r.onAdd
 	switch {
@@ -3533,6 +3537,13 @@ func (r *lingMutationRunner) snapshot() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string{}, r.commands...)
+}
+
+// snapshotChannels returns the ChannelID of every input issued, in order.
+func (r *lingMutationRunner) snapshotChannels() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string{}, r.channelIDs...)
 }
 
 // newLingTestCourtPerMinister is like newLingTestCourt but gives each minister
@@ -5082,6 +5093,80 @@ func TestEnsureEdictWorktree_UsesMutationRunner(t *testing.T) {
 	assert.Equal(t, worktree.RelPath(531), rel)
 	assert.Contains(t, mutation.joined(), "worktree add -B", "creation mutates via the host mutation runner")
 	assert.Empty(t, courtRunner.commands, "creation must not touch the Court-wide runner")
+}
+
+// TestEnsureEdictWorktree_TagsEdictChannel pins e1175 on the Court's
+// worktree-create path: the commands issued on the mutation runner must be
+// tagged with the edict's channel ("e<ID>"), never "". The mutation runner is a
+// fresh HostRunner with no message channel, so the output stays silent as
+// today — the tag is what keeps the path from ever leaking onto another tab.
+func TestEnsureEdictWorktree_TagsEdictChannel(t *testing.T) {
+	root := t.TempDir()
+	mutation := &worktreeTestRunner{}
+	s := &Court{
+		logger:         slog.Default(),
+		runner:         &worktreeTestRunner{},
+		mutationRunner: mutation,
+		config:         &config.CourtConfig{Project: "p"}, username: "u",
+	}
+	s.ritualGuard = &RitualGuard{MinisterBase: &MinisterBase{repoInfo: repo.RepoInfo{ProjectRoot: root}}}
+
+	_, err := s.EnsureEdictWorktree(context.Background(), 531)
+	require.NoError(t, err)
+	mutation.assertAllChannel(t, "e531")
+}
+
+// TestLingIgnitionEnsureWorktree_TagsEdictChannel pins e1175 on
+// court/ling_ignition.go's ensureEdictWorktree: the edict worktree it creates
+// before dispatching lings must tag every command with "e<ID>".
+func TestLingIgnitionEnsureWorktree_TagsEdictChannel(t *testing.T) {
+	db := setupCourtTestDB(t)
+	s, _ := newLingTestCourt(t, db)
+	mut := s.mutationRunner.(*lingMutationRunner)
+
+	_, err := s.ensureEdictWorktree(context.Background(), 56)
+	require.NoError(t, err)
+
+	assertTaggedByCommand(t, mut.snapshot(), mut.snapshotChannels(), "e56",
+		"worktree add", "just install", "git ls-files")
+}
+
+// TestSweepLingWorktrees_TagsEdictChannel pins e1175 on the legacy nested-ling
+// sweep: the Remove it issues before the edict worktree is retired must carry
+// the edict's channel, never "".
+func TestSweepLingWorktrees_TagsEdictChannel(t *testing.T) {
+	db := setupCourtTestDB(t)
+	s, _, mut := newLingWorktreeCourt(t, db, 54)
+
+	parent := filepath.Join(s.projectRoot(), worktree.RelPath(54))
+	child := filepath.Join(parent, "ling-legacy")
+	require.NoError(t, os.MkdirAll(child, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(child, ".git"), []byte("gitdir: x\n"), 0o644))
+
+	s.sweepLingWorktrees(context.Background(), 54)
+
+	assertTaggedByCommand(t, mut.snapshot(), mut.snapshotChannels(), "e54",
+		"worktree remove", "worktree prune", "update-ref -d")
+}
+
+// assertTaggedByCommand fails unless every issued command that mentions any of
+// subs carries want as its ChannelID, and at least one command matched (so the
+// assertion can never be vacuous).
+func assertTaggedByCommand(t *testing.T, commands, channels []string, want string, subs ...string) {
+	t.Helper()
+	require.Equal(t, len(commands), len(channels), "command/channel records must align")
+	matched := 0
+	for i, c := range commands {
+		for _, sub := range subs {
+			if strings.Contains(c, sub) {
+				matched++
+				assert.Equal(t, want, channels[i],
+					"command %q must be tagged with the edict channel", c)
+				break
+			}
+		}
+	}
+	require.NotZero(t, matched, "no command matched %v; the assertion would be vacuous: %v", subs, commands)
 }
 
 // TestMergeEdictWorktree_RetriesTransientCorruptLooseObject: a rebase that
@@ -9152,4 +9237,90 @@ func (r *failingSandboxRunner) SandboxTarget() runners.SandboxTarget {
 }
 func (r *failingSandboxRunner) EnsureContainer(context.Context) error {
 	return runners.MandateVoidError{OwnerPID: 4242}
+}
+
+// ---------------------------------------------------------------------------
+// EnsureEdictWorktree (:switch e<N>) — edict 952
+// ---------------------------------------------------------------------------
+
+// TestEnsureEdictWorktree_NilCourtAndInvalidIDs pins the cheap guards: no
+// method may panic on a nil court or fabricate a worktree for edict 0.
+func TestEnsureEdictWorktree_NilCourtAndInvalidIDs(t *testing.T) {
+	var s *Court
+	if _, err := s.EnsureEdictWorktree(context.Background(), 5); err == nil {
+		t.Error("nil court: want error, got nil")
+	}
+
+	db := setupCourtTestDB(t)
+	s = NewCourt(db, config.DefaultCourtConfig(), nil, nil)
+	if _, err := s.EnsureEdictWorktree(context.Background(), 0); err == nil {
+		t.Error("edict 0: want error, got nil")
+	}
+}
+
+// TestEnsureEdictWorktree_ReusesExistingWorktree verifies idempotency: when the
+// worktree directory already exists, EnsureEdictWorktree must return its
+// project-root-relative path and issue no create commands.
+func TestEnsureEdictWorktree_ReusesExistingWorktree(t *testing.T) {
+	root := t.TempDir()
+	setupEdictWorktreeCourt(t, root)
+
+	abs := filepath.Join(root, ".agents", "worktrees", "e952")
+	require.NoError(t, os.MkdirAll(abs, 0o755))
+
+	s := newCourtWithRepoRoot(t, root)
+	rel, err := s.EnsureEdictWorktree(context.Background(), 952)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(".agents", "worktrees", "e952"), rel)
+}
+
+// TestEnsureEdictWorktree_CreatesMissingWorktree drives the host-runner create
+// path end to end: a real git repository with no e<N> worktree must gain one on
+// branch asimi/e<N> and the method must report its relative path.
+func TestEnsureEdictWorktree_CreatesMissingWorktree(t *testing.T) {
+	root := t.TempDir()
+	setupEdictWorktreeCourt(t, root)
+
+	s := newCourtWithRepoRoot(t, root)
+	rel, err := s.EnsureEdictWorktree(context.Background(), 952)
+	require.NoError(t, err, "creating an edict worktree on the host must succeed")
+	assert.Equal(t, filepath.Join(".agents", "worktrees", "e952"), rel)
+
+	abs := filepath.Join(root, rel)
+	_, statErr := os.Stat(abs)
+	assert.NoError(t, statErr, "worktree directory must exist after create")
+
+	out, runErr := exec.Command("git", "-C", abs, "rev-parse", "--abbrev-ref", "HEAD").CombinedOutput()
+	require.NoError(t, runErr, "git rev-parse in the new worktree: %s", out)
+	assert.Equal(t, "asimi/e952", strings.TrimSpace(string(out)))
+}
+
+// newCourtWithRepoRoot builds a Court whose ritual guard already knows the
+// project root, mimicking the post-SetContext state `:switch` runs in.
+func newCourtWithRepoRoot(t *testing.T, root string) *Court {
+	t.Helper()
+	db := setupCourtTestDB(t)
+	s := NewCourt(db, config.DefaultCourtConfig(), nil, nil)
+	require.NotNil(t, s.ritualGuard)
+	s.ritualGuard.repoInfo = repo.RepoInfo{ProjectRoot: root, HasVCS: true, Branch: "main", IsMain: true}
+	return s
+}
+
+// setupEdictWorktreeCourt turns dir into a git repository with an initial commit
+// and a `just install` target, so worktree.Ensure can complete without network.
+func setupEdictWorktreeCourt(t *testing.T, dir string) {
+	t.Helper()
+	runGit(t, dir, "init", "-q")
+	runGit(t, dir, "config", "user.email", "test@example.com")
+	runGit(t, dir, "config", "user.name", "Test")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Justfile"), []byte("install:\n\t@true\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("hi\n"), 0o644))
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "init")
+
+	// `git worktree add` needs the parent directory to exist (Ensure creates it),
+	// and the ignored worktrees dir must be ignorable.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".agents/worktrees/\n"), 0o644))
+	runGit(t, dir, "add", ".gitignore")
+	runGit(t, dir, "commit", "-q", "-m", "ignore worktrees")
 }

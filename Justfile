@@ -497,6 +497,94 @@ clean-sandbox: host-only
     podman rmi localhost/asimi/sandbox/{{project_name}}:latest
     # TODO: add removel of the shared go's cache
 
+# INTERIM clearing tool — NOT the remedy for the zombie leak. The structural
+# fix is letter 0008's reaping PID 1
+# (intent/letters/0008-sandbox-pid1-does-not-reap-zombies.md); this recipe only
+# clears containers that are already wedged.
+#
+# Distinct from clean-sandbox (which removes only the IMAGE, leaving every
+# container behind) and from the startup janitor (which reaps only containers
+# whose owner PID is provably dead). This stops and removes EVERY sandbox
+# container of this project, including ones a live daemon still holds — that is
+# the point: a container wedged while its owner still holds it (unreaped MCP
+# children reparented to PID 1) is unreachable by either.
+#
+# Selection mirrors internal/runners and is fail-safe against other projects,
+# which share the host daemon:
+#   - the label is authoritative: a container labeled asimi.project=<slug> is
+#     selected, and one labeled with any other value is never selected;
+#   - the name fallback applies ONLY to containers with no asimi.project label,
+#     and only when the whole name is asimi-shell-<slug>-<numeric id> or
+#     asimi-shell-<slug>-e<digits> (internal/runners/podman.go:79).
+# The anchored identifier form is what keeps sibling slugs apart: '-' separates
+# and may also appear inside a slug, so the prefix asimi-shell-daonb-asimi-
+# would also prefix-match project daonb/asimi-cli's container
+# asimi-shell-daonb-asimi-cli-e1.
+#
+# Stop and remove every sandbox container for this project.
+stop-sandbox: host-only
+    #!/usr/bin/env bash
+    set -euo pipefail
+    proj="{{project_name}}"
+    slug="${proj//\//-}"
+    label="asimi.project=${slug}"
+    prefix="asimi-shell-${slug}-"
+    # Whole-name anchor over the identifier forms the runner mints: a numeric
+    # connection id or e<digits> for a per-edict container. A foreign project
+    # whose slug merely extends ours is rejected here.
+    name_re="^${prefix}([0-9]+|e[0-9]+)$"
+
+    # Two listings, each in its OWN command substitution: with two commands in
+    # one $(), `set -e` does not see the first failure and a dead podman would
+    # be misreported as "no containers".
+    #
+    # -a/--all: a stopped container still holds its writable layer and anonymous
+    # volumes (mirrors ListSandboxes' WithAll(true)), so listing only running
+    # containers would miss half the reason this recipe exists.
+    by_label="$(podman ps -a --filter "label=${label}" --format '{{ "{{" }}.ID{{ "}}" }}')"
+    # The name fallback is constrained to containers with NO asimi.project
+    # label, so a labeled foreign container can never enter through this path.
+    by_name="$(podman ps -a --filter "label!=asimi.project" --format '{{ "{{" }}.ID{{ "}}" }} {{ "{{" }}.Names{{ "}}" }}' | awk -v re="${name_re}" '$2 ~ re { print $1 }')"
+
+    # Assembled from those two results only: no podman call here, so no
+    # unchecked failure can hide inside this substitution.
+    ids="$(printf '%s\n%s\n' "${by_label}" "${by_name}" | sed '/^$/d' | sort -u)"
+
+    if [ -z "${ids}" ]; then
+        echo "No sandbox containers for ${slug}."
+        exit 0
+    fi
+
+    echo "This stops and removes this project's sandbox containers (${slug}),"
+    echo "including ones a live daemon still holds. clean-sandbox is the"
+    echo "image-only sibling: it leaves containers behind."
+    echo "Removing sandbox containers for ${slug}:"
+    printf '%s\n' "${ids}" | sed 's/^/  /'
+
+    failed=0
+    while IFS= read -r id; do
+        [ -n "${id}" ] || continue
+        # Stop first, then remove with anonymous volumes. --force applies to the
+        # removal of an id already resolved, never to the selection.
+        #
+        # A failed stop must not abandon the sweep: a single wedged container
+        # refusing stop is the exact state being cleared, so the failure is
+        # recorded, the removal is still attempted, and the loop continues.
+        if ! podman stop "${id}" >/dev/null 2>&1; then
+            echo "ERROR: failed to stop container ${id}" >&2
+            failed=1
+        fi
+        if ! podman rm --force --volumes "${id}" >/dev/null; then
+            echo "ERROR: failed to remove container ${id}" >&2
+            failed=1
+        fi
+    done <<<"${ids}"
+
+    if [ "${failed}" -ne 0 ]; then
+        exit 1
+    fi
+    echo "Done. Rebuild the image with: just build-sandbox"
+
 # Measure run_shell_command tool performance
 measure:
     @echo "=== Measuring run_shell_command Tool Performance ==="

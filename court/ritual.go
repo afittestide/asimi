@@ -779,6 +779,9 @@ type RitualRunner struct {
 	// tab, the ritual pauses: the step context is cancelled (stopping the
 	// LLM stream) but the ritual goroutine blocks on pauseChan until
 	// resumeChan fires (:continue) or the parent context is cancelled (:abort).
+	// spawnedWG counts goroutines the runner itself spawns (report_failure)
+	// that a quiescence join must also wait for (edict 1177).
+	spawnedWG   sync.WaitGroup
 	pauseMu     sync.Mutex
 	pauseChans  map[string]chan struct{}           // keyed by channelID ("e633")
 	stepCancels map[string]context.CancelCauseFunc // keyed by channelID — cancels the active step's context with a cause
@@ -1287,17 +1290,20 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 		if err != nil {
 			exec.State = RitualStateFailed
 			r.saveExecution(exec)
-			exec.Notify(RitualStepMsg{
-				StepName: raw,
-				Status:   "ritual_failed",
-				Message:  describeFailure(err, ctx),
-			})
 			exec.markFailureNotified()
 			r.emitEvent(execKey, storage.EventRitualFailed, storage.JSON{
 				"ritual":       exec.RitualName,
 				"execution_id": exec.ID,
 				"step":         raw,
 				"error":        describeFailure(err, ctx),
+			})
+			// The terminal notification goes out AFTER the last durable write:
+			// a run that exits on this message must not race the writes that
+			// follow it (edict 1177).
+			exec.Notify(RitualStepMsg{
+				StepName: raw,
+				Status:   "ritual_failed",
+				Message:  describeFailure(err, ctx),
 			})
 			return fmt.Errorf("background given %q failed: %w", raw, err)
 		}
@@ -1332,17 +1338,18 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 				Error:     err.Error(),
 				Formatted: raw,
 			})
-			exec.Notify(RitualStepMsg{
-				StepName: entry.Key,
-				Status:   "ritual_failed",
-				Message:  describeFailure(err, ctx),
-			})
 			exec.markFailureNotified()
 			r.emitEvent(execKey, storage.EventRitualFailed, storage.JSON{
 				"ritual":       exec.RitualName,
 				"execution_id": exec.ID,
 				"step":         entry.Key,
 				"error":        describeFailure(err, ctx),
+			})
+			// Terminal notification last, after the last durable write (edict 1177).
+			exec.Notify(RitualStepMsg{
+				StepName: entry.Key,
+				Status:   "ritual_failed",
+				Message:  describeFailure(err, ctx),
 			})
 			return withContextCause(fmt.Errorf("background given %q failed: %w", raw, err), ctx)
 		}
@@ -1501,12 +1508,6 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 				exec.RevisionPass = false
 				exec.State = RitualStateFailed
 				r.saveExecution(exec)
-				exec.Notify(RitualStepMsg{
-					StepName:  step.Name,
-					StepIndex: exec.CurrentStep,
-					Status:    "ritual_failed",
-					Message:   describeFailure(err, ctx),
-				})
 				exec.markFailureNotified()
 				// Emit ritual_failed Tian event
 				lastStepOutput := getLastStepOutput(exec)
@@ -1516,6 +1517,13 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 					"step":             step.Name,
 					"error":            describeFailure(err, ctx),
 					"last_step_output": lastStepOutput,
+				})
+				// Terminal notification last, after the last durable write (edict 1177).
+				exec.Notify(RitualStepMsg{
+					StepName:  step.Name,
+					StepIndex: exec.CurrentStep,
+					Status:    "ritual_failed",
+					Message:   describeFailure(err, ctx),
 				})
 				return err
 			}
@@ -1641,11 +1649,6 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 
 	duration := time.Since(exec.CreatedAt).Round(time.Millisecond)
 
-	exec.Notify(RitualStepMsg{
-		StepIndex: len(exec.def.Steps),
-		Status:    "ritual_completed",
-		Message:   duration.String(),
-	})
 	// Emit ritual_completed Tian event
 	lastStepOutput := getLastStepOutput(exec)
 	r.emitEvent(execKey, storage.EventRitualCompleted, storage.JSON{
@@ -1660,6 +1663,15 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 		"execution_id", exec.ID,
 		"edict_id", exec.EdictID,
 		"duration", duration)
+
+	// The terminal notification goes out AFTER the run's last durable write:
+	// a caller that exits the run on this message must not race the writes
+	// that precede it (edict 1177).
+	exec.Notify(RitualStepMsg{
+		StepIndex: len(exec.def.Steps),
+		Status:    "ritual_completed",
+		Message:   duration.String(),
+	})
 
 	return nil
 }
@@ -2968,7 +2980,11 @@ func (r *RitualRunner) invokeReportFailure(ctx context.Context, exec *RitualExec
 		"step_name":   step.Name,
 		"error":       err.Error(),
 	}
+	// Tracked on the runner so a join waits for it too: a report_failure
+	// goroutine writes into the DB and is part of the run's unwinding (e1177).
+	r.spawnedWG.Add(1)
 	go func() {
+		defer r.spawnedWG.Done()
 		failKey := exec.EdictKey()
 		failExec, startErr := r.Start(ctx, "report_failure", failKey, inputs, nil)
 		if startErr != nil {

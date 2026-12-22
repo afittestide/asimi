@@ -296,7 +296,7 @@ func (r *RitualRunner) prepareWorktree(ctx context.Context, exec *RitualExecutio
 	if exec.runner == nil {
 		return nil, fmt.Errorf("prepare_worktree: no runner configured")
 	}
-	abs, rel, branch, _, err := worktree.Ensure(ctx, exec.runner, root, exec.EdictID, r.ignoreCopyGlobs())
+	abs, rel, branch, _, err := worktree.Ensure(ctx, exec.runner, exec.ChannelID(), root, exec.EdictID, r.ignoreCopyGlobs())
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +331,7 @@ func (r *RitualRunner) checkEdictBranch(ctx context.Context, exec *RitualExecuti
 	if runner == nil {
 		return nil, fmt.Errorf("check_edict_branch: no runner configured")
 	}
-	if !worktree.RefExists(ctx, runner, root, "refs/heads/"+branch) {
+	if !worktree.RefExists(ctx, runner, exec.ChannelID(), root, "refs/heads/"+branch) {
 		return nil, fmt.Errorf(
 			"edict has no branch to merge: %s is not a ref in %s — nothing to land, the ritual must not retry",
 			branch, root)
@@ -432,7 +432,7 @@ func (r *RitualRunner) mergeEdictWorktree(ctx context.Context, exec *RitualExecu
 		r.sweepLingWorktrees(ctx, exec.EdictID)
 	}
 
-	err := worktree.SquashMergeToDefault(ctx, runner, root, abs, branch, msg)
+	err := worktree.SquashMergeToDefault(ctx, runner, exec.ChannelID(), root, abs, branch, msg)
 	if worktree.LooseObjectCorrupt(err) {
 		// A torn read of a just-written loose object, not disk rot. Clear any
 		// stale rebase state first — git refuses a fresh rebase while a
@@ -440,11 +440,11 @@ func (r *RitualRunner) mergeEdictWorktree(ctx context.Context, exec *RitualExecu
 		// once. No loop (e984).
 		r.logger.Warn("retrying worktree merge after a corrupt loose object",
 			"edict", exec.EdictID, "err", err)
-		if abortErr := worktree.AbortRebase(ctx, runner, abs); abortErr != nil {
+		if abortErr := worktree.AbortRebase(ctx, runner, exec.ChannelID(), abs); abortErr != nil {
 			r.logger.Error("could not clear stale rebase state before retry",
 				"edict", exec.EdictID, "err", abortErr)
 		} else {
-			err = worktree.SquashMergeToDefault(ctx, runner, root, abs, branch, msg)
+			err = worktree.SquashMergeToDefault(ctx, runner, exec.ChannelID(), root, abs, branch, msg)
 		}
 	}
 	if err != nil {
@@ -452,7 +452,7 @@ func (r *RitualRunner) mergeEdictWorktree(ctx context.Context, exec *RitualExecu
 		// after the `resolving` turn. Do NOT remove the worktree.
 		return fmt.Errorf("land worktree: %w", err)
 	}
-	if err := worktree.Remove(ctx, runner, root, abs, branch); err != nil {
+	if err := worktree.Remove(ctx, runner, exec.ChannelID(), root, abs, branch); err != nil {
 		// The work landed; only cleanup failed. The worktree is left intact
 		// for inspection. Record that the merge itself succeeded so the
 		// terminal failure event is explicit about which case this is — a

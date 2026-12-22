@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -1617,4 +1618,485 @@ func TestShellCommandResult_CleanedBeforePrefixAndRawHistoryRaw(t *testing.T) {
 	raw := strings.Join(chat.GetRawHistory(), "\n")
 	assert.Contains(t, raw, "2824/10459)\rUpdating files",
 		"raw history must stay byte-for-byte raw")
+}
+
+// ===== Per-Message Render Cache Tests (edict 1185) =====
+
+// renderUncachedContent reproduces the pre-cache UpdateContent body verbatim,
+// including the indent pass inline, and returns the assembled content. It is
+// the oracle the cached path's viewport must match exactly.
+func renderUncachedContent(c *ChatComponent) string {
+	var messageViews []string
+	for msgIdx, msg := range c.Messages {
+		msg := msg
+		var rendered string
+		message := msg.Content
+		if msg.Table != nil {
+			rendered = c.renderTableMessage(sanitizeTableMessage(msg.Table), msg.Owner)
+		} else {
+			message = sanitizeMessageContent(message)
+			rendered = c.renderSystemMessage(message, msg.Type, msg.Owner)
+		}
+		if msg.Indent > 0 {
+			isLastAtIndent := msgIdx == len(c.Messages)-1 || c.Messages[msgIdx+1].Indent < msg.Indent
+			indent := strings.Repeat(treeMidPrefix, msg.Indent)
+			lines := strings.Split(rendered, "\n")
+			var nonEmptyLines []string
+			for _, line := range lines {
+				if strings.TrimSpace(line) != "" {
+					nonEmptyLines = append(nonEmptyLines, line)
+				}
+			}
+			lines = nonEmptyLines
+			for lineIdx, line := range lines {
+				if line != "" {
+					if isLastAtIndent && lineIdx == len(lines)-1 {
+						finalIndent := strings.Repeat(treeMidPrefix, msg.Indent-1) + treeFinalPrefix
+						lines[lineIdx] = finalIndent + line
+					} else {
+						lines[lineIdx] = indent + line
+					}
+				}
+			}
+			rendered = strings.Join(lines, "\n")
+		}
+		messageViews = append(messageViews, rendered)
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, messageViews...)
+}
+
+// uncachedView renders the oracle content through a copy of the component's
+// viewport (same width/height and scroll behaviour), yielding the exact view a
+// cache-free UpdateContent would have produced.
+func uncachedView(c *ChatComponent) string {
+	vp := c.Viewport
+	vp.SetContent(renderUncachedContent(c))
+	if c.AutoScroll && !c.UserScrolled {
+		vp.GotoBottom()
+	}
+	return vp.View()
+}
+
+// renderDelta returns how many message bodies the last UpdateContent rendered.
+func renderDelta(before, after int) int { return after - before }
+
+// buildRepresentativeChat fills chat through the public adders with every
+// message type the renderer handles, so the equivalence test covers them all.
+func buildRepresentativeChat(chat *ChatComponent) {
+	chat.Clear()
+	chat.AddGreetingMessage("Welcome to the Court")
+	chat.AddUserMessage("please summarise the ledger")
+	chat.AddAIChunkOwned("thinking", "ling-a", "forge")
+	chat.AddThinkingChunkOwned("weighing evidence", "ling-a", "forge")
+	chat.AddAIChunkOwned("answer body", "ling-a", "forge")
+	chat.FinalizeLingAIMessages("ling-a")
+	chat.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID: "c1", LingID: "ling-a", MinisterID: "forge",
+		Formatted: "read_file(a.go)",
+	})
+	chat.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID: "c1", LingID: "ling-a", MinisterID: "forge",
+		Formatted: "read_file(a.go)", Result: "ok",
+	})
+	chat.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID: "c2", LingID: "ling-b", MinisterID: "judge",
+		Formatted: "run_shell_command(go test)",
+	})
+	chat.HandleToolCallError(runners.ToolCallErrorMsg{
+		CallID: "c2", LingID: "ling-b", MinisterID: "judge",
+		Formatted: "run_shell_command(go test)", Error: "exit status 1",
+	})
+	chat.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID: "c-md", LingID: "ling-b", MinisterID: "judge",
+		Formatted: "edict", Result: `{"format":"markdown","content":"# Heading\n\nbody"}`,
+	})
+	chat.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID: "c-tbl", LingID: "ling-a", MinisterID: "forge",
+		Formatted: "Found 1 events",
+		Result: `{"format":"markdown_table","title":"Heaven Ledger",` +
+			`"columns":["id","detail"],"rows":[["1","ritual_started"]]}`,
+	})
+	chat.AddShellCommandInput("git status")
+	chat.AddShellCommandResult(shellCommandResultMsg{
+		command: "git status", output: "clean\nsecond line\n", exitCode: "0",
+	})
+	chat.UpdateContent()
+}
+
+// TestUpdateContent_SingleMessageChangeRendersOnlyThatMessage covers
+// acceptance criterion 1: mutating one message's content and flushing renders
+// that one message, not N.
+func TestUpdateContent_SingleMessageChangeRendersOnlyThatMessage(t *testing.T) {
+	chat := NewChatComponent(80, 20, true)
+	chat.Clear()
+	for i := 0; i < 20; i++ {
+		chat.AppendStringMessage(fmt.Sprintf("message number %d", i))
+	}
+	chat.UpdateContent()
+
+	chat.Messages[7].Content = "message number 7, edited"
+	before := chat.messageRenders
+	chat.UpdateContent()
+	assert.Equal(t, 1, renderDelta(before, chat.messageRenders),
+		"a single-message change must render exactly one message view")
+}
+
+// TestUpdateContent_UnchangedFlushRendersNothing covers criterion 3: a flush
+// with no message changed does no renderer work and reproduces the viewport
+// byte-for-byte.
+func TestUpdateContent_UnchangedFlushRendersNothing(t *testing.T) {
+	chat := NewChatComponent(80, 20, true)
+	buildRepresentativeChat(chat)
+
+	first := chat.Viewport.View()
+	before := chat.messageRenders
+	chat.UpdateContent()
+	assert.Equal(t, 0, renderDelta(before, chat.messageRenders),
+		"an unchanged flush must render zero messages")
+	assert.Equal(t, first, chat.Viewport.View(),
+		"an unchanged flush must reproduce the same viewport content")
+}
+
+// TestUpdateContent_ResizeInvalidatesEverything covers criterion 2: a width
+// change re-renders every message and matches the uncached rendering at the
+// new width.
+func TestUpdateContent_ResizeInvalidatesEverything(t *testing.T) {
+	chat := NewChatComponent(80, 20, true)
+	buildRepresentativeChat(chat)
+
+	before := chat.messageRenders
+	chat.SetSize(40, 20)
+	assert.Equal(t, len(chat.Messages), renderDelta(before, chat.messageRenders),
+		"a resize must re-render every message")
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"the resized viewport must equal the uncached rendering at the new width")
+}
+
+// TestUpdateContent_IndentBlockEndCoversNeighbourChange covers criterion 4:
+// appending a deeper message flips the previous message's final-line prefix
+// from the block-end prefix to the continuing prefix, and popping restores it.
+func TestUpdateContent_IndentBlockEndCoversNeighbourChange(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+
+	chat.Messages = append(chat.Messages,
+		ChatMessage{Content: "block line", Indent: 1, Type: MessageTypeSystem},
+		ChatMessage{Content: "first child", Indent: 2, Type: MessageTypeSystem},
+	)
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+
+	// Append a deeper sibling: the previous message is no longer the last at
+	// its indent, so its final line must swap treeFinalPrefix for treeMidPrefix.
+	chat.Messages = append(chat.Messages,
+		ChatMessage{Content: "second child", Indent: 2, Type: MessageTypeSystem})
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+	assert.NotContains(t, chat.Viewport.View(), treeFinalPrefix+"first child",
+		"a mid-block message must not keep the block-end prefix")
+
+	// Pop it again: the first child becomes last at its indent again.
+	chat.Messages = chat.Messages[:len(chat.Messages)-1]
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+	assert.Contains(t, chat.Viewport.View(), treeFinalPrefix+"first child",
+		"popping the deeper sibling must restore the block-end prefix")
+}
+
+// TestUpdateContent_StructuralMutationKeepsIndicesHonest covers criterion 5:
+// an interior removal and TruncateTo shift indices, and Clear resets the cache,
+// all leaving the viewport identical to the uncached render.
+func TestUpdateContent_StructuralMutationKeepsIndicesHonest(t *testing.T) {
+	chat := NewChatComponent(80, 20, true)
+	buildRepresentativeChat(chat)
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+
+	// Interior removal via dropShellStream's message-slice effect.
+	chat.Clear()
+	chat.AddShellCommandInput("cmd")
+	chat.AppendShellProgress("cmd", "live output\n")
+	chat.AddMessage("after the block")
+	chat.UpdateContent()
+	require.True(t, chat.hasShellStream)
+	chat.dropShellStream("cmd")
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"interior removal must not serve an entry for the shifted message")
+
+	chat.Clear()
+	buildRepresentativeChat(chat)
+	chat.TruncateTo(3)
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"TruncateTo must leave the viewport identical to the uncached render")
+
+	chat.Clear()
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"Clear must reset the cache with the messages")
+}
+
+// TestUpdateContent_NewLingOrdinalCoversOwnerChange covers criterion 6: a
+// message whose owner receives a new ordinal renders with its [L<n>] prefix,
+// and an already-rendered message is invalidated when its owner's ordinal is
+// assigned.
+func TestUpdateContent_NewLingOrdinalCoversOwnerChange(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+	chat.Messages = append(chat.Messages,
+		ChatMessage{Content: "owned block", Indent: 0, Type: MessageTypeSystem})
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+
+	// Attribute the rendered message; it must be invalidated and pick up [L1].
+	chat.Messages[0].Owner = "ling-new"
+	chat.UpdateContent()
+	assert.Contains(t, chat.Viewport.View(), "[L1] owned block",
+		"a message attributed after rendering must re-render with its ordinal")
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+}
+
+// TestUpdateContent_LingNumberingOrderIsCacheIndependent covers criterion 7:
+// ordinals are handed out in message order regardless of cache state, and a
+// cache hit never suppresses an assignment.
+func TestUpdateContent_LingNumberingOrderIsCacheIndependent(t *testing.T) {
+	// Build the same transcript twice: one where the first ling's block is
+	// already rendered (cached) before the second ling arrives, and one where
+	// nothing was flushed until the end.
+	incremental := NewChatComponent(80, 20, false)
+	incremental.Clear()
+	incremental.AddAIChunkOwned("first ling answer", "ling-a", "forge")
+	incremental.UpdateContent() // caches ling-a as L1
+	incremental.AddAIChunkOwned("second ling answer", "ling-b", "judge")
+	incremental.UpdateContent()
+
+	batched := NewChatComponent(80, 20, false)
+	batched.Clear()
+	batched.AddAIChunkOwned("first ling answer", "ling-a", "forge")
+	batched.AddAIChunkOwned("second ling answer", "ling-b", "judge")
+	batched.UpdateContent()
+
+	assert.Equal(t, incremental.lingOrdinals, batched.lingOrdinals,
+		"ling numbering must be cache-independent")
+	assert.Equal(t, "[L1] ", incremental.lingPrefix("ling-a"))
+	assert.Equal(t, "[L2] ", incremental.lingPrefix("ling-b"))
+	assert.Equal(t, uncachedView(batched), batched.Viewport.View())
+}
+
+// TestUpdateContent_OutputEquivalence covers criterion 8: for a representative
+// chat built through the public adders, the cached path is byte-identical to
+// the uncached path across mutations and at two widths.
+func TestUpdateContent_OutputEquivalence(t *testing.T) {
+	chat := NewChatComponent(80, 20, true)
+	buildRepresentativeChat(chat)
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"initial render must equal the uncached path")
+
+	// Mutate one message, append, and resize; compare at each step.
+	chat.Messages[2].Content += " (streamed more)"
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+
+	chat.AppendShellProgress("git status", "modified: chat.go\n")
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+
+	chat.SetSize(30, 20)
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"narrow width must equal the uncached path")
+
+	chat.SetSize(110, 20)
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"wide width must equal the uncached path")
+}
+
+// TestUpdateContent_RenderWorkIndependentOfMessageCount covers criterion 9
+// deterministically: for a fixed-size single-message change, the number of
+// per-message body renders is 1 regardless of how many messages the chat
+// holds. (The whole-transcript JoinVertical/SetContent stays O(total bytes) and
+// is out of scope.)
+func TestUpdateContent_RenderWorkIndependentOfMessageCount(t *testing.T) {
+	for _, n := range []int{10, 200} {
+		chat := NewChatComponent(80, 20, false)
+		chat.Clear()
+		for i := 0; i < n; i++ {
+			chat.AppendStringMessage(fmt.Sprintf("message %d", i))
+		}
+		chat.UpdateContent()
+
+		chat.Messages[n/2].Content = "edited"
+		before := chat.messageRenders
+		chat.UpdateContent()
+		assert.Equal(t, 1, renderDelta(before, chat.messageRenders),
+			"with %d messages, one message's change must render exactly one view", n)
+	}
+}
+
+// BenchmarkUpdateContent_SingleMessageChange reports the per-message render
+// work for a single-message flush at two chat sizes. "renders/op" must stay
+// at 1 for both, showing the render work does not scale with N.
+func BenchmarkUpdateContent_SingleMessageChange(b *testing.B) {
+	for _, n := range []int{10, 200} {
+		b.Run(fmt.Sprintf("messages=%d", n), func(b *testing.B) {
+			chat := NewChatComponent(80, 20, false)
+			chat.Clear()
+			for i := 0; i < n; i++ {
+				chat.AppendStringMessage(fmt.Sprintf("message %d", i))
+			}
+			chat.UpdateContent()
+
+			renders := 0
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				chat.Messages[n/2].Content = fmt.Sprintf("edited %d", i)
+				before := chat.messageRenders
+				chat.UpdateContent()
+				renders += renderDelta(before, chat.messageRenders)
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(renders)/float64(b.N), "renders/op")
+		})
+	}
+}
+
+// TestUpdateContent_ThemeChangeInvalidatesAll covers the theme input: a new
+// theme must invalidate every cached render, so output is never painted in the
+// previous theme's colours.
+func TestUpdateContent_ThemeChangeInvalidatesAll(t *testing.T) {
+	prev := globalTheme
+	defer func() { globalTheme = prev }()
+	NewTheme()
+
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+	chat.AddAIChunk("themed body")
+	chat.AddUserMessage("themed prompt")
+	chat.UpdateContent()
+
+	before := chat.messageRenders
+	NewTheme()
+	chat.UpdateContent()
+	assert.Equal(t, len(chat.Messages), renderDelta(before, chat.messageRenders),
+		"a theme change must invalidate every cached render")
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"the re-rendered viewport must equal the uncached render")
+}
+
+// fullViewportContent renders the component's stored viewport content without
+// the height clip: View() only returns the visible window, so a stale render
+// above the fold would otherwise escape an equality check against the oracle.
+func fullViewportContent(chat *ChatComponent) string {
+	vp := chat.Viewport
+	vp.Height = 100000
+	vp.SetYOffset(0)
+	return vp.View()
+}
+
+// fullUncachedView is the unclipped viewport view of the uncached render,
+// using the same viewport geometry as fullViewportContent.
+func fullUncachedView(chat *ChatComponent) string {
+	vp := chat.Viewport
+	vp.Height = 100000
+	vp.SetContent(renderUncachedContent(chat))
+	vp.SetYOffset(0)
+	return vp.View()
+}
+
+// TestUpdateContent_MessageTypeChangeInvalidatesTheView covers the Type input
+// of the cache key: a streaming block that is finalized (Type AI -> AISuccess)
+// with its Content unchanged must re-render with the completed prefix, not keep
+// the streaming one.
+func TestUpdateContent_MessageTypeChangeInvalidatesTheView(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+	chat.AddAIChunkOwned("answer", "ling-a", "forge")
+	chat.UpdateContent()
+	require.Contains(t, chat.Viewport.View(), asimiPrefix,
+		"a streaming block carries the streaming prefix")
+
+	assert.False(t, chat.FinalizeLingAIMessages("ling-a"))
+	assert.Contains(t, chat.Viewport.View(), completeSuccessPrefix,
+		"a finalized block must pick up the completed prefix")
+	assert.NotContains(t, chat.Viewport.View(), asimiPrefix,
+		"the streaming prefix must not survive finalization")
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"the finalized view must equal the uncached render")
+}
+
+// TestUpdateContent_IndentChangeInvalidatesTheView covers the Indent input of
+// the view key: a message whose indentation changes (here, by shifting to a
+// different index over an identical Content) must re-run the indent pass, even
+// though its rendered body is identical to the entry that preceded it.
+func TestUpdateContent_IndentChangeInvalidatesTheView(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+	chat.Messages = append(chat.Messages,
+		ChatMessage{Content: "dup", Indent: 2, Type: MessageTypeSystem},
+		ChatMessage{Content: "dup", Indent: 1, Type: MessageTypeSystem},
+	)
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
+
+	// Removing the first message shifts the indent-1 message to index 0. Its
+	// body is byte-identical to the entry that was cached at index 0, so a
+	// view key that ignores Indent would serve the indent-2 rendering.
+	chat.Messages = chat.Messages[1:]
+	chat.UpdateContent()
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"the shifted message must be re-indented, not served the indent-2 entry")
+	assert.NotContains(t, chat.Viewport.View(), treeMidPrefix+" "+treeFinalPrefix,
+		"an indent-2 prefix must not survive on an indent-1 message")
+}
+
+// TestUpdateContent_TableEnvelopeMutationInvalidatesTheView covers the raw
+// table envelope input of the cache key: the envelope's cells are the source of
+// truth for a table render, so mutating a cell must re-lay-out the table.
+func TestUpdateContent_TableEnvelopeMutationInvalidatesTheView(t *testing.T) {
+	chat := NewChatComponent(80, 20, true)
+	chat.Clear()
+	chat.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID: "t-mut", LingID: "ling-a", MinisterID: "forge", Formatted: "Found rows",
+		Result: `{"format":"markdown_table","title":"T","columns":["id"],"rows":[["before_cell"]]}`,
+	})
+	chat.UpdateContent()
+	require.Contains(t, chat.Viewport.View(), "before_cell")
+
+	idx := -1
+	for i := range chat.Messages {
+		if chat.Messages[i].Table != nil {
+			idx = i
+		}
+	}
+	require.NotEqual(t, -1, idx, "the table envelope must be retained on the message")
+	chat.Messages[idx].Table.Env.Rows[0][0] = "after_cell"
+	chat.UpdateContent()
+
+	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
+		"a table cell change must re-lay-out the table")
+	assert.Contains(t, chat.Viewport.View(), "after_cell",
+		"the mutated cell must be what renders")
+	assert.NotContains(t, chat.Viewport.View(), "before_cell",
+		"the stale cell must not survive the cache")
+}
+
+// TestUpdateContent_FullTranscriptEquivalenceIgnoresViewportClip is the
+// whole-transcript version of the output-equivalence criterion: it compares the
+// unclipped viewport content against the uncached oracle after a transcript
+// grows past the window, so a stale render above the fold cannot hide.
+func TestUpdateContent_FullTranscriptEquivalenceIgnoresViewportClip(t *testing.T) {
+	chat := NewChatComponent(80, 20, true)
+	buildRepresentativeChat(chat)
+	chat.Messages[2].Content += " (streamed more)"
+	chat.UpdateContent()
+	chat.AppendShellProgress("git status", "modified: chat.go\n")
+	chat.UpdateContent()
+	require.Greater(t, strings.Count(renderUncachedContent(chat), "\n")+1, chat.Viewport.Height,
+		"the transcript must exceed the window so the clip is exercised")
+
+	assert.Equal(t, fullUncachedView(chat), fullViewportContent(chat),
+		"the full cached transcript must equal the uncached render line for line")
+
+	chat.Messages[1].Content = "an edited top-of-transcript message"
+	chat.UpdateContent()
+	assert.Equal(t, fullUncachedView(chat), fullViewportContent(chat),
+		"an edit above the fold must still invalidate its cached entry")
 }

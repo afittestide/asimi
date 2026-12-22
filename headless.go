@@ -105,8 +105,13 @@ func runHeadlessModeImpl() int {
 	// landings takes many minutes; the guard exists only against a wedged
 	// run, and composes with the per-request provider watchdogs in the
 	// Session.
+	// joinCtx bounds the ritual join below: a watchdog abort must not be
+	// defeated by a wedged ritual goroutine the join is waiting on (e1177).
+	joinCtx, cancelJoin := context.WithCancel(ctx)
+	defer cancelJoin()
 	watchdog := time.AfterFunc(headlessRunWatchdog, func() {
 		fmt.Fprintf(os.Stderr, "asimi: headless watchdog fired after %s; aborting\n", headlessRunWatchdog)
+		cancelJoin()
 		sink.finish(1)
 	})
 	defer watchdog.Stop()
@@ -122,7 +127,7 @@ func runHeadlessModeImpl() int {
 			fmt.Fprintf(os.Stderr, "asimi: failed to submit prompt: %v\n", err)
 			return 1
 		}
-		return sink.wait()
+		return sink.waitAndJoin(joinCtx)
 	}
 
 	// Event-driven run (--event): feed the event to the court like any
@@ -138,12 +143,19 @@ func runHeadlessModeImpl() int {
 		eventType, _ := eventPayload["type"].(string)
 		githubDelivery, _ := eventPayload["github_delivery"].(string)
 		fmt.Fprintf(sink.out(), "asimi: no ritual matched webhook (type=%q, github_delivery=%q)\n", eventType, githubDelivery)
+		// No matched ritual, but court_started may have started one (a
+		// project or user rituals.yaml can trigger on it), and the invariant
+		// is over the run, not over one exit (edict 1177).
+		if err := c.WaitRitualQuiescence(joinCtx); err != nil {
+			fmt.Fprintf(sink.errOut(), "asimi: ritual goroutine did not unwind before exit: %v\n", err)
+			return 1
+		}
 		return 0
 	}
 
 	sink.armEventRituals(matched)
 	c.PublishEvent(c.CourtEdictKey(), storage.EventWebhook, eventPayload)
-	return sink.wait()
+	return sink.waitAndJoin(joinCtx)
 }
 
 // webhookDelivery is the online service's --event shape: a flat delivery
@@ -375,6 +387,27 @@ func (s *headlessSink) drain(events <-chan any) {
 // wait blocks until the ritual completes or fails.
 func (s *headlessSink) wait() int {
 	return <-s.done
+}
+
+// waitAndJoin waits for the sink's exit code and then joins the ritual
+// goroutines the run started. The sink exits on the terminal ritual message,
+// which the runner sends before its deferred per-edict unlock and before the
+// goroutine retires — and before any runner-spawned report_failure goroutine
+// has finished — so returning on the sink alone can hand the run's HOME back
+// while a ritual is still unwinding (edict 1177). The join is bounded by
+// joinCtx so the watchdog can still abort a wedged run; a bound that expires
+// with a ritual still unwinding is reported and turns a would-be 0 into 1.
+func (s *headlessSink) waitAndJoin(joinCtx context.Context) int {
+	code := s.wait()
+	if s.court != nil {
+		if err := s.court.WaitRitualQuiescence(joinCtx); err != nil {
+			fmt.Fprintf(s.errOut(), "asimi: ritual goroutine did not unwind before exit: %v\n", err)
+			if code == 0 {
+				code = 1
+			}
+		}
+	}
+	return code
 }
 
 // handle processes a single court event message.

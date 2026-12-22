@@ -1181,7 +1181,7 @@ func handleGatesCommand(model *TUIModel, args []string) tea.Cmd {
 // resolveSwitchTarget maps a `:switch` target to its branch and worktree.
 // It is a variable so tests can drive the handler without invoking git.
 var resolveSwitchTarget = func(ctx context.Context, root, target string) (worktree.ResolvedTarget, error) {
-	return worktree.Resolve(ctx, runners.NewHostRunner(0, root), root, target)
+	return worktree.Resolve(ctx, runners.NewHostRunner(0, root), "", root, target)
 }
 
 // handleSwitchCommand moves the whole Court to a branch or edict worktree in
