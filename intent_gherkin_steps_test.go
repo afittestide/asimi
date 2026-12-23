@@ -368,8 +368,10 @@ func registerEdictChatStepDefs(ctx *godog.ScenarioContext, t *testing.T) {
 		return nil
 	})
 
-	ctx.Step(`^RestoreMinisterSession is called without a channel ID$`, func() error {
+	ctx.Step(`^RestoreMinisterSession is called with the active tab as its channel ID$`, func() error {
 		assert.Len(t, s.mock.restoreMinisterSessions, 1)
+		require.Len(t, s.mock.restoreMinisterSessionChannels, 1)
+		assert.Equal(t, s.model.tabs.ActiveTab().Target, s.mock.restoreMinisterSessionChannels[0])
 		return nil
 	})
 }

@@ -3959,18 +3959,18 @@ type mockCourtClient struct {
 	ensureWorktreeFn   func(uint) (string, error)
 	ensuredWorktreeIDs []uint
 
-	setIntentFn             func(uint, string) error
-	snapshot                court.Snapshot
-	getZhengmingFn          func(string) (*storage.Zhengming, error)
-	dismissZhengmingFn      func(string, string) error
-	dismissedZhengming      []dismissedZhengming
-	submitPromptTarget      string
-	submitPromptMsg         string
-	submitPromptChanID      string
-	submitPromptEdictKey    storage.EdictKey
-	submitPromptCalls       int
-	resetMinisterSessionIDs []string
-	restoreMinisterSessions []string
+	setIntentFn                    func(uint, string) error
+	snapshot                       court.Snapshot
+	getZhengmingFn                 func(string) (*storage.Zhengming, error)
+	dismissZhengmingFn             func(string, string) error
+	dismissedZhengming             []dismissedZhengming
+	submitPromptTarget             string
+	submitPromptMsg                string
+	submitPromptChanID             string
+	submitPromptEdictKey           storage.EdictKey
+	submitPromptCalls              int
+	resetMinisterSessionIDs        []string
+	restoreMinisterSessions        []string
 	restoreMinisterSessionChannels []string
 
 	// `:!` shell command harness (issues #169/#170): shellCalls records
@@ -6360,9 +6360,10 @@ func TestHandleSessionSelected_EmptyTabTypeStaysOnCurrentTab(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 
-	// Start on the chancellor tab
-	model.tabs.SwitchToTabType("secretary")
-	require.Equal(t, "secretary", string(model.tabs.ActiveTab().Type))
+	// Start on a non-secretary tab so a switch to the default would be visible
+	model.tabs.SwitchToTabType("forge")
+	require.Equal(t, "forge", string(model.tabs.ActiveTab().Type))
+	before := len(model.tabs.tabs)
 
 	// Session with no TabType — should not switch
 	session := &court.Session{
@@ -6371,8 +6372,9 @@ func TestHandleSessionSelected_EmptyTabTypeStaysOnCurrentTab(t *testing.T) {
 	}
 	model.handleSessionSelected(session)
 
-	assert.Equal(t, "secretary", string(model.tabs.ActiveTab().Type),
+	assert.Equal(t, "forge", string(model.tabs.ActiveTab().Type),
 		"empty TabType should not cause a tab switch")
+	assert.Len(t, model.tabs.tabs, before, "empty TabType should not open a tab")
 }
 
 func TestHandleSessionSelected_NilSessionIsNoOp(t *testing.T) {

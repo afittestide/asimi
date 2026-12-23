@@ -301,6 +301,7 @@ func TestHandleSessionSelected_NonEmptyDestinationOpensNewTab(t *testing.T) {
 	assert.Equal(t, "forge-2", model.tabs.ActiveTab().Target, "session should land on a fresh forge tab")
 	assert.Equal(t, "old forge history", model.tabs.TabByTarget("forge").Content.Chat.Messages[0].Content)
 	assert.Equal(t, "resumed answer", model.tabs.ActiveTab().Content.Chat.Messages[0].Content)
+	require.Equal(t, []string{"forge"}, mock.restoreMinisterSessions)
 	require.Equal(t, []string{"forge-2"}, mock.restoreMinisterSessionChannels)
 }
 
@@ -328,6 +329,45 @@ func TestHandleSessionSelected_NonActiveDestinationWithHistoryOpensNewTab(t *tes
 		"resume must not clear the unrelated active tab")
 	assert.Equal(t, "resumed answer", model.tabs.ActiveTab().Content.Chat.Messages[0].Content)
 	require.Equal(t, []string{"forge-2"}, mock.restoreMinisterSessionChannels)
+}
+
+func TestHandleSessionSelected_StreamingDestinationOpensNewTab(t *testing.T) {
+	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
+	model.tabs.DismissWelcome()
+	forge := model.tabs.TabByTarget("forge")
+	forge.Streaming = true
+	model.tabs.SwitchToTarget("secretary")
+	before := len(model.tabs.tabs)
+
+	session := testSession("resume-streaming", "Hard nut", time.Now(), "resumed answer")
+	session.TabType = "forge"
+	model.handleSessionSelected(session)
+	drainResumePager(model)
+
+	assert.Len(t, model.tabs.tabs, before+1, "a streaming destination must not be reused")
+	assert.Equal(t, "forge-2", model.tabs.ActiveTab().Target)
+	assert.True(t, forge.Streaming, "the streaming tab must be left alone")
+	require.Equal(t, []string{"forge-2"}, mock.restoreMinisterSessionChannels)
+}
+
+func TestHandleSessionSelected_NoSameTypeTabCreatesTab(t *testing.T) {
+	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
+	model.tabs.DismissWelcome()
+	before := len(model.tabs.tabs)
+
+	session := testSession("resume-unknown-minister", "Hard nut", time.Now(), "resumed answer")
+	session.TabType = "unknownminister"
+	model.handleSessionSelected(session)
+	drainResumePager(model)
+
+	assert.Len(t, model.tabs.tabs, before+1, "an unknown minister type should get a new tab")
+	assert.Equal(t, "unknownminister", string(model.tabs.ActiveTab().Type))
+	require.Equal(t, []string{"unknownminister"}, mock.restoreMinisterSessions)
+	require.Equal(t, []string{"unknownminister"}, mock.restoreMinisterSessionChannels)
 }
 
 func TestHandleSessionSelected_ActiveEmptyTabOfTypeIsPreferred(t *testing.T) {

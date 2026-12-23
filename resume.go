@@ -299,32 +299,35 @@ func (m *TUIModel) handleSessionSelected(session *court.Session) tea.Cmd {
 		tabType = ministers.Secretary
 	}
 	if m.creatingTab == "" {
-		// Normal resume: clear the edict key and reuse an empty tab of the
+		// Normal resume: clear the edict key. A session with no TabType keeps
+		// the current tab (no switch); otherwise reuse an empty tab of the
 		// session's type, preferring the active one, before opening a new tab.
 		m.currentEdictKey = storage.EdictKey{}
-		active := m.tabs.ActiveTab().Target
-		reuse := -1
-		for i := range m.tabs.tabs {
-			t := &m.tabs.tabs[i]
-			if t.Type != TabType(tabType) || t.Streaming || tabHasHistory(t) {
-				continue
+		if session.TabType != "" {
+			active := m.tabs.ActiveTab().Target
+			reuse := -1
+			for i := range m.tabs.tabs {
+				t := &m.tabs.tabs[i]
+				if t.Type != TabType(tabType) || t.Streaming || tabHasHistory(t) {
+					continue
+				}
+				if t.Target == active {
+					reuse = i
+					break
+				}
+				if reuse < 0 {
+					reuse = i
+				}
 			}
-			if t.Target == active {
-				reuse = i
-				break
+			if reuse >= 0 {
+				m.tabs.SwitchToTarget(m.tabs.tabs[reuse].Target)
+			} else {
+				label := ministers.LookupByID(m.tabs.defs, tabType).Label()
+				if label == "" {
+					label = tabType
+				}
+				m.tabs.Add(label, TabType(tabType), m.tabs.UniqueTarget(tabType))
 			}
-			if reuse < 0 {
-				reuse = i
-			}
-		}
-		if reuse >= 0 {
-			m.tabs.SwitchToTarget(m.tabs.tabs[reuse].Target)
-		} else {
-			label := ministers.LookupByID(m.tabs.defs, tabType).Label()
-			if label == "" {
-				label = tabType
-			}
-			m.tabs.Add(label, TabType(tabType), m.tabs.UniqueTarget(tabType))
 		}
 	} else {
 		// Edict tab restore: set edict key, stay on the tab
