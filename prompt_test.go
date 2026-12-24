@@ -1234,8 +1234,8 @@ func TestGateNotAnswerableUntilRendered(t *testing.T) {
 }
 
 // TestConsentGateRefusesBareEnter is the acceptance test for R2 (e1138): an
-// intent-consent gate is not answerable by a bare Enter. A bare Enter commits
-// the gate's only row — Chat — which parks the gate rather than answering it.
+// intent-consent gate is not answerable by a bare Enter. The gate renders no
+// option rows, so Enter with no pending y/n commits nothing at all.
 func TestConsentGateRefusesBareEnter(t *testing.T) {
 	prompt := NewPromptComponent(80, 10)
 	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
@@ -1248,29 +1248,128 @@ func TestConsentGateRefusesBareEnter(t *testing.T) {
 			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
 		}},
 	})
+	require.NotNil(t, prompt.answering)
+	assert.Empty(t, prompt.answering.Questions[0].Options,
+		"a deliberate-answer gate renders no option rows")
 	_ = prompt.View() // render it so it is answerable at all
 
-	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	require.NotNil(t, cmd, "a bare Enter must not answer a consent gate")
-	_, isAnswered := cmd().(AnsweredMsg)
-	assert.False(t, isAnswered, "a bare Enter must not answer a consent gate")
-	assert.Equal(t, AnsweringChatMsg{RequestID: "consent-enter"}, cmd(),
-		"a bare Enter commits the gate's only row, Chat")
-
-	// The hint is legible: it names what y, n, Enter and Esc do.
 	view := stripANSI(prompt.View())
+	assert.NotContains(t, view, "Chat", "a deliberate gate must not offer a Chat row")
+
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Nil(t, cmd, "a bare Enter commits nothing on a consent gate")
+
+	// The hint is legible: it names what y, n and Esc do.
 	assert.Contains(t, view, "y approve the intent", "the consent gate must name what y does")
 	assert.Contains(t, view, "n cancel the edict", "the consent gate must name what n does")
 	assert.Contains(t, view, "Esc dismisses", "the consent gate must name Esc as dismissal")
 
 	// An explicit n then Enter cancels; y then Enter approves.
-	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	require.Nil(t, cmd)
 	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	require.NotNil(t, cmd)
 	msg, ok := cmd().(AnsweredMsg)
 	require.True(t, ok)
+	assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
+
+	prompt = NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "consent-enter",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent for edict 7: short",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	_ = prompt.View()
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	require.Nil(t, cmd)
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	msg, ok = cmd().(AnsweredMsg)
+	require.True(t, ok)
 	assert.Equal(t, []string{tools.AnswerCancelEdict}, msg.Answers)
+}
+
+// TestDeliberateGateWithNoOptionsDoesNotPanic guards requirement 2 (e21): a
+// deliberate gate with zero option rows is a legal state. Cursor keys are a
+// no-op and Enter with no pending choice never indexes the empty slice.
+func TestDeliberateGateWithNoOptionsDoesNotPanic(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "zero-rows",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	_ = prompt.View()
+	require.Empty(t, prompt.answering.Questions[0].Options)
+
+	for _, key := range []tea.KeyMsg{
+		{Type: tea.KeyRunes, Runes: []rune{'j'}},
+		{Type: tea.KeyDown},
+		{Type: tea.KeyRunes, Runes: []rune{'k'}},
+		{Type: tea.KeyUp},
+		{Type: tea.KeyEnter},
+	} {
+		p, cmd := prompt.Update(key)
+		prompt = p
+		assert.Nil(t, cmd, "%s must commit nothing on a zero-option deliberate gate", key.String())
+	}
+	_ = prompt.View()
+	assert.Equal(t, "zero-rows", prompt.ActiveAnsweringRequest(), "the gate stays open")
+}
+
+// TestCommitAnswerWithNoOptionsCommitsNothing covers commitAnswer's empty-option
+// guard directly: a question with no rows never indexes an empty slice.
+func TestCommitAnswerWithNoOptionsCommitsNothing(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	state := &AnsweringState{
+		RequestID: "empty-rows",
+		Title:     "Zhengming",
+		Questions: []AnsweringQuestion{{Text: "Approve?", Selected: 0}},
+		Answers:   make([]string, 1),
+	}
+	prompt.EnterAnsweringMode(state)
+	_ = prompt.View()
+
+	_, cmd := prompt.commitAnswer(state, &state.Questions[0])
+	assert.Nil(t, cmd, "commitAnswer with no options commits nothing")
+	assert.Equal(t, "", state.Answers[0], "no answer is recorded")
+}
+
+// TestCursorKeysMoveTheSelectionOnAGateWithOptions cover the k/up and j/down
+// arms for a gate with option rows: the cursor wraps and never divides by zero.
+func TestCursorKeysMoveTheSelectionOnAGateWithOptions(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "rows-cursor",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Proceed?",
+			Options: []string{"Yes", "No"},
+		}},
+	})
+	_ = prompt.View()
+	require.Len(t, prompt.answering.Questions[0].Options, 3) // two wire + Chat
+
+	p, _ := prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	prompt = p
+	assert.Equal(t, 2, prompt.answering.Questions[0].Selected, "k wraps to the last option")
+	p, _ = prompt.Update(tea.KeyMsg{Type: tea.KeyUp})
+	prompt = p
+	assert.Equal(t, 1, prompt.answering.Questions[0].Selected, "up moves back one")
+	p, _ = prompt.Update(tea.KeyMsg{Type: tea.KeyDown})
+	prompt = p
+	assert.Equal(t, 2, prompt.answering.Questions[0].Selected, "down moves forward one")
 }
 
 // TestUnspecifiedKindAnswersByItsOwnOptions asserts an unlabelled gate fails
@@ -1586,11 +1685,7 @@ func TestUnspecifiedKindIsTreatedAsConsent(t *testing.T) {
 
 	_ = prompt.View() // render it
 	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	require.NotNil(t, cmd, "a bare Enter must not answer an unlabelled gate")
-	_, answered := cmd().(AnsweredMsg)
-	assert.False(t, answered, "a bare Enter must not answer an unlabelled gate")
-	assert.Equal(t, AnsweringChatMsg{RequestID: "unlabelled-gate"}, cmd(),
-		"a bare Enter commits the gate's only row, Chat")
+	assert.Nil(t, cmd, "a bare Enter commits nothing on an unlabelled gate")
 }
 
 // TestUnlabelledGateWithoutOptionsSaysItCannotBeConfirmed asserts a deliberate
@@ -1618,10 +1713,7 @@ func TestUnlabelledGateWithoutOptionsSaysItCannotBeConfirmed(t *testing.T) {
 	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	assert.Nil(t, cmd, "y is inert without a mapping")
 	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	require.NotNil(t, cmd)
-	_, answered := cmd().(AnsweredMsg)
-	assert.False(t, answered, "a bare Enter still must not answer it")
-	assert.Equal(t, AnsweringChatMsg{RequestID: "no-mapping-gate"}, cmd())
+	assert.Nil(t, cmd, "a bare Enter still commits nothing on a gate with no mapping")
 }
 
 // TestCtrlYOnOrdinaryGateIsInert pins the invariant that an ordinary gate

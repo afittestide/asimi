@@ -1024,16 +1024,21 @@ func (s *headlessSink) autoAnswerZhengming(msg court.ZhengmingPendingMsg) {
 	}()
 }
 
-// interactiveAnswerZhengming prints each question as a numbered menu to
-// stdout, reads the user's selection from stdin, and submits the answers
-// via HandleZhengmingResponse. Invalid input re-prompts the same question.
+// interactiveAnswerZhengming prints each question and reads the user's answer
+// from stdin, then submits the answers via HandleZhengmingResponse. A
+// deliberate-answer gate asks the same yes/no question the TUI does; any other
+// gate keeps its numbered menu. Invalid input re-prompts the same question.
 func (s *headlessSink) interactiveAnswerZhengming(msg court.ZhengmingPendingMsg) {
 	if s.court == nil {
 		return
 	}
 	answers := make([]string, len(msg.Questions))
 	for i, q := range msg.Questions {
-		answers[i] = s.promptQuestion(q)
+		if msg.Kind.IsDeliberateAnswer() {
+			answers[i] = s.promptDeliberateQuestion(msg.Kind, q)
+		} else {
+			answers[i] = s.promptQuestion(q)
+		}
 	}
 	answer := strings.Join(answers, "; ")
 	slog.Info("headless: interactive zhengming answered", "request_id", msg.RequestID, "answer", answer)
@@ -1042,6 +1047,56 @@ func (s *headlessSink) interactiveAnswerZhengming(msg court.ZhengmingPendingMsg)
 			slog.Error("headless: failed to answer zhengming", "error", err)
 		}
 	}()
+}
+
+// deliberateAnswers returns what a deliberate y and n commit for kind, mirroring
+// the TUI: the Ruler consent gate is bound to the kind's constants, an
+// unlabelled gate to its own options (never an invented wire constant).
+func deliberateAnswers(kind storage.ZhengmingKind, q storage.ZhengmingQuestion) (yes, no string) {
+	if kind.IsRulerConsent() {
+		return tools.AnswerApproveIntent, tools.AnswerCancelEdict
+	}
+	if len(q.Options) >= 2 {
+		return q.Options[0], q.Options[1]
+	}
+	return "", ""
+}
+
+// promptDeliberateQuestion asks a deliberate-answer gate the same yes/no
+// question the TUI does — no numbered option menu, only a deliberate y or n
+// accepted. A bare newline re-prompts: it never answers the gate.
+func (s *headlessSink) promptDeliberateQuestion(kind storage.ZhengmingKind, q storage.ZhengmingQuestion) string {
+	label := q.Text
+	if q.Summary != "" {
+		label = q.Summary
+	}
+	yes, no := deliberateAnswers(kind, q)
+	fmt.Fprintf(s.stdout, "\n%s\n", label)
+	if yes == "" || no == "" {
+		// No y/n mapping exists: y and n are inert, so only dismissal remains.
+		fmt.Fprintf(s.stdout, "this gate cannot be confirmed by y/n — Esc dismisses\n")
+		return tools.AnswerChat
+	}
+	for {
+		fmt.Fprintf(s.stdout, "y %s, n %s — type y or n and press Enter\n> ", yes, no)
+
+		var input string
+		_, err := fmt.Fscanln(s.stdin, &input)
+		if err != nil {
+			// EOF: no answer can be read; an empty line re-prompts instead.
+			if err == io.EOF {
+				return tools.AnswerChat
+			}
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(input)) {
+		case "y":
+			return yes
+		case "n":
+			return no
+		}
+		fmt.Fprintf(s.stdout, "Invalid answer. Please enter y or n.\n")
+	}
 }
 
 // promptQuestion prints a numbered menu for a single question and reads

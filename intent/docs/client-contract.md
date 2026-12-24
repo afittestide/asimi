@@ -373,20 +373,22 @@ Gates are the Ruler's sovereignty made operational. Four rules are normative.
 1. **Class comes from `kind`.** Never from option index, never from wording. A
    `.kind`-blind client once turned a bare Enter into a Ruler seal (e1138).
 2. **Consent requires a deliberate answer.** An intent-approval gate is
-   answered in two steps inside the answering dialog: a pending choice — `y` to
-   approve, `n` to cancel — then Enter commits it. The pending choice MUST be
-   visible before Enter. A bare Enter MUST NOT answer the gate, and the refusal
-   MUST be legible. Dismissal (`Esc`/`ctrl+c`) is never an answer and MUST
-   NOT map to cancellation.
-3. **"Chat" is a client-side option.** The TUI appends a *Chat* option to every
-   question at render time; it is not on the wire. Choosing it arms the next
-   typed prompt as that gate's answer — the Ruler's question reaches the
-   minister without answering. A client that does not reproduce this is still
-   conforming, but it removes the Ruler's only way to ask what a gate means
-   before deciding.
+   answered in two steps: a pending choice — `y` to approve, `n` to cancel —
+   then Enter commits it. The pending choice MUST be visible before Enter
+   commits. A bare Enter MUST NOT answer the gate, and the refusal MUST be
+   legible. Dismissal (`Esc`/`ctrl+c`) is never an answer and MUST NOT map to
+   cancellation.
+3. **"Chat" is a client-side option on non-deliberate gates.** A client
+   appends a *Chat* option to every non-deliberate question at render time; it
+   is not on the wire. Choosing it arms the next typed prompt as that gate's
+   answer — the Ruler's question reaches the minister without answering. A
+   deliberate-answer gate offers no Chat row. A client that does not reproduce
+   this is still conforming, but it removes the Ruler's only way to ask what a
+   gate means before deciding.
 4. **Dismissal is not an answer.** Dismissing records that the *Court* retired
-   the prompt. It must never surface as the Ruler having spoken. Likewise a
-   reconnect-triage summary states dispositions written, not intentions.
+   the prompt. It must never surface as the Ruler having spoken, never as a
+   cancellation, and never as an answer. Likewise a reconnect-triage summary
+   states dispositions written, not intentions.
 
 ---
 

@@ -12568,8 +12568,8 @@ func TestGateClassSurvivesOptionReordering(t *testing.T) {
 	require.NotNil(t, updated.prompt().answering)
 	assert.True(t, updated.prompt().answering.DeliberateAnswer,
 		"the intent gate is a DeliberateAnswer gate by its kind, whatever the wire order")
-	assert.Equal(t, []string{"Chat"}, updated.prompt().answering.Questions[0].Options,
-		"the only option a keypress can pick on an intent gate is Chat, whatever the wire order")
+	assert.Empty(t, updated.prompt().answering.Questions[0].Options,
+		"a deliberate gate renders no option rows, whatever the wire order")
 	// The answer mapping is bound to the kind, not to the reordered options.
 	assert.Equal(t, tools.AnswerApproveIntent, updated.prompt().answering.Questions[0].YesAnswer)
 	assert.Equal(t, tools.AnswerCancelEdict, updated.prompt().answering.Questions[0].NoAnswer)
@@ -12657,9 +12657,10 @@ func TestHandsoffNeverAnswersTheIntentGate(t *testing.T) {
 	assert.Equal(t, "g", model.prompt().ActiveAnsweringRequest())
 }
 
-// TestEnterOnAnIntentGateOpensChatNotAnApproval drives the real key path: a
-// bare Enter commits the gate's only row, Chat — it never answers the gate.
-func TestEnterOnAnIntentGateOpensChatNotAnApproval(t *testing.T) {
+// TestEnterOnAnIntentGateCommitsNothing drives the real key path: a bare
+// Enter on a deliberate gate with no pending y/n commits nothing — it neither
+// answers the gate nor parks it on a Chat row (the gate has none).
+func TestEnterOnAnIntentGateCommitsNothing(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 	nm, _ := model.handleCustomMessages(intentGate("g"))
@@ -12667,8 +12668,46 @@ func TestEnterOnAnIntentGateOpensChatNotAnApproval(t *testing.T) {
 	_ = model.prompt().View() // a gate answers keys only once rendered
 
 	_, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
-	require.NotNil(t, cmd)
-	assert.Equal(t, AnsweringChatMsg{RequestID: "g"}, cmd())
+	assert.Nil(t, cmd, "a bare Enter commits nothing on an intent gate")
+	assert.Equal(t, "g", model.prompt().ActiveAnsweringRequest(), "the gate stays open")
+}
+
+// TestCompletionDialogKeepsDeliberateKeys proves requirement 7 (e21): while a
+// completion popup is visible it keeps the whole deliberate-key set — y, Y, n,
+// N and enter — and the gate's deliberate-key block does not steal them.
+func TestCompletionDialogKeepsDeliberateKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  tea.KeyMsg
+	}{
+		{"y", tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}}},
+		{"Y", tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Y'}}},
+		{"n", tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}}},
+		{"N", tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'N'}}},
+		{"enter", tea.KeyMsg{Type: tea.KeyEnter}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newTestModel(t)
+			model.tabs.DismissWelcome()
+			nm, _ := model.handleCustomMessages(intentGate("g"))
+			model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+			_ = model.prompt().View()
+			model.showCompletionDialog = true
+			model.completions.SetOptions([]string{"y", "n"})
+			model.completions.Show()
+
+			_, cmd := pressKey(t, model, tc.key)
+			if cmd != nil {
+				msg := cmd()
+				_, answered := msg.(AnsweredMsg)
+				_, dismissed := msg.(AnsweringCancelMsg)
+				assert.False(t, answered, "%s must not reach the gate while the completion popup is visible", tc.name)
+				assert.False(t, dismissed, "%s must not dismiss the gate while the completion popup is visible", tc.name)
+			}
+			assert.Empty(t, model.prompt().answering.deliberateChoice,
+				"%s must go to the completion popup, not the gate", tc.name)
+		})
+	}
 }
 
 // TestCtrlCOnIntentGateDismissesNotQuits proves ctrl+c on a rendered consent

@@ -295,6 +295,16 @@ func (k ZhengmingKind) IsRulerConsent() bool {
 	return k == ZhengmingKindIntentApproval
 }
 
+// IsDeliberateAnswer reports whether a gate of this kind is answered
+// deliberately: chosen with y or n and committed with Enter, never by a bare
+// Enter. It holds for the Ruler consent gate and for an unlabelled gate, which
+// fails closed. It decides only that the gate is deliberate — the answer
+// values stay with the kind (kind-bound consent answers, or the gate's own
+// options for an unlabelled gate).
+func (k ZhengmingKind) IsDeliberateAnswer() bool {
+	return k.IsRulerConsent() || k == ZhengmingKindUnspecified
+}
+
 // IsAutoAnswerable reports whether automation may answer a gate of this kind.
 // The empty kind is deliberately not auto-answerable: an unlabelled gate might
 // be a consent gate written by an older build, and guessing is forbidden.

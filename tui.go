@@ -1072,8 +1072,9 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// vi-mode handling: handleViNormalMode intercepts Enter and drops y/n into
 	// its textarea arm, so a gate on screen in normal mode would silently
 	// refuse them. The event does not change m.Mode. Every other key still
-	// reaches its usual handler, so the dialog stays operable.
-	if m.prompt().RenderedDeliberateAnswer() {
+	// reaches its usual handler, so the dialog stays operable. A visible
+	// completion popup keeps the whole key set — including enter.
+	if m.prompt().RenderedDeliberateAnswer() && !m.showCompletionDialog {
 		switch keyStr {
 		case "y", "Y", "n", "N", "enter":
 			var cmd tea.Cmd
@@ -1706,9 +1707,21 @@ func (m TUIModel) handleCompletionDialog(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.completions.SelectPrev()
 		return m, nil
 	default:
-		// Any other key press updates the completion list
+		// Any other key press updates the completion list. The deliberate keys
+		// of a rendered gate belong to the popup, not the gate, while the
+		// popup is visible (requirement 7, e21): they reach the prompt's
+		// textarea exactly as they do for any other question.
 		var cmd tea.Cmd
-		*m.prompt(), cmd = m.prompt().Update(msg)
+		switch msg.String() {
+		case "y", "Y", "n", "N":
+			if m.prompt().RenderedDeliberateAnswer() {
+				m.prompt().TextArea, cmd = m.prompt().TextArea.Update(msg)
+				break
+			}
+			*m.prompt(), cmd = m.prompt().Update(msg)
+		default:
+			*m.prompt(), cmd = m.prompt().Update(msg)
+		}
 		if m.completionMode == "file" {
 			files, err := utils.GetFileTree(".")
 			if err == nil {

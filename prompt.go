@@ -94,11 +94,10 @@ type AnsweringState struct {
 	Answers   []string // collected answers
 	Current   int      // index of current question being answered
 	// DeliberateAnswer marks a gate that must be answered deliberately — true
-	// for IsRulerConsent() kinds and for a kind that could not be established.
-	// The answer is chosen with y or n and committed with Enter, so consent
-	// cannot be given by accident (R2, e1138). It is kept separate from
-	// IsRulerConsent(): merging them would make an unlabelled gate answerable
-	// by a bare Enter again.
+	// for every kind whose IsDeliberateAnswer() holds (the Ruler consent gate
+	// and an unlabelled gate, which fails closed). The answer is chosen with y
+	// or n and committed with Enter, so consent cannot be given by accident
+	// (R2, e1138): a bare Enter never answers a deliberate gate.
 	DeliberateAnswer bool
 	// deliberateChoice is the y or n the Ruler has chosen but not yet
 	// committed with Enter. It is shown in the hint so the pending choice is
@@ -133,30 +132,30 @@ type AnsweringState struct {
 // two cost and produces a probe that disagrees with the dialog it predicts
 // (e1146).
 func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
+	deliberate := msg.Kind.IsDeliberateAnswer()
 	aq := make([]AnsweringQuestion, len(msg.Questions))
 	for i, q := range msg.Questions {
 		aq[i] = AnsweringQuestion{
 			Text:    q.Text,
 			Summary: q.Summary,
-			Options: append(q.Options, "Chat"),
 		}
 		switch {
-		case msg.Kind.IsRulerConsent():
-			// The answer is chosen by y or n and bound to the kind, never to
-			// an option's position; the gate's only row is Chat.
-			aq[i].Options = []string{"Chat"}
+		case deliberate && msg.Kind.IsRulerConsent():
+			// Answer values are bound to the kind, never to an option's
+			// position; a deliberate gate renders no option rows.
 			aq[i].YesAnswer = tools.AnswerApproveIntent
 			aq[i].NoAnswer = tools.AnswerCancelEdict
-		case msg.Kind == storage.ZhengmingKindUnspecified:
-			// Fail closed on an absent kind (R6, e1138): "absent" must never
-			// read as "ordinary". The mapping uses the gate's own options —
-			// never an invented wire constant — and the gate answers the same
-			// way: y and n then Enter, with Chat its only row.
-			aq[i].Options = []string{"Chat"}
+		case deliberate:
+			// An unlabelled gate fails closed: the mapping uses the gate's own
+			// options — never an invented wire constant.
 			if len(q.Options) >= 2 {
 				aq[i].YesAnswer = q.Options[0]
 				aq[i].NoAnswer = q.Options[1]
 			}
+		default:
+			// A non-deliberate gate keeps its own rows plus the client-side
+			// Chat row.
+			aq[i].Options = append(q.Options, "Chat")
 		}
 	}
 	return &AnsweringState{
@@ -164,7 +163,7 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 		Title:            fmt.Sprintf("Zhengming: %s asks", msg.MinisterID),
 		Questions:        aq,
 		Answers:          make([]string, len(aq)),
-		DeliberateAnswer: msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified,
+		DeliberateAnswer: deliberate,
 		Kind:             msg.Kind,
 	}
 }
@@ -1428,8 +1427,8 @@ func deliberateHint(a *AnsweringState, q *AnsweringQuestion) string {
 	}
 	if yes == "" || no == "" {
 		// No y/n mapping exists (an unlabelled gate with fewer than two
-		// options): y and n are inert, so the hint must not promise them.
-		return "⚖ this gate cannot be confirmed by y/n — Enter opens Chat, Esc dismisses"
+		// options): y and n are inert, so the hint names only dismissal.
+		return "⚖ this gate cannot be confirmed by y/n — Esc dismisses"
 	}
 	switch a.deliberateChoice {
 	case "y":
@@ -1437,7 +1436,7 @@ func deliberateHint(a *AnsweringState, q *AnsweringQuestion) string {
 	case "n":
 		return fmt.Sprintf("⚖ n chosen: %s — Enter commits, Esc dismisses", no)
 	}
-	return fmt.Sprintf("⚖ y %s, n %s — Enter commits (Enter alone opens Chat), Esc dismisses", yes, no)
+	return fmt.Sprintf("⚖ y %s, n %s — Enter commits, Esc dismisses", yes, no)
 }
 
 // updateAnswering handles key input in answering mode
@@ -1448,13 +1447,18 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 	}
 	q := &a.Questions[a.Current]
 
-	// Option selection mode
+	// Option selection mode. A deliberate gate renders no option rows, so the
+	// cursor keys are a no-op when there is nothing to select.
 	totalOptions := len(q.Options)
 	switch keyMsg.String() {
 	case "j", "down":
-		q.Selected = (q.Selected + 1) % totalOptions
+		if totalOptions > 0 {
+			q.Selected = (q.Selected + 1) % totalOptions
+		}
 	case "k", "up":
-		q.Selected = (q.Selected - 1 + totalOptions) % totalOptions
+		if totalOptions > 0 {
+			q.Selected = (q.Selected - 1 + totalOptions) % totalOptions
+		}
 	case "y", "Y":
 		// A deliberate y or n is a pending choice until Enter commits it, so
 		// the choice is visible before it becomes an answer.
@@ -1472,14 +1476,14 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 	case "enter":
 		if a.DeliberateAnswer {
 			// A pending y/n commits the chosen answer; with nothing chosen
-			// Enter commits the one row the gate renders (Chat), parking it.
+			// Enter is a legible refusal — it commits nothing.
 			if a.deliberateChoice == "y" {
 				return p.advanceAnswer(q.YesAnswer)
 			}
 			if a.deliberateChoice == "n" {
 				return p.advanceAnswer(q.NoAnswer)
 			}
-			return p.commitAnswer(a, q)
+			return p, nil
 		}
 		slog.Info("User hit enter in answering", "selected", q.Selected, "len", len(q.Options))
 		return p.commitAnswer(a, q)
@@ -1505,8 +1509,12 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 }
 
 // commitAnswer applies the selected option: Chat arms chat capture, anything
-// else is recorded as the answer.
+// else is recorded as the answer. A question with no option rows (a deliberate
+// gate) commits nothing and never indexes an empty slice.
 func (p PromptComponent) commitAnswer(a *AnsweringState, q *AnsweringQuestion) (PromptComponent, tea.Cmd) {
+	if len(q.Options) == 0 {
+		return p, nil
+	}
 	if q.Options[q.Selected] == "Chat" {
 		requestID := a.RequestID
 		return p, func() tea.Msg {
