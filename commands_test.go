@@ -469,8 +469,8 @@ func TestRunInitGuardrails(t *testing.T) {
 		// When there are errors, runInitGuardrails returns a startConversationMsg to retry
 		retryMsg, ok := msg.(startConversationMsg)
 		require.True(t, ok, "Expected startConversationMsg for retry, got type: %T", msg)
-		require.Contains(t, retryMsg.prompt, "❌ AGENTS.md was not created")
-		require.Contains(t, retryMsg.prompt, "❌ Justfile was not created")
+		require.Contains(t, retryMsg.prompt, glyphError.fancy+" AGENTS.md was not created")
+		require.Contains(t, retryMsg.prompt, glyphError.fancy+" Justfile was not created")
 		require.Contains(t, retryMsg.prompt, "Issues found verifying initialization")
 		require.True(t, retryMsg.RunOnHost, "Expected RunOnHost to be true")
 	})
@@ -529,8 +529,8 @@ func TestVerifyInitWithRetryNilRepoInfo(t *testing.T) {
 		// Without files present, we expect a startConversationMsg for retry
 		retryMsg, ok := msg.(startConversationMsg)
 		require.True(t, ok, "Expected startConversationMsg for retry, got type: %T", msg)
-		require.Contains(t, retryMsg.prompt, "❌ AGENTS.md was not created")
-		require.Contains(t, retryMsg.prompt, "❌ Justfile was not created")
+		require.Contains(t, retryMsg.prompt, glyphError.fancy+" AGENTS.md was not created")
+		require.Contains(t, retryMsg.prompt, glyphError.fancy+" Justfile was not created")
 	})
 
 	t.Run("nil repoInfo with files present returns failure", func(t *testing.T) {

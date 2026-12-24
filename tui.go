@@ -386,6 +386,14 @@ func (m *TUIModel) enterYesNoOrAuto(question string, autoAnswer bool) tea.Cmd {
 func NewTUIModel(cfg *Config, repoInfo *repo.RepoInfo, promptHistory *PromptHistory, commandHistory *CommandHistory, sessionStore *SessionStore, db *storage.DB, scheduler *runners.CoreToolScheduler, courtClient courtapi.Client) *TUIModel {
 
 	registry := NewCommandRegistry()
+
+	// Fix the glyph mode before anything reads the glyph table: NewTheme
+	// builds its Border from borderFor(), which reads the mode.
+	markdownEnabled := false
+	if cfg != nil {
+		markdownEnabled = cfg.UI.MarkdownEnabled
+		SetFancy(cfg.UI.Fancy)
+	}
 	theme := NewTheme()
 
 	// keyed by tab Target
@@ -394,11 +402,6 @@ func NewTUIModel(cfg *Config, repoInfo *repo.RepoInfo, promptHistory *PromptHist
 	// Create status component and set repo info
 	status := NewStatusComponent(80)
 	status.SetRepoInfo(repoInfo)
-
-	markdownEnabled := false
-	if cfg != nil {
-		markdownEnabled = cfg.UI.MarkdownEnabled
-	}
 
 	model := &TUIModel{
 		config: cfg,
@@ -569,12 +572,12 @@ func (m *TUIModel) autoCompactIfNeeded(state court.SessionState) {
 		return
 	}
 	slog.Info("auto-compacting conversation", "free_tokens", info.FreeTokens, "threshold", threshold)
-	m.tabs.Content().Chat.AddMessage("🗜️  Auto-compacting conversation history (low on context)...")
+	m.tabs.Content().Chat.AddMessage(glyphCompact.String() + "Auto-compacting conversation history (low on context)...")
 
 	ctx := context.Background()
 	if _, err := m.court.CompactSession(ctx, m.currentTabTarget(), compactPrompt); err != nil {
 		slog.Warn("auto-compaction failed", "error", err)
-		m.tabs.Content().Chat.AddMessage(fmt.Sprintf("⚠️  Auto-compaction failed: %v", err))
+		m.tabs.Content().Chat.AddMessage(fmt.Sprintf("%sAuto-compaction failed: %v", glyphWarn.String(), err))
 		return
 	}
 	newState, ok := m.currentSessionState()
@@ -582,7 +585,8 @@ func (m *TUIModel) autoCompactIfNeeded(state court.SessionState) {
 		return
 	}
 	newInfo := newState.ContextInfo
-	m.tabs.Content().Chat.AddMessage(fmt.Sprintf("✅ Conversation compacted! Context usage: %s/%s tokens (%.1f%%)",
+	m.tabs.Content().Chat.AddMessage(fmt.Sprintf("%sConversation compacted! Context usage: %s/%s tokens (%.1f%%)",
+		glyphOK.String(),
 		formatTokenCount(newInfo.UsedTokens),
 		formatTokenCount(newInfo.TotalTokens),
 		percentage(newInfo.UsedTokens, newInfo.TotalTokens)))
@@ -1526,7 +1530,7 @@ func (m TUIModel) handleCtrlZ() (tea.Model, tea.Cmd) {
 	// TODO: Fix Ctrl+Z message not showing. tea.Println doesn't work here.
 	// Need to investigate proper way to show message before suspension.
 	return m, tea.Sequence(
-		tea.Println("⏸️  Asimi is now in the background. Use `fg` to restore."),
+		tea.Println(glyphPause.String()+"Asimi is now in the background. Use `fg` to restore."),
 		tea.Suspend,
 	)
 }
@@ -1612,8 +1616,8 @@ func (m TUIModel) handleCtrlC() (tea.Model, tea.Cmd) {
 				if ministerID == "" {
 					ministerID = "chancellor"
 				}
-				chat.AddMessage(fmt.Sprintf("%s💬 Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
-					systemPrefix, ministerID))
+				chat.AddMessage(fmt.Sprintf("%s%s Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
+					systemPrefix.String(), glyphChat, ministerID))
 			} else {
 				// PauseRitual returned false — already paused.
 				// Fall back to stopStreamingTab to abort the ritual.
@@ -1647,8 +1651,8 @@ func (m TUIModel) handleEscape() (tea.Model, tea.Cmd) {
 				if ministerID == "" {
 					ministerID = "chancellor"
 				}
-				chat.AddMessage(fmt.Sprintf("%s💬 Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
-					systemPrefix, ministerID))
+				chat.AddMessage(fmt.Sprintf("%s%s Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
+					systemPrefix.String(), glyphChat, ministerID))
 			} else {
 				// PauseRitual returned false — already paused.
 				// Fall back to stopStreamingTab to abort the ritual.
@@ -2173,8 +2177,8 @@ func (m *TUIModel) submitToCourt(ctx context.Context, prompt string, contextFile
 		if paused {
 			m.tabs.SetTabChatMode(tab.Target, true)
 			chat := m.tabs.ChatByTab(tab.Target)
-			chat.AddMessage(fmt.Sprintf("%s💬 Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
-				systemPrefix, ministerID))
+			chat.AddMessage(fmt.Sprintf("%s%s Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
+				systemPrefix.String(), glyphChat, ministerID))
 
 			// Submit the prompt to the minister, not the channel ID.
 			// ChannelID stays as tab.Target so stream chunks route to the ritual tab.
@@ -2222,7 +2226,7 @@ func (m *TUIModel) submitToCourt(ctx context.Context, prompt string, contextFile
 		m.tabs.SetStreamingTabByTab(tab.Target)
 		chat := m.tabs.ChatByTab(tab.Target)
 		chat.AddMessage(fmt.Sprintf("%sStarted new session for edict %d (no prior session found).",
-			systemPrefix, edictID))
+			systemPrefix.String(), edictID))
 		return nil
 	}
 
@@ -2349,7 +2353,7 @@ func (m TUIModel) handleEnterKey() (tea.Model, tea.Cmd) {
 					m.commandLine.AddToast(fmt.Sprintf("Failed to write to %s: %v", agentsPath, err), "error", time.Second*3)
 				} else {
 					m.commandLine.AddToast(fmt.Sprintf("Added to %s", agentsPath), "success", time.Second*2)
-					m.tabs.Content().Chat.AddMessage(fmt.Sprintf("📝 Learning added: %s", learningNote))
+					m.tabs.Content().Chat.AddMessage(fmt.Sprintf("%s Learning added: %s", glyphNote, learningNote))
 					m.sessionActive = true
 				}
 			}
@@ -2868,10 +2872,10 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if tab := m.tabs.TabByTarget(msg.ChannelID); tab != nil && tab.ChatMode {
 				slog.Debug("streamInterruptedMsg suppressed (ritual paused)", "channel", msg.ChannelID)
 			} else {
-				chat.AddMessage(lingBanner(chat, msg.LingID, systemPrefix+"ABORTED"))
+				chat.AddMessage(lingBanner(chat, msg.LingID, systemPrefix.String()+"ABORTED"))
 			}
 		} else {
-			chat.AddMessage(lingBanner(chat, msg.LingID, systemPrefix+"ABORTED"))
+			chat.AddMessage(lingBanner(chat, msg.LingID, systemPrefix.String()+"ABORTED"))
 		}
 		slog.Debug("streamInterruptedMsg", "partial_content_length", len(msg.PartialContent))
 		if msg.LingID != "" && m.forgetLing(msg.ChannelID, msg.LingID, true) {
@@ -2915,7 +2919,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			hint = "Context window exceeded — use :compact or :new"
 		}
-		chat.AddMessage(fmt.Sprintf("\n%s⚠️  %s", systemPrefix, hint))
+		chat.AddMessage(fmt.Sprintf("\n%s%s%s", systemPrefix.String(), glyphWarn, hint))
 		m.commandLine.AddToast(hint, "warning", time.Second*5)
 		// Leave the session usable: reset streaming state but do not SetError.
 		// A ling that overflowed is dead and its block must be closed;
@@ -2943,9 +2947,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		chat := tab.Content.Chat
 		chat.AddToRawHistory("STREAM_RETRY_WARN", fmt.Sprintf("transient provider error: %v", msg.Err))
 		slog.Warn("court.StreamRetryWarnMsg", "error", msg.Err, "attempt", msg.Attempt, "max", msg.Max, "backoff", msg.Backoff, "channel", msg.ChannelID)
-		warn := fmt.Sprintf("⚠️  transient provider error (%v), retrying in %s (attempt %d/%d)",
+		warn := fmt.Sprintf("%s transient provider error (%v), retrying in %s (attempt %d/%d)", glyphWarn,
 			msg.Err, msg.Backoff, msg.Attempt, msg.Max)
-		chat.AddMessage(lingBanner(chat, msg.LingID, fmt.Sprintf("\n%s%s", systemPrefix, warn)))
+		chat.AddMessage(lingBanner(chat, msg.LingID, fmt.Sprintf("\n%s%s", systemPrefix.String(), warn)))
 		m.commandLine.AddToast(warn, "warning", 3*time.Second)
 
 	case court.StreamErrorMsg:
@@ -2981,8 +2985,8 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if connErr {
 			friendlyErr := friendlyConnError(msg.Err)
-			chat.AddMessage(lingBanner(chat, msg.LingID, fmt.Sprintf("\n%s⚠️  %s", systemPrefix, friendlyErr)))
-			chat.AddMessage(fmt.Sprintf("%s[Reconnecting… Your last message will be retried.]", systemPrefix))
+			chat.AddMessage(lingBanner(chat, msg.LingID, fmt.Sprintf("\n%s%s%s", systemPrefix.String(), glyphWarn, friendlyErr)))
+			chat.AddMessage(fmt.Sprintf("%s[Reconnecting… Your last message will be retried.]", systemPrefix.String()))
 			m.commandLine.AddToast(friendlyErr+" — Reconnecting…", "warning", time.Second*5)
 			// Reset status but don't show error icon for connection drops.
 			// Only the failed ling is forgotten; its siblings keep streaming.
@@ -2995,7 +2999,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.repoInfo.RefreshDiff()
 		} else {
 			fullError := fmt.Sprintf("Model Error: %v", msg.Err)
-			chat.AddMessage(lingBanner(chat, msg.LingID, fmt.Sprintf("\n%s❌ %s", systemPrefix, fullError)))
+			chat.AddMessage(lingBanner(chat, msg.LingID, fmt.Sprintf("\n%s%s %s", systemPrefix.String(), glyphError, fullError)))
 			m.commandLine.AddToast(fullError, "error", time.Second*5)
 			m.status.SetError()
 			// A ling failure is not the tab's failure: forget just that ling
@@ -3031,7 +3035,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		chat := tab.Content.Chat
 		chat.AddToRawHistory("STREAM_MAX_TOKENS_REACHED", fmt.Sprintf("AI response truncated due to length limit: %s", msg.Content))
 		slog.Warn("streamMaxTokensReachedMsg", "content_length", len(msg.Content))
-		chat.AddMessage(lingBanner(chat, msg.LingID, "\n\n⚠️  Response truncated due to length limit"))
+		chat.AddMessage(lingBanner(chat, msg.LingID, "\n\n"+glyphWarn.String()+"Response truncated due to length limit"))
 		// Session already stopped — just reset UI state, don't re-cancel ctx.
 		// The truncated ling is done; close its block and leave siblings alone.
 		if msg.LingID != "" && m.forgetLing(msg.ChannelID, msg.LingID, false) {
@@ -3134,14 +3138,14 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Error != nil {
 			chat.AddToRawHistory("MINISTER_FAILED",
 				fmt.Sprintf("Minister %s failed: %v", msg.MinisterID, msg.Error))
-			chat.AddMessage(fmt.Sprintf("%s%s %s failed: %v", systemPrefix, completeFailurePrefix, msg.MinisterID, msg.Error))
+			chat.AddMessage(fmt.Sprintf("%s%s %s failed: %v", systemPrefix.String(), completeFailurePrefix.String(), msg.MinisterID, msg.Error))
 			// A failed minister's session has already stopped; release the
 			// streaming flag so the tab becomes closable.
 			m.clearStreamingTab(msg.ChannelID)
 		} else {
 			chat.AddToRawHistory("MINISTER_COMPLETED",
 				fmt.Sprintf("Minister %s completed", msg.MinisterID))
-			chat.AddMessage(fmt.Sprintf("%s%s %s completed", systemPrefix, checkPrefix, msg.MinisterID))
+			chat.AddMessage(fmt.Sprintf("%s%s %s completed", systemPrefix.String(), checkPrefix.String(), msg.MinisterID))
 		}
 		if chat.Indent > 0 {
 			chat.Indent--
@@ -3171,8 +3175,8 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				active := m.tabs.Content().Chat
 				active.AddToRawHistory("RITUAL_STEP_UNROUTED",
 					fmt.Sprintf("Ritual %s on %s: %s", msg.RitualName, msg.ChannelID, msg.Status))
-				active.AddMessage(fmt.Sprintf("%s⚠️  Ritual %s [%s] %s — this event belongs to another channel",
-					systemPrefix, msg.RitualName, msg.ChannelID, msg.Status))
+				active.AddMessage(fmt.Sprintf("%s%sRitual %s [%s] %s — this event belongs to another channel",
+					systemPrefix.String(), glyphWarn, msg.RitualName, msg.ChannelID, msg.Status))
 				return m, nil
 			}
 		}
@@ -3200,9 +3204,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// A repo-scoped wait: name the blessed branch, not "another
 				// ritual" — the blocker is another edict's merge, not this
 				// edict's own ritual.
-				text := fmt.Sprintf("⏳ Merge for edict %d queued — waiting for another merge to finish", msg.EdictID)
+				text := fmt.Sprintf("%s Merge for edict %d queued — waiting for another merge to finish", glyphHourglass, msg.EdictID)
 				m.commandLine.AddToast(text, "warning", 3*time.Second)
-				queueMsg := fmt.Sprintf("⏳ Merge for edict %d queued at %s", msg.EdictID, time.Now().Format("15:04:05"))
+				queueMsg := fmt.Sprintf("%s Merge for edict %d queued at %s", glyphHourglass, msg.EdictID, time.Now().Format("15:04:05"))
 				if msg.QueueLen > 1 {
 					queueMsg += fmt.Sprintf(" — position %d in queue", msg.QueueLen)
 				} else {
@@ -3211,10 +3215,10 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				chat.AddMessage(queueMsg)
 				break
 			}
-			text := fmt.Sprintf("⏳ Ritual %s queued for edict %d — waiting for another ritual to finish",
+			text := fmt.Sprintf("%s Ritual %s queued for edict %d — waiting for another ritual to finish", glyphHourglass,
 				msg.RitualName, msg.EdictID)
 			m.commandLine.AddToast(text, "warning", 3*time.Second)
-			queueMsg := fmt.Sprintf("⏳ Queued at %s", time.Now().Format("15:04:05"))
+			queueMsg := fmt.Sprintf("%s Queued at %s", glyphHourglass, time.Now().Format("15:04:05"))
 			if msg.QueueLen > 1 {
 				queueMsg += fmt.Sprintf(" — position %d in queue", msg.QueueLen)
 			} else {
@@ -3232,7 +3236,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			text := ""
 			if msg.StepName == "" {
 				text = fmt.Sprintf("%sRitual %s started",
-					ritualPrefix, msg.RitualName)
+					ritualPrefix.String(), msg.RitualName)
 				if msg.EdictID != 0 {
 					text = fmt.Sprintf("%s for edict %d",
 						text, msg.EdictID)
@@ -3240,7 +3244,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Mark the tab as streaming so CTRL-C can cancel the ritual
 				m.tabs.SetStreamingTabByTab(msg.ChannelID)
 			} else if msg.ForkItem != "" {
-				text = fmt.Sprintf("  ⚙ %s [%s]: %s", msg.StepName, msg.ForkItem, msg.Message)
+				text = fmt.Sprintf("  %s %s [%s]: %s", glyphFork, msg.StepName, msg.ForkItem, msg.Message)
 				// Re-set streaming flag for each step, since a prior step's
 				// StreamCompleteMsg clears it and would cause chunks to drop.
 				m.tabs.SetStreamingTabByTab(msg.ChannelID)
@@ -3257,7 +3261,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// A pass opened by the Ruler's revision reads as a revision pass,
 				// not as the ritual resetting to step 1.
 				if msg.RevisionPass {
-					text = revisionPassPrefix + " " + text
+					text = revisionPassPrefix.String() + " " + text
 				}
 				// Re-set streaming flag for each step, since a prior step's
 				// StreamCompleteMsg clears it and would cause chunks to drop.
@@ -3269,7 +3273,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "completed":
 			if msg.Message != "" {
-				chat.AddMessage(fmt.Sprintf("  %s %s", checkPrefix, msg.Message))
+				chat.AddMessage(fmt.Sprintf("  %s %s", checkPrefix.String(), msg.Message))
 			} else {
 				chat.AddMessage(fmt.Sprintf("  Completed: %s of %s", msg.StepName, msg.RitualName))
 			}
@@ -3297,14 +3301,14 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ritual_completed":
 			m.tabs.SetTabChatMode(msg.ChannelID, false)
 			text := fmt.Sprintf("%sRitual %s for edict %d completed in %s",
-				ritualPrefix, msg.RitualName, msg.EdictID, msg.Message)
+				ritualPrefix.String(), msg.RitualName, msg.EdictID, msg.Message)
 			chat.AddMessage(text)
 			chat.Indent--
 			m.clearStreamingTab(msg.ChannelID)
 			m.clearTabExecutionID(msg.ChannelID)
 		case "ritual_failed":
 			m.tabs.SetTabChatMode(msg.ChannelID, false)
-			chat.AddMessage(fmt.Sprintf("%s Ritual %s failed: %s", completeFailurePrefix, msg.RitualName, msg.Message))
+			chat.AddMessage(fmt.Sprintf("%s Ritual %s failed: %s", completeFailurePrefix.String(), msg.RitualName, msg.Message))
 			if chat.Indent > 0 {
 				chat.Indent--
 			}
@@ -3312,7 +3316,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.clearTabExecutionID(msg.ChannelID)
 		case "ritual_aborted":
 			m.tabs.SetTabChatMode(msg.ChannelID, false)
-			chat.AddMessage(fmt.Sprintf("%s Ritual %s aborted: %s", completeFailurePrefix, msg.RitualName, msg.Message))
+			chat.AddMessage(fmt.Sprintf("%s Ritual %s aborted: %s", completeFailurePrefix.String(), msg.RitualName, msg.Message))
 			if chat.Indent > 0 {
 				chat.Indent--
 			}
@@ -3349,7 +3353,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			initTabGreetings(&m.tabs, ms)
 			return m, nil
 		case storage.EventCourtReady:
-			text := fmt.Sprintf("%sREADY at %s", courtPrefix, time.Now().Format("2 January, 3:04 PM MST"))
+			text := fmt.Sprintf("%sREADY at %s", courtPrefix.String(), time.Now().Format("2 January, 3:04 PM MST"))
 			chat.AddToRawHistory("CONTEXT", text)
 			m.commandLine.AddToast(text, "info", 3*time.Second)
 		case storage.EventEdictCreated:
@@ -3363,14 +3367,14 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if len(intent) > 60 {
 				intent = intent[:57] + "..."
 			}
-			text := fmt.Sprintf("%sEdict %d Created: %s", "📜 ", id, intent)
+			text := fmt.Sprintf("%sEdict %d Created: %s", glyphScroll.String()+" ", id, intent)
 			chat.AddToRawHistory("CONTEXT", text)
 			m.commandLine.AddToast(text, "info", 3*time.Second)
 			// Prompt the ruler to enact swift-strike
 			m.pendingRitualEnact = &pendingRitualEnact{edictID: id, intent: intent}
 			cmds = append(cmds, m.enterYesNoOrAuto(fmt.Sprintf("Enact swift-strike for edict %d?", id), true))
 		case storage.EventEdictSealed:
-			text := fmt.Sprintf("✅ Edict %d sealed and ascended to Heaven", msg.EdictKey.ID)
+			text := fmt.Sprintf("%s Edict %d sealed and ascended to Heaven", glyphOK, msg.EdictKey.ID)
 			chat.AddToRawHistory("CONTEXT", text)
 			chat.AddMessage(text)
 			m.commandLine.AddToast(text, "success", 3*time.Second)
@@ -3383,14 +3387,14 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if realm == "intent" {
 				if minister == "ruler" {
 					m.commandLine.AddToast(
-						fmt.Sprintf("%s Edict %d intent approved", sealPrefix, msg.EdictKey.ID),
+						fmt.Sprintf("%s Edict %d intent approved", sealPrefix.String(), msg.EdictKey.ID),
 						"success", 4*time.Second,
 					)
 					return m, nil
 				}
 				if minister == "chancellor" {
 					m.commandLine.AddToast(
-						fmt.Sprintf("%s Chancellor sealed intent for edict %d", sealPrefix, msg.EdictKey.ID),
+						fmt.Sprintf("%s Chancellor sealed intent for edict %d", sealPrefix.String(), msg.EdictKey.ID),
 						"info", 4*time.Second,
 					)
 				}
@@ -3400,12 +3404,12 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Ruler's earth seal is final — show an ephemeral toast instead of
 				// a lingering chat message.
 				m.commandLine.AddToast(
-					fmt.Sprintf("%s Edict %d sealed", sealPrefix, msg.EdictKey.ID),
+					fmt.Sprintf("%s Edict %d sealed", sealPrefix.String(), msg.EdictKey.ID),
 					"success", 4*time.Second,
 				)
 				return m, nil
 			}
-			text := fmt.Sprintf("%sMinister %s sealed edict %d", sealPrefix, minister, msg.EdictKey.ID)
+			text := fmt.Sprintf("%sMinister %s sealed edict %d", sealPrefix.String(), minister, msg.EdictKey.ID)
 			// Re-query seals to show fresh seal chain with the minister's seal
 			updatedSeals, err := m.court.GetEdictSeals(msg.EdictKey)
 			if err != nil {
@@ -3438,7 +3442,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 					chat = m.tabs.ChatByTab(msg.ChannelID)
 				}
 				if !chat.LingErrorReported(lingID) {
-					banner := chat.lingPrefix(lingID) + "❌ " + errText
+					banner := chat.lingPrefix(lingID) + glyphError.String() + " " + errText
 					chat.AddToRawHistory("LING_FAILED", banner)
 					chat.AddMessage(banner)
 				}
@@ -3447,12 +3451,12 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ritualName, _ := msg.Payload["ritual"].(string)
 			duration, _ := msg.Payload["duration"].(string)
 			m.commandLine.AddToast(
-				fmt.Sprintf("✅ Ritual %s completed in %s", ritualName, duration),
+				fmt.Sprintf("%s Ritual %s completed in %s", glyphOK, ritualName, duration),
 				"success", 4*time.Second,
 			)
 			return m, nil
 		case storage.EventManifestCommitted:
-			text := fmt.Sprintf("🔨 Forge committed manifest for edict %d", msg.EdictKey.ID)
+			text := fmt.Sprintf("%s Forge committed manifest for edict %d", glyphHammer, msg.EdictKey.ID)
 			chat.AddToRawHistory("CONTEXT", text)
 			m.commandLine.AddToast(text, "info", 3*time.Second)
 		case storage.EventZhengmingNeeded:
@@ -3462,20 +3466,20 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			chat.AddToRawHistory("EVENT_NOTIFICATION",
 				fmt.Sprintf("Zhengming requested for edict %d: %s", msg.EdictKey.ID, summary))
-			chat.AddMessage(fmt.Sprintf("❓ Zhengming requested for edict %d: %s", msg.EdictKey.ID, summary))
+			chat.AddMessage(fmt.Sprintf("%s Zhengming requested for edict %d: %s", glyphRequest, msg.EdictKey.ID, summary))
 		case storage.EventZhengmingAnswered:
 			if msg.EdictKey.ID == 0 {
-				text := checkPrefix + " Zhengming answered for the court"
+				text := checkPrefix.String() + " Zhengming answered for the court"
 				chat.AddToRawHistory("CONTEXT", text)
 				m.commandLine.AddToast(text, "info", 3*time.Second)
 			} else {
 				answer, _ := msg.Payload["answer"].(string)
-				text := fmt.Sprintf("%sAnswered for e%d: %s", checkPrefix, msg.EdictKey.ID, answer)
+				text := fmt.Sprintf("%sAnswered for e%d: %s", checkPrefix.String(), msg.EdictKey.ID, answer)
 				chat.AddToRawHistory("CONTEXT", text)
 				m.commandLine.AddToast(text, "info", 3*time.Second)
 			}
 		case storage.EventEdictCancelled:
-			text := fmt.Sprintf("⛔ Edict %d cancelled", msg.EdictKey.ID)
+			text := fmt.Sprintf("%s Edict %d cancelled", glyphForbid, msg.EdictKey.ID)
 			chat.AddToRawHistory("CONTEXT", text)
 			m.commandLine.AddToast(text, "info", 3*time.Second)
 		case storage.EventWorktreeMergeFailed:
@@ -3484,20 +3488,20 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// a longer-lived warning/error toast.
 			reason, _ := msg.Payload["reason"].(string)
 			if merged, _ := msg.Payload["merged"].(bool); merged {
-				text := fmt.Sprintf("⚠️  Edict %d sealed; work merged but worktree cleanup failed: %s",
-					msg.EdictKey.ID, reason)
+				text := fmt.Sprintf("%sEdict %d sealed; work merged but worktree cleanup failed: %s",
+					glyphWarn, msg.EdictKey.ID, reason)
 				chat.AddToRawHistory("CONTEXT", text)
 				chat.AddMessage(text)
 				m.commandLine.AddToast(
-					fmt.Sprintf("⚠️  Edict %d merged, cleanup failed", msg.EdictKey.ID),
+					fmt.Sprintf("%sEdict %d merged, cleanup failed", glyphWarn, msg.EdictKey.ID),
 					"warning", 8*time.Second)
 				return m, nil
 			}
-			text := fmt.Sprintf("⚠️  Edict %d sealed but work NOT merged: %s", msg.EdictKey.ID, reason)
+			text := fmt.Sprintf("%sEdict %d sealed but work NOT merged: %s", glyphWarn, msg.EdictKey.ID, reason)
 			chat.AddToRawHistory("CONTEXT", text)
 			chat.AddMessage(text)
 			m.commandLine.AddToast(
-				fmt.Sprintf("⚠️  Edict %d sealed, work NOT merged", msg.EdictKey.ID),
+				fmt.Sprintf("%sEdict %d sealed, work NOT merged", glyphWarn, msg.EdictKey.ID),
 				"error", 8*time.Second)
 			return m, nil
 		}
@@ -3521,9 +3525,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, nil
 		}
-		chat.AddMessage(fmt.Sprintf("%sRecovered %d event(s) from previous session:", systemPrefix, len(msg.Events)))
+		chat.AddMessage(fmt.Sprintf("%sRecovered %d event(s) from previous session:", systemPrefix.String(), len(msg.Events)))
 		for _, ev := range msg.Events {
-			detail := fmt.Sprintf("%s  %s", systemPrefix, ev.EventType)
+			detail := fmt.Sprintf("%s  %s", systemPrefix.String(), ev.EventType)
 			if ev.EdictKey.ID != 0 {
 				detail += fmt.Sprintf(" [edict:%s]", storage.EdictIDLabel(ev.EdictKey.ID))
 			}
@@ -3551,12 +3555,13 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// only for survivors that still block ascent. Everything else is
 		// listed by :gates, so one summary toast is the Ruler's whole notice —
 		// no dialog per surviving row (e1043).
+		text := TranslateText(msg.Text)
 		if m.commandLine != nil {
-			m.commandLine.AddToast(msg.Text, "info", 8*time.Second)
+			m.commandLine.AddToast(text, "info", 8*time.Second)
 		}
 		if tab := m.tabs.ActiveTab(); tab != nil {
 			if chat := m.tabs.ChatByTab(tab.Target); chat != nil {
-				chat.AddMessage(systemPrefix + msg.Text)
+				chat.AddMessage(systemPrefix.String() + text)
 			}
 		}
 		return m, nil
@@ -3612,7 +3617,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.handsoff {
 			if chat := m.tabs.Content().Chat; chat != nil {
 				chat.AddMessage(fmt.Sprintf("%sDocument sent for editor review (handsoff: no editor). Shown in full:\n%s",
-					systemPrefix, msg.Content))
+					systemPrefix.String(), msg.Content))
 			}
 			slog.Info("handsoff: editor review has no editor; document printed, reported unchanged",
 				"filename", msg.Filename, "bytes", len(msg.Content))
@@ -3705,17 +3710,17 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case updateCheckMsg:
 		if msg.err != nil {
-			m.tabs.Content().Chat.AddMessage(fmt.Sprintf("%s❌ Failed to check for updates: %v", systemPrefix, msg.err))
+			m.tabs.Content().Chat.AddMessage(fmt.Sprintf("%s%s Failed to check for updates: %v", systemPrefix.String(), glyphError, msg.err))
 			return m, nil
 		}
 
 		if !msg.hasUpdate {
-			m.tabs.Content().Chat.AddMessage(fmt.Sprintf("%s✓ You're running the latest version (%s)", systemPrefix, msg.latest))
+			m.tabs.Content().Chat.AddMessage(fmt.Sprintf("%s%s You're running the latest version (%s)", systemPrefix.String(), glyphCheck, msg.latest))
 			return m, nil
 		}
 
 		// Update available - ask for confirmation
-		question := fmt.Sprintf("%sUpdate available: %s → %s. Do you want to update now?", systemPrefix, utils.AsimiVersion, msg.latest)
+		question := fmt.Sprintf("%sUpdate available: %s → %s. Do you want to update now?", systemPrefix.String(), utils.AsimiVersion, msg.latest)
 		return m, m.enterYesNoOrAuto(question, true)
 
 	case updateAvailableMsg:
@@ -3765,7 +3770,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				channelID := fmt.Sprintf("e%d", edictID)
 				m.addTab(ritualTabLabel(channelID), "ritual", channelID, func(tab *Tab) tea.Cmd {
 					chat := m.tabs.ChatByTab(channelID)
-					chat.AddMessage(fmt.Sprintf("%sPreparing ritual for edict %d…", ritualPrefix, edictID))
+					chat.AddMessage(fmt.Sprintf("%sPreparing ritual for edict %d…", ritualPrefix.String(), edictID))
 					return nil
 				})
 				return m, enactRitualForEdict(&m, edictID, "swift-strike")
@@ -3820,10 +3825,10 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			pending.ResponseChan <- msg.answer
 			if msg.answer {
 				// User approved - update the emoji to ⚙️ (executing)
-				m.tabs.Content().Chat.UpdateLastToolCallEmoji(pending.Command, "⚙️")
+				m.tabs.Content().Chat.UpdateLastToolCallEmoji(pending.Command, strings.TrimRight(glyphToolExecuting.String(), " "))
 			} else {
 				// User denied - update the emoji to ⛔︎
-				m.tabs.Content().Chat.UpdateLastToolCallEmoji(pending.Command, "⛔︎")
+				m.tabs.Content().Chat.UpdateLastToolCallEmoji(pending.Command, glyphToolDenied.String())
 			}
 
 			// Promote the next queued command to the active prompt
@@ -3844,7 +3849,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, handleUpdateConfirm(&m)
 		}
 		// User declined
-		cancelMsg := NewChatMsgBuilder(systemPrefix)
+		cancelMsg := NewChatMsgBuilder(systemPrefix.String())
 		cancelMsg.WriteLn("Update cancelled.")
 		cancelMsg.WriteLn("Please run :update again when ready")
 		m.tabs.Content().Chat.AddMessage(cancelMsg.String())
@@ -3913,7 +3918,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Queue the approval request. Only prompt when nothing was pending.
 		wasEmpty := len(m.pendingHostApprovals) == 0
 		m.pendingHostApprovals = append(m.pendingHostApprovals, &msg)
-		m.tabs.Content().Chat.UpdateLastToolCallEmoji(msg.Command, approvalPrefix)
+		m.tabs.Content().Chat.UpdateLastToolCallEmoji(msg.Command, approvalPrefix.String())
 		if !wasEmpty {
 			m.commandLine.AddToast(fmt.Sprintf("%d more command(s) awaiting approval", len(m.pendingHostApprovals)-1), "info", 3000)
 			return m, nil
@@ -3926,15 +3931,15 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case updateCompleteMsg:
 		if msg.err != nil {
-			errMsg := NewChatMsgBuilder(systemPrefix)
-			errMsg.WriteLnf("❌ Update failed: %v", msg.err)
+			errMsg := NewChatMsgBuilder(systemPrefix.String())
+			errMsg.WriteLnf(glyphError.String()+" Update failed: %v", msg.err)
 			errMsg.WriteLnf("Try updating manually with: %s", GetUpdateCommand())
 			m.tabs.Content().Chat.AddMessage(errMsg.String())
 			return m, nil
 		}
 
-		successMsg := NewChatMsgBuilder(systemPrefix)
-		successMsg.WriteLn("✓ Update successful!")
+		successMsg := NewChatMsgBuilder(systemPrefix.String())
+		successMsg.WriteLn(glyphCheck.String() + " Update successful!")
 		successMsg.WriteLn("Please restart asimi to use the new version.")
 		m.tabs.Content().Chat.AddMessage(successMsg.String())
 		return m, nil
@@ -4065,7 +4070,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.tabs.Content().ShowEdictDashboard(msg.content)
 
 	case edictIntentUpdatedMsg:
-		m.tabs.Content().Chat.AddToRawHistory("CONTEXT", systemPrefix+msg.message)
+		m.tabs.Content().Chat.AddToRawHistory("CONTEXT", systemPrefix.String()+msg.message)
 		toastType := "success"
 		switch {
 		case strings.Contains(msg.message, "Failed"):
@@ -4397,7 +4402,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Handle sandbox upgrade result
 		if msg.upgraded {
 			slog.Info("successfully upgraded from host to sandbox runner")
-			m.commandLine.AddToast("🐳 Sandbox now available", "info", 3000)
+			m.commandLine.AddToast(glyphWhale.String()+" Sandbox now available", "info", 3000)
 			// Refresh the first message to show the updated sandbox status
 			/* TODO: Remove
 			if len(m.tabs.Content().Chat.Messages) > 0 {
@@ -4419,7 +4424,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Add a message to show we're compacting
-		compactMsg := NewChatMsgBuilder("🗜️  Compacting conversation history...")
+		compactMsg := NewChatMsgBuilder(glyphCompact.String() + "Compacting conversation history...")
 		compactMsg.WriteLn("This may take a moment as the model summarizes the chat.")
 		m.tabs.Content().Chat.AddMessage(compactMsg.String())
 
@@ -4461,7 +4466,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Add success message
-		m.tabs.Content().Chat.AddMessage(fmt.Sprintf("✅ Conversation compacted successfully!\n\nContext usage: %s/%s tokens (%.1f%%)",
+		m.tabs.Content().Chat.AddMessage(fmt.Sprintf(glyphOK.String()+" Conversation compacted successfully!\n\nContext usage: %s/%s tokens (%.1f%%)",
 			formatTokenCount(info.UsedTokens),
 			formatTokenCount(info.TotalTokens),
 			percentage(info.UsedTokens, info.TotalTokens)))
@@ -4471,12 +4476,13 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case compactErrorMsg:
 		// Compaction failed
 		slog.Warn("compaction failed", "error", msg.err)
-		m.tabs.Content().Chat.AddMessage(fmt.Sprintf("❌ Failed to compact conversation: %v\n\nYour conversation context was left unchanged.", msg.err))
+		m.tabs.Content().Chat.AddMessage(fmt.Sprintf(glyphError.String()+" Failed to compact conversation: %v\n\nYour conversation context was left unchanged.", msg.err))
 		m.commandLine.AddToast("Compaction failed - context unchanged", "error", 3000)
 
 	case runners.ContainerLaunchedMsg:
-		// Container launch notification
-		m.commandLine.AddToast(msg.Message, "info", 3*time.Second)
+		// Container launch notification. The runner composes the message
+		// without a glyph; the display surface adds the table's whale.
+		m.commandLine.AddToast(glyphWhale.String()+" "+msg.Message, "info", 3*time.Second)
 		// Update shell runner info in status bar
 		m.status.ContainerID = msg.ContainerID
 		return m, nil
@@ -4542,7 +4548,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// The tab may have been closed while the connection was down;
 			// ChatByTab is strict now, so a closed tab yields nil.
 			if chat := m.tabs.ChatByTab(tabTarget); chat != nil {
-				chat.AddMessage(fmt.Sprintf("%s❌ Daemon unreachable — still trying to reconnect…", systemPrefix))
+				chat.AddMessage(fmt.Sprintf("%s%s Daemon unreachable — still trying to reconnect…", systemPrefix.String(), glyphError))
 			}
 		}
 		m.commandLine.AddToast("Daemon unreachable — still trying to reconnect…", "error", time.Second*10)
@@ -5174,8 +5180,8 @@ func (m TUIModel) handleConnectionLost() (tea.Model, tea.Cmd) {
 		}
 
 		chat := m.tabs.ChatByTab(tab.Target)
-		chat.AddMessage(fmt.Sprintf("%s⚠️  Connection lost", systemPrefix))
-		chat.AddMessage(fmt.Sprintf("%s[Reconnecting… Your message will be retried.]", systemPrefix))
+		chat.AddMessage(fmt.Sprintf("%s%sConnection lost", systemPrefix.String(), glyphWarn))
+		chat.AddMessage(fmt.Sprintf("%s[Reconnecting… Your message will be retried.]", systemPrefix.String()))
 		chat.AddToRawHistory("CONN_LOST", "connection dropped during stream")
 	}
 
@@ -5213,7 +5219,7 @@ func (m TUIModel) handleConnectionRestored() (tea.Model, tea.Cmd) {
 	for tabTarget, retry := range m.connDropPendingRetry {
 		// The tab may have been closed while the connection was down.
 		if chat := m.tabs.ChatByTab(tabTarget); chat != nil {
-			chat.AddMessage(fmt.Sprintf("%s✓ Reconnected — retrying your message…", systemPrefix))
+			chat.AddMessage(fmt.Sprintf("%s%s Reconnected — retrying your message…", systemPrefix.String(), glyphCheck))
 		}
 
 		ctx := context.Background()
@@ -5243,11 +5249,11 @@ func (m TUIModel) handleConnectionRestored() (tea.Model, tea.Cmd) {
 // stale execution to the retried prompt — the phantom ABORTED of incident
 // 6c763d82ec035aa6. Tell the ruler plainly instead.
 func (m TUIModel) handleDaemonRestarted(cmds []tea.Cmd) (tea.Model, tea.Cmd) {
-	const notice = "⚠️  Daemon restarted — your message was not retried; re-send"
+	notice := glyphWarn.String() + "Daemon restarted — your message was not retried; re-send"
 	for tabTarget := range m.connDropPendingRetry {
 		// The tab may have been closed while the connection was down.
 		if chat := m.tabs.ChatByTab(tabTarget); chat != nil {
-			chat.AddMessage(fmt.Sprintf("%s%s", systemPrefix, notice))
+			chat.AddMessage(fmt.Sprintf("%s%s", systemPrefix.String(), notice))
 			chat.AddToRawHistory("CONN_RESTARTED", "daemon restarted; pending retry abandoned")
 		}
 	}
@@ -5419,7 +5425,7 @@ func (m *TUIModel) reconcileGateBody(msg court.ZhengmingPendingMsg, chat *ChatCo
 		}
 		if q.Summary != "" && q.Text != "" && q.Text != q.Summary {
 			chat.AddToRawHistory("CONTEXT", q.Text)
-			chat.AddMessage(q.Text)
+			chat.AddMessage(TranslateText(q.Text))
 			wroteAny = true
 		}
 	}
@@ -5514,7 +5520,7 @@ func resumeGateSession(m *TUIModel, requestID string, answers []string) tea.Cmd 
 			days = 1
 		}
 		chat.AddMessage(fmt.Sprintf("%sThe ruler has returned after %d days. They gave their answer and await your summary: %s.",
-			systemPrefix, days, strings.Join(answers, "; ")))
+			systemPrefix.String(), days, strings.Join(answers, "; ")))
 	}
 
 	if req.SessionID == "" || m.sessionStore == nil {
@@ -5561,7 +5567,7 @@ func dispatchEdictAction(m *TUIModel, edictID uint, answers []string) tea.Cmd {
 		channelID := fmt.Sprintf("e%d", edictID)
 		m.addTab(ritualTabLabel(channelID), "ritual", channelID, func(tab *Tab) tea.Cmd {
 			chat := m.tabs.ChatByTab(channelID)
-			chat.AddMessage(fmt.Sprintf("%sPreparing ritual for edict %d…", ritualPrefix, edictID))
+			chat.AddMessage(fmt.Sprintf("%sPreparing ritual for edict %d…", ritualPrefix.String(), edictID))
 			return nil
 		})
 		return tea.Batch(enactRitualForEdict(m, edictID, "swift-strike"), reloadEdictsListCmd(m))
@@ -5572,7 +5578,7 @@ func dispatchEdictAction(m *TUIModel, edictID uint, answers []string) tea.Cmd {
 		channelID := fmt.Sprintf("e%d", edictID)
 		m.addTab(ritualTabLabel(channelID), "ritual", channelID, func(tab *Tab) tea.Cmd {
 			chat := m.tabs.ChatByTab(channelID)
-			chat.AddMessage(fmt.Sprintf("%sRestoring session for edict %d…", systemPrefix, edictID))
+			chat.AddMessage(fmt.Sprintf("%sRestoring session for edict %d…", systemPrefix.String(), edictID))
 			return nil
 		})
 		m.creatingTab = channelID

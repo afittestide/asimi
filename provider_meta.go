@@ -27,9 +27,9 @@ const (
 // convention. Everything else (env var names, base URL env vars) is
 // convention-based: strings.ToUpper(provider) + "_API_KEY", etc.
 type ProviderMeta struct {
-	DisplayName string   // Human-readable name for the UI
-	Icon        string   // Emoji icon for the model selection UI
-	AuthType    AuthType // How this provider authenticates
+	DisplayName string     // Human-readable name for the UI
+	Icon        glyphEntry // Fancy and plain icon for the model selection UI
+	AuthType    AuthType   // How this provider authenticates
 }
 
 // providerMeta is the single metadata table replacing 6 scattered switch
@@ -39,22 +39,22 @@ type ProviderMeta struct {
 // AI / Gemini). The convention-based helpers translate between asimi keys
 // and bifrost provider keys where they differ.
 var providerMeta = map[string]ProviderMeta{
-	"anthropic":  {DisplayName: "Anthropic", Icon: "🅰️ ", AuthType: AuthTypeAPIKey},
-	"openai":     {DisplayName: "OpenAI", Icon: "🤖", AuthType: AuthTypeOAuth},
-	"googleai":   {DisplayName: "Google AI", Icon: "🔷", AuthType: AuthTypeAPIKey},
-	"openrouter": {DisplayName: "OpenRouter", Icon: "🔀", AuthType: AuthTypeAPIKey},
-	"ollama":     {DisplayName: "Ollama", Icon: "🦙", AuthType: AuthTypeKeyless},
-	"bedrock":    {DisplayName: "AWS Bedrock", Icon: "☁️ ", AuthType: AuthTypeAPIKey},
-	"vertex":     {DisplayName: "Vertex AI", Icon: "🗻", AuthType: AuthTypeGCloud},
-	"azure":      {DisplayName: "Azure OpenAI", Icon: "🅱️ ", AuthType: AuthTypeAPIKey},
-	"cohere":     {DisplayName: "Cohere", Icon: "🔗", AuthType: AuthTypeAPIKey},
-	"mistral":    {DisplayName: "Mistral AI", Icon: "🌬️", AuthType: AuthTypeAPIKey},
-	"groq":       {DisplayName: "Groq", Icon: "⚡", AuthType: AuthTypeAPIKey},
-	"perplexity": {DisplayName: "Perplexity", Icon: "🔍", AuthType: AuthTypeAPIKey},
-	"xai":        {DisplayName: "xAI", Icon: "✖️ ", AuthType: AuthTypeAPIKey},
-	"deepinfra":  {DisplayName: "DeepInfra", Icon: "🏗️ ", AuthType: AuthTypeAPIKey},
-	"fireworks":  {DisplayName: "Fireworks AI", Icon: "🎆", AuthType: AuthTypeAPIKey},
-	"together":   {DisplayName: "Together AI", Icon: "🤝", AuthType: AuthTypeAPIKey},
+	"anthropic":  {DisplayName: "Anthropic", Icon: providerGlyphs["anthropic"], AuthType: AuthTypeAPIKey},
+	"openai":     {DisplayName: "OpenAI", Icon: providerGlyphs["openai"], AuthType: AuthTypeOAuth},
+	"googleai":   {DisplayName: "Google AI", Icon: providerGlyphs["googleai"], AuthType: AuthTypeAPIKey},
+	"openrouter": {DisplayName: "OpenRouter", Icon: providerGlyphs["openrouter"], AuthType: AuthTypeAPIKey},
+	"ollama":     {DisplayName: "Ollama", Icon: providerGlyphs["ollama"], AuthType: AuthTypeKeyless},
+	"bedrock":    {DisplayName: "AWS Bedrock", Icon: providerGlyphs["bedrock"], AuthType: AuthTypeAPIKey},
+	"vertex":     {DisplayName: "Vertex AI", Icon: providerGlyphs["vertex"], AuthType: AuthTypeGCloud},
+	"azure":      {DisplayName: "Azure OpenAI", Icon: providerGlyphs["azure"], AuthType: AuthTypeAPIKey},
+	"cohere":     {DisplayName: "Cohere", Icon: providerGlyphs["cohere"], AuthType: AuthTypeAPIKey},
+	"mistral":    {DisplayName: "Mistral AI", Icon: providerGlyphs["mistral"], AuthType: AuthTypeAPIKey},
+	"groq":       {DisplayName: "Groq", Icon: providerGlyphs["groq"], AuthType: AuthTypeAPIKey},
+	"perplexity": {DisplayName: "Perplexity", Icon: providerGlyphs["perplexity"], AuthType: AuthTypeAPIKey},
+	"xai":        {DisplayName: "xAI", Icon: providerGlyphs["xai"], AuthType: AuthTypeAPIKey},
+	"deepinfra":  {DisplayName: "DeepInfra", Icon: providerGlyphs["deepinfra"], AuthType: AuthTypeAPIKey},
+	"fireworks":  {DisplayName: "Fireworks AI", Icon: providerGlyphs["fireworks"], AuthType: AuthTypeAPIKey},
+	"together":   {DisplayName: "Together AI", Icon: providerGlyphs["together"], AuthType: AuthTypeAPIKey},
 }
 
 // getProviderMeta returns metadata for a provider, with sensible defaults
@@ -65,7 +65,7 @@ func getProviderMeta(provider string) ProviderMeta {
 	}
 	return ProviderMeta{
 		DisplayName: provider,
-		Icon:        "  ",
+		Icon:        glyphEntry{fancy: "  ", plain: "  "},
 		AuthType:    AuthTypeAPIKey,
 	}
 }
@@ -75,9 +75,10 @@ func providerDisplayName(provider string) string {
 	return getProviderMeta(provider).DisplayName
 }
 
-// getProviderIcon returns an icon for the provider from the metadata table.
+// getProviderIcon returns an icon for the provider from the metadata table,
+// rendered from the current glyph column.
 func getProviderIcon(provider string) string {
-	return getProviderMeta(provider).Icon
+	return getProviderMeta(provider).Icon.String()
 }
 
 // providerAuthType returns the auth type for a provider from the metadata table.

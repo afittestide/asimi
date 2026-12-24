@@ -397,7 +397,7 @@ func TestHandleToolCallScheduled_SetsContentDirtyAndRegistersIndex(t *testing.T)
 		"HandleToolCallScheduled should set contentDirty=true (deferred render)")
 	assert.Len(t, chat.Messages, 1,
 		"Scheduled tool call should append exactly one message")
-	assert.Equal(t, "📋 read_file: test.go", chat.Messages[0].Content,
+	assert.Equal(t, glyphToolScheduled.fancy+"read_file: test.go", chat.Messages[0].Content,
 		"Scheduled message content should include the 📋 prefix")
 
 	// Viewport must be stale (not yet rendered)
@@ -433,7 +433,7 @@ func TestHandleToolCallExecuting_UpdatesExistingAndMarksDirty(t *testing.T) {
 
 	assert.True(t, chat.contentDirty, "executing should set contentDirty=true")
 	assert.Len(t, chat.Messages, 1, "executing should update existing message, not append a new one")
-	assert.Equal(t, "⚙️ write_file: running", chat.Messages[0].Content,
+	assert.Equal(t, glyphToolExecuting.fancy+"write_file: running", chat.Messages[0].Content,
 		"executing should replace message content with the ⚙️-prefixed format")
 }
 
@@ -448,7 +448,7 @@ func TestHandleToolCallExecuting_FallbackWhenNoIndex(t *testing.T) {
 
 	assert.True(t, chat.contentDirty, "fallback should use AppendToolCallMessage → dirty")
 	assert.Len(t, chat.Messages, 1, "fallback should append a new message")
-	assert.Equal(t, "⚙️ unknown: noindex", chat.Messages[0].Content)
+	assert.Equal(t, glyphToolExecuting.fancy+"unknown: noindex", chat.Messages[0].Content)
 	assert.Equal(t, baseline, chat.Viewport.View(),
 		"fallback should NOT synchronously update the viewport")
 }
@@ -470,7 +470,7 @@ func TestHandleToolCallSuccess_UpdatesAndClearsIndex(t *testing.T) {
 
 	assert.True(t, chat.contentDirty, "success should set contentDirty=true")
 	assert.Len(t, chat.Messages, 1, "success should update existing message, not append")
-	assert.Equal(t, checkPrefix+" grep: match", chat.Messages[0].Content,
+	assert.Equal(t, checkPrefix.fancy+" grep: match", chat.Messages[0].Content,
 		"success should add the check prefix to the formatted content")
 
 	// Index mapping must be cleaned up on success
@@ -487,7 +487,7 @@ func TestHandleToolCallSuccess_FallbackWhenNoIndex(t *testing.T) {
 
 	assert.True(t, chat.contentDirty, "fallback success should mark contentDirty=true")
 	assert.Len(t, chat.Messages, 1, "fallback should append a new message")
-	assert.Equal(t, checkPrefix+" shell: ok", chat.Messages[0].Content)
+	assert.Equal(t, checkPrefix.fancy+" shell: ok", chat.Messages[0].Content)
 }
 
 // TestHandleToolCallSuccess_MarkdownTableEnvelope verifies the generic
@@ -559,7 +559,7 @@ func TestHandleToolCallSuccess_NonEnvelopeUsesFormatted(t *testing.T) {
 				CallID: "tc-" + name, ToolName: "some_tool",
 				Result: result, Formatted: "tool: summary",
 			})
-			assert.Equal(t, checkPrefix+" tool: summary", chat.Messages[0].Content,
+			assert.Equal(t, checkPrefix.fancy+" tool: summary", chat.Messages[0].Content,
 				"non-envelope results must fall back to the Formatted line")
 			assert.Equal(t, MessageTypeSystem, chat.Messages[0].Type,
 				"non-envelope results keep MessageTypeSystem")
@@ -656,7 +656,7 @@ func TestHandleToolCallSuccess_MalformedEnvelopeFallsBack(t *testing.T) {
 		CallID: "tc-bad", ToolName: "tian_ledger",
 		Result: `{"format":"markdown_table","columns":["a",`, Formatted: "Found events",
 	})
-	assert.Equal(t, checkPrefix+" Found events", chat.Messages[0].Content)
+	assert.Equal(t, checkPrefix.fancy+" Found events", chat.Messages[0].Content)
 }
 
 // TestHandleToolCallSuccess_MarkdownTableTooNarrowFallsBack covers the
@@ -673,7 +673,7 @@ func TestHandleToolCallSuccess_MarkdownTableTooNarrowFallsBack(t *testing.T) {
 		CallID: "tc-too-narrow", ToolName: "tian_ledger",
 		Result: envelope, Formatted: "Found 1 events",
 	})
-	assert.Equal(t, checkPrefix+" Found 1 events", chat.Messages[0].Content,
+	assert.Equal(t, checkPrefix.fancy+" Found 1 events", chat.Messages[0].Content,
 		"a component too narrow for a minimal table must fall back to Formatted")
 }
 
@@ -807,7 +807,7 @@ func TestHandleToolCallError_UpdatesAndClearsIndex(t *testing.T) {
 	assert.Len(t, chat.Messages, 1, "error should update existing message, not append")
 	assert.Contains(t, chat.Messages[0].Content, "shell: boom",
 		"error message should include the formatted content")
-	assert.Contains(t, chat.Messages[0].Content, "⁉️",
+	assert.Contains(t, chat.Messages[0].Content, glyphToolError.fancy,
 		"error message should have a warning icon")
 
 	_, exists := chat.GetToolCallMessageIndex("tc-4")
@@ -823,7 +823,7 @@ func TestHandleToolCallError_UserDeniedUsesBlockedIcon(t *testing.T) {
 		Formatted: "shell: denied",
 	})
 
-	assert.Contains(t, chat.Messages[0].Content, "⛔︎",
+	assert.Contains(t, chat.Messages[0].Content, glyphToolDenied.fancy,
 		"user-denied errors should use the ⛔ blocker icon")
 	assert.True(t, chat.contentDirty, "denied error should mark content dirty")
 }
@@ -844,7 +844,7 @@ func TestHandleToolCallError_RendersTheStatedReason(t *testing.T) {
 		Error:     "request ruler intent approval",
 	})
 
-	assert.Contains(t, chat.Messages[0].Content, "⁉️")
+	assert.Contains(t, chat.Messages[0].Content, glyphToolError.fancy)
 	assert.Contains(t, chat.Messages[0].Content, "request ruler intent approval",
 		"the stated error must be rendered, not discarded")
 
@@ -855,7 +855,7 @@ func TestHandleToolCallError_RendersTheStatedReason(t *testing.T) {
 		Formatted: "shell: boom",
 		Error:     "boom",
 	})
-	assert.Equal(t, "⁉️ shell: boom", chat.Messages[len(chat.Messages)-1].Content,
+	assert.Equal(t, glyphToolError.fancy+" shell: boom", chat.Messages[len(chat.Messages)-1].Content,
 		"an error already in the formatted line must not be appended twice")
 }
 
@@ -877,7 +877,7 @@ func TestHandleRulerRevision_SettlesTheScheduledCall(t *testing.T) {
 
 	assert.Len(t, chat.Messages, 1, "the revision settles the scheduled line, it does not add one")
 	assert.Equal(t,
-		"✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+		glyphRevision.fancy+" Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
 		chat.Messages[0].Content)
 	_, exists := chat.GetToolCallMessageIndex("tc-rev")
 	assert.False(t, exists, "the scheduled call is settled, not left dangling")
@@ -911,7 +911,7 @@ func TestHandleToolCallError_BoundsTheReasonForAnElidedGiven(t *testing.T) {
 	}
 	// The bound is exactly reasonChatLimit runes for the appended reason, on
 	// top of the icon, the elided form and the separator.
-	limit := utf8.RuneCountInString("⁉️ ") + 60 + len(": ") + reasonChatLimit
+	limit := utf8.RuneCountInString(glyphToolError.fancy+" ") + 60 + len(": ") + reasonChatLimit
 	if got := utf8.RuneCountInString(rendered); got > limit {
 		t.Errorf("the rendered line must stay bounded (<=%d runes), got %d", limit, got)
 	}
@@ -934,7 +934,7 @@ func TestHandleToolCallAborted_UpdatesAndClearsIndex(t *testing.T) {
 
 	assert.True(t, chat.contentDirty, "aborted should set contentDirty=true")
 	assert.Len(t, chat.Messages, 1, "aborted should update existing message, not append")
-	assert.Contains(t, chat.Messages[0].Content, "🚫 shell: aborted",
+	assert.Contains(t, chat.Messages[0].Content, glyphToolAborted.fancy+"shell: aborted",
 		"aborted message should have the 🚫 icon and formatted content")
 
 	_, exists := chat.GetToolCallMessageIndex("tc-5")
@@ -1128,8 +1128,8 @@ func TestAddThinkingChunkOwned_KeepsConcurrentLingsSeparate(t *testing.T) {
 
 	chat.UpdateContent()
 	view := chat.Viewport.View()
-	assert.Contains(t, view, "[L1] 💭   weighing evidence", "attributed reasoning must be labelled")
-	assert.Contains(t, view, "[L2] 💭   judging slowly")
+	assert.Contains(t, view, "[L1] "+thinkingPrefix.fancy+"weighing evidence", "attributed reasoning must be labelled")
+	assert.Contains(t, view, "[L2] "+thinkingPrefix.fancy+"judging slowly")
 }
 
 // TestAddThinkingChunkOwned_EmptyOwnerAndBlankChunk locks the two delegating
@@ -1301,7 +1301,7 @@ func TestToolCallLingAttribution(t *testing.T) {
 		Formatted:  "read_file(b.go)",
 	})
 	c.UpdateContent()
-	assert.Contains(t, c.Viewport.View(), "[L1] 📋 read_file(b.go)")
+	assert.Contains(t, c.Viewport.View(), "[L1] "+glyphToolScheduled.fancy+"read_file(b.go)")
 
 	c.HandleToolCallExecuting(runners.ToolCallExecutingMsg{
 		CallID:     "c1",
@@ -1310,7 +1310,7 @@ func TestToolCallLingAttribution(t *testing.T) {
 		Formatted:  "read_file(b.go)",
 	})
 	c.UpdateContent()
-	assert.Contains(t, c.Viewport.View(), "[L1] ⚙️ read_file(b.go)")
+	assert.Contains(t, c.Viewport.View(), "[L1] "+glyphToolExecuting.fancy+"read_file(b.go)")
 
 	c.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
 		CallID:     "c1",
@@ -1320,7 +1320,7 @@ func TestToolCallLingAttribution(t *testing.T) {
 		Result:     "ok",
 	})
 	c.UpdateContent()
-	assert.Contains(t, c.Viewport.View(), "[L1] ✓ read_file(b.go)")
+	assert.Contains(t, c.Viewport.View(), "[L1] "+checkPrefix.fancy+" read_file(b.go)")
 
 	// Attributed error for ling-2 -> [L2]
 	c.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
@@ -1337,7 +1337,7 @@ func TestToolCallLingAttribution(t *testing.T) {
 		Error:      "exit status 1",
 	})
 	c.UpdateContent()
-	assert.Contains(t, c.Viewport.View(), "[L2] ⁉️ run_shell_command(go test)")
+	assert.Contains(t, c.Viewport.View(), "[L2] "+glyphToolError.fancy+" run_shell_command(go test)")
 
 	// Attributed abort for ling-1 -> [L1]
 	c.HandleToolCallAborted(runners.ToolCallAbortedMsg{
@@ -1348,11 +1348,11 @@ func TestToolCallLingAttribution(t *testing.T) {
 		Reason:     "sandbox restarted",
 	})
 	c.UpdateContent()
-	assert.Contains(t, c.Viewport.View(), "[L1] 🚫 write_file(c.go)")
+	assert.Contains(t, c.Viewport.View(), "[L1] "+glyphToolAborted.fancy+"write_file(c.go)")
 
 	// Unattributed c0 has no "[L" prefix.
-	assert.Contains(t, c.Viewport.View(), "✓ read_file(a.go)")
-	assert.NotContains(t, c.Viewport.View(), "[L1] ✓ read_file(a.go)")
+	assert.Contains(t, c.Viewport.View(), checkPrefix.fancy+" read_file(a.go)")
+	assert.NotContains(t, c.Viewport.View(), "[L1] "+checkPrefix.fancy+" read_file(a.go)")
 
 	// Attributed markdown tool result: indexed update path and unindexed fallback.
 	mdPayload := `{"format":"markdown","content":"hello md"}`
@@ -1383,10 +1383,10 @@ func TestToolCallLingAttribution(t *testing.T) {
 	})
 	c.UpdateContent()
 	view := c.Viewport.View()
-	assert.Contains(t, view, "[L1] ✓ hello md")
-	assert.Contains(t, view, "[L2] ✓ hello md")
-	assert.Contains(t, view, "✓ plain md")
-	assert.NotContains(t, view, "[L1] ✓ plain md")
+	assert.Contains(t, view, "[L1] "+checkPrefix.fancy+" hello md")
+	assert.Contains(t, view, "[L2] "+checkPrefix.fancy+" hello md")
+	assert.Contains(t, view, checkPrefix.fancy+" plain md")
+	assert.NotContains(t, view, "[L1] "+checkPrefix.fancy+" plain md")
 
 	// Attributed table tool result: wide table rendering (indexed + fallback) and narrow fallback.
 	tblPayload := `{"format":"markdown_table","columns":["Col"],"rows":[["Val"]]}`
@@ -1418,17 +1418,17 @@ func TestToolCallLingAttribution(t *testing.T) {
 	})
 	tc.UpdateContent()
 	wideView := tc.Viewport.View()
-	assert.Contains(t, wideView, "[L1] ✓ ")
-	assert.Contains(t, wideView, "[L2] ✓ ")
+	assert.Contains(t, wideView, "[L1] "+checkPrefix.fancy+" ")
+	assert.Contains(t, wideView, "[L2] "+checkPrefix.fancy+" ")
 	assert.Contains(t, wideView, "Val")
 	assert.Equal(t, "", tc.Messages[2].Owner)
 
 	// Narrow width degrades to fallback summary while keeping [L1]/[L2] prefix on owned tables.
 	tc.SetSize(5, 20)
 	tc.UpdateContent()
-	assert.Contains(t, tc.Messages[0].Content, "[L1] ✓ tbl_idx()")
-	assert.Contains(t, tc.Messages[1].Content, "[L2] ✓ tbl_fb()")
-	assert.Equal(t, "✓ tbl_plain()", tc.Messages[2].Content)
+	assert.Contains(t, tc.Messages[0].Content, "[L1] "+checkPrefix.fancy+" tbl_idx()")
+	assert.Contains(t, tc.Messages[1].Content, "[L2] "+checkPrefix.fancy+" tbl_fb()")
+	assert.Equal(t, checkPrefix.fancy+" tbl_plain()", tc.Messages[2].Content)
 }
 
 // ===== Content cleaning at the pipeline entry (edict 1167) =====
@@ -1610,9 +1610,9 @@ func TestShellCommandResult_CleanedBeforePrefixAndRawHistoryRaw(t *testing.T) {
 	frame := chat.Viewport.View()
 	assert.NotContains(t, frame, "\r", "no carriage return may reach the frame")
 	assert.NotContains(t, frame, "2824/10459", "the superseded segment must be gone")
-	assert.Contains(t, frame, treeMidPrefix+"Updating files: 100% (10459/10459), done.",
+	assert.Contains(t, frame, treeMidPrefix.fancy+"Updating files: 100% (10459/10459), done.",
 		"the tree prefix must survive the collapse — cleaning happens before prefixing")
-	assert.Contains(t, frame, treeFinalPrefix+"second line",
+	assert.Contains(t, frame, treeFinalPrefix.fancy+"second line",
 		"line structure is preserved and the final line keeps its final prefix")
 
 	raw := strings.Join(chat.GetRawHistory(), "\n")
@@ -1639,7 +1639,7 @@ func renderUncachedContent(c *ChatComponent) string {
 		}
 		if msg.Indent > 0 {
 			isLastAtIndent := msgIdx == len(c.Messages)-1 || c.Messages[msgIdx+1].Indent < msg.Indent
-			indent := strings.Repeat(treeMidPrefix, msg.Indent)
+			indent := strings.Repeat(treeMidPrefix.String(), msg.Indent)
 			lines := strings.Split(rendered, "\n")
 			var nonEmptyLines []string
 			for _, line := range lines {
@@ -1651,7 +1651,7 @@ func renderUncachedContent(c *ChatComponent) string {
 			for lineIdx, line := range lines {
 				if line != "" {
 					if isLastAtIndent && lineIdx == len(lines)-1 {
-						finalIndent := strings.Repeat(treeMidPrefix, msg.Indent-1) + treeFinalPrefix
+						finalIndent := strings.Repeat(treeMidPrefix.String(), msg.Indent-1) + treeFinalPrefix.String()
 						lines[lineIdx] = finalIndent + line
 					} else {
 						lines[lineIdx] = indent + line
@@ -1792,14 +1792,14 @@ func TestUpdateContent_IndentBlockEndCoversNeighbourChange(t *testing.T) {
 		ChatMessage{Content: "second child", Indent: 2, Type: MessageTypeSystem})
 	chat.UpdateContent()
 	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
-	assert.NotContains(t, chat.Viewport.View(), treeFinalPrefix+"first child",
+	assert.NotContains(t, chat.Viewport.View(), treeFinalPrefix.fancy+"first child",
 		"a mid-block message must not keep the block-end prefix")
 
 	// Pop it again: the first child becomes last at its indent again.
 	chat.Messages = chat.Messages[:len(chat.Messages)-1]
 	chat.UpdateContent()
 	assert.Equal(t, uncachedView(chat), chat.Viewport.View())
-	assert.Contains(t, chat.Viewport.View(), treeFinalPrefix+"first child",
+	assert.Contains(t, chat.Viewport.View(), treeFinalPrefix.fancy+"first child",
 		"popping the deeper sibling must restore the block-end prefix")
 }
 
@@ -2010,13 +2010,13 @@ func TestUpdateContent_MessageTypeChangeInvalidatesTheView(t *testing.T) {
 	chat.Clear()
 	chat.AddAIChunkOwned("answer", "ling-a", "forge")
 	chat.UpdateContent()
-	require.Contains(t, chat.Viewport.View(), asimiPrefix,
+	require.Contains(t, chat.Viewport.View(), asimiPrefix.fancy,
 		"a streaming block carries the streaming prefix")
 
 	assert.False(t, chat.FinalizeLingAIMessages("ling-a"))
-	assert.Contains(t, chat.Viewport.View(), completeSuccessPrefix,
+	assert.Contains(t, chat.Viewport.View(), completeSuccessPrefix.fancy,
 		"a finalized block must pick up the completed prefix")
-	assert.NotContains(t, chat.Viewport.View(), asimiPrefix,
+	assert.NotContains(t, chat.Viewport.View(), asimiPrefix.fancy,
 		"the streaming prefix must not survive finalization")
 	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
 		"the finalized view must equal the uncached render")
@@ -2043,7 +2043,7 @@ func TestUpdateContent_IndentChangeInvalidatesTheView(t *testing.T) {
 	chat.UpdateContent()
 	assert.Equal(t, uncachedView(chat), chat.Viewport.View(),
 		"the shifted message must be re-indented, not served the indent-2 entry")
-	assert.NotContains(t, chat.Viewport.View(), treeMidPrefix+" "+treeFinalPrefix,
+	assert.NotContains(t, chat.Viewport.View(), treeMidPrefix.fancy+" "+treeFinalPrefix.fancy,
 		"an indent-2 prefix must not survive on an indent-1 message")
 }
 
@@ -2099,4 +2099,70 @@ func TestUpdateContent_FullTranscriptEquivalenceIgnoresViewportClip(t *testing.T
 	chat.UpdateContent()
 	assert.Equal(t, fullUncachedView(chat), fullViewportContent(chat),
 		"an edit above the fold must still invalidate its cached entry")
+}
+
+// ===== Plain-mode glyph funnel (edict 16) =====
+
+// plainChatAllowlist is the punctuation the plain-mode funnel leaves
+// untouched: typographic marks that are not glyphs (out of scope per the
+// edict's ruling).
+const plainChatAllowlist = "…—¦·→←↑↓"
+
+// assertPlainChatASCII fails when text carries any non-ASCII rune outside the
+// explicit allowlist.
+func assertPlainChatASCII(t *testing.T, text string) {
+	t.Helper()
+	for _, r := range text {
+		if r < 128 {
+			continue
+		}
+		if strings.ContainsRune(plainChatAllowlist, r) {
+			continue
+		}
+		t.Errorf("plain-mode chat output contains non-ASCII rune %q (U+%04X), allowed: %q\noutput:\n%s",
+			r, r, plainChatAllowlist, text)
+	}
+}
+
+// TestChatPlainModeASCII verifies that with ui.fancy off a chat frame carrying
+// a message prefix, a tool call and a markdown bullet emits ASCII only, and
+// that a fancy-mode render keeps today's emoji.
+func TestChatPlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+	defer func() { cachedMarkdownRenderer = nil }()
+	SetFancy(false)
+	cachedMarkdownRenderer = nil
+
+	chat := NewChatComponent(80, 20, true)
+	chat.Clear()
+	chat.AddUserMessage("hello")
+	chat.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID: "tc-plain", ToolName: "read_file", Formatted: "read_file(a.go)",
+	})
+	chat.HandleToolCallSuccess(runners.ToolCallSuccessMsg{
+		CallID: "tc-plain", ToolName: "read_file", Formatted: "read_file(a.go)", Result: "ok",
+	})
+	chat.Messages = append(chat.Messages, ChatMessage{
+		Content: "- bullet one\n- bullet two", Type: MessageTypeMarkdown,
+	})
+	chat.UpdateContent()
+
+	view := chat.Viewport.View()
+	assert.Contains(t, view, "bullet")
+	assertPlainChatASCII(t, view)
+
+	// Flipping fancy back restores today's prefix column; the renderer is
+	// cached and fixed at startup, so a fresh one is built for this check.
+	SetFancy(true)
+	cachedMarkdownRenderer = nil
+	fancy := NewChatComponent(80, 20, true)
+	fancy.Clear()
+	fancy.HandleToolCallScheduled(runners.ToolCallScheduledMsg{
+		CallID: "tc-fancy", ToolName: "read_file", Formatted: "read_file(a.go)",
+	})
+	fancy.Messages = append(fancy.Messages, ChatMessage{Content: "- bullet", Type: MessageTypeMarkdown})
+	fancy.UpdateContent()
+	fancyView := fancy.Viewport.View()
+	assert.Contains(t, fancyView, "•")
+	assert.Contains(t, fancyView, glyphToolScheduled.fancy)
 }

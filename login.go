@@ -44,7 +44,7 @@ func NewBaseModal(title, content string, width, height int) *BaseModal {
 		Width:   width,
 		Height:  height,
 		Style: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(borderFor()).
 			BorderForeground(globalTheme.SuccessColor).
 			Width(width).
 			Height(height).
@@ -610,14 +610,14 @@ func handleLogoutCommand(model *TUIModel, args []string) tea.Cmd {
 		model.status.SetAgent("not configured")
 
 		// Build result message
-		msg := NewChatMsgBuilder(systemPrefix)
+		msg := NewChatMsgBuilder(systemPrefix.String())
 		msg.WriteLnf("Logged out from %s", provider)
 
 		if len(errors) > 0 {
 			msg.WriteLn("")
 			msg.WriteLn("Some credentials could not be removed:")
 			for _, e := range errors {
-				msg.WriteLnf("  • %s", e)
+				msg.WriteLnf("  "+glyphBullet.String()+" %s", e)
 			}
 		}
 

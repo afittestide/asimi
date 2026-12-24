@@ -53,7 +53,7 @@ func renderContextInfo(info ContextInfo) string {
 		totalLabel = "~" + totalLabel
 	}
 
-	b.WriteString("  ⎿  Context Usage\n")
+	b.WriteString("  " + glyphContextTree.String() + "  Context Usage\n")
 	b.WriteString(fmt.Sprintf("     %s   %s · %s/%s tokens (%.1f%%)\n",
 		renderContextBar(info),
 		info.Model,
@@ -114,21 +114,21 @@ func renderContextBar(info ContextInfo) string {
 		}
 	}
 
-	addSegments(usedTokens, "⛁", "⛀")
-	addSegments(freeTokens, "⛶", "")
-	addSegments(bufferTokens, "⛝", "")
+	addSegments(usedTokens, glyphContextFull.String(), glyphContextPartial.String())
+	addSegments(freeTokens, glyphContextFree.String(), "")
+	addSegments(bufferTokens, glyphContextBuffer.String(), "")
 
 	for len(segments) < contextBarWidth {
-		segments = append(segments, "⛶")
+		segments = append(segments, glyphContextFree.String())
 	}
 
 	return strings.Join(segments, " ")
 }
 
-const (
-	contextCategorySymbol        = "⛁"
-	contextCategoryPartialSymbol = "⛀"
-	contextFreeSymbol            = "⛶"
+var (
+	contextCategorySymbol        = glyphContextFull
+	contextCategoryPartialSymbol = glyphContextPartial
+	contextFreeSymbol            = glyphContextFree
 )
 
 // formatContextLine builds a formatted line for a specific category.
@@ -136,7 +136,7 @@ func formatContextLine(label string, tokens, total int, percent float64) string 
 	bar := renderCategoryBar(tokens, total)
 	return fmt.Sprintf("     %s   %s %s: %s tokens (%.1f%%)\n",
 		bar,
-		contextCategorySymbol,
+		contextCategorySymbol.String(),
 		label,
 		formatTokenCount(tokens),
 		percent,
@@ -147,8 +147,8 @@ func formatContextLine(label string, tokens, total int, percent float64) string 
 func formatFreeSpaceLine(info ContextInfo, total int) string {
 	bar := renderFreeSpaceBar(info, total)
 	totalFreeSpace := info.FreeTokens + info.AutocompactBuffer
-	return fmt.Sprintf("     %s   ⛶ Free space: %s tokens (%.1f%%)\n",
-		bar,
+	return fmt.Sprintf("     %s   %s Free space: %s tokens (%.1f%%)\n",
+		bar, glyphContextFree,
 		formatTokenCount(totalFreeSpace),
 		percentage(totalFreeSpace, total),
 	)
@@ -164,13 +164,13 @@ func renderCategoryBar(tokens, total int) string {
 
 	segments := make([]string, 0, contextBarWidth)
 	for i := 0; i < fullSegments && len(segments) < contextBarWidth; i++ {
-		segments = append(segments, contextCategorySymbol)
+		segments = append(segments, contextCategorySymbol.String())
 	}
 	if partialSegment && len(segments) < contextBarWidth {
-		segments = append(segments, contextCategoryPartialSymbol)
+		segments = append(segments, contextCategoryPartialSymbol.String())
 	}
 	for len(segments) < contextBarWidth {
-		segments = append(segments, contextFreeSymbol)
+		segments = append(segments, contextFreeSymbol.String())
 	}
 	return strings.Join(segments, " ")
 }
@@ -193,10 +193,10 @@ func renderFreeSpaceBar(info ContextInfo, total int) string {
 
 	// Add free space segments (above low water mark)
 	for i := 0; i < freeSegments && len(segments) < contextBarWidth; i++ {
-		segments = append(segments, "⛶")
+		segments = append(segments, glyphContextFree.String())
 	}
 	if freePartial && len(segments) < contextBarWidth {
-		segments = append(segments, "⛶")
+		segments = append(segments, glyphContextFree.String())
 	}
 
 	// Add the low water mark arrow
@@ -206,12 +206,12 @@ func renderFreeSpaceBar(info ContextInfo, total int) string {
 
 	// Add buffer space segments (below low water mark)
 	for i := 0; i < bufferSegments && len(segments) < contextBarWidth; i++ {
-		segments = append(segments, "⛶")
+		segments = append(segments, glyphContextFree.String())
 	}
 
 	// Fill remaining with empty space
 	for len(segments) < contextBarWidth {
-		segments = append(segments, "⛶")
+		segments = append(segments, glyphContextFree.String())
 	}
 
 	return strings.Join(segments, " ")

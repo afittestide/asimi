@@ -218,7 +218,7 @@ func (m TUIModel) renderTrustDialog(width, height int) string {
 
 	body := m.trustDialog.Render(innerWidth)
 	style := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
+		Border(borderFor()).
 		BorderForeground(globalTheme.Warning).
 		Padding(1, 2).
 		MaxWidth(width).

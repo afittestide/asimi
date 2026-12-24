@@ -56,7 +56,7 @@ func normalizeCommandName(name string) string {
 }
 
 func showSystemMsg(msg string) tea.Msg {
-	return showContextMsg{content: systemPrefix + msg}
+	return showContextMsg{content: systemPrefix.String() + msg}
 }
 
 // NewCommandRegistry creates a new command registry
@@ -463,7 +463,7 @@ func handleAPIKeyInput(model *TUIModel, provider, apiKey string) tea.Cmd {
 	if err := UpdateUserLLMAuth(provider, apiKey, ""); err != nil {
 		slog.Warn("Failed to save API key", "provider", provider, "error", err)
 		return func() tea.Msg {
-			return showContextMsg{content: fmt.Sprintf("%sFailed to save API key for %s: %v", systemPrefix, providerDisplayName(provider), err)}
+			return showContextMsg{content: fmt.Sprintf("%sFailed to save API key for %s: %v", systemPrefix.String(), providerDisplayName(provider), err)}
 		}
 	}
 
@@ -539,13 +539,13 @@ func verifyInitWithRetry(model *TUIModel, containerRunner runners.Runner, retryC
 		report := func(message string) {
 			results = append(results, message)
 			if program != nil {
-				program.Send(showContextMsg{content: treeMidPrefix + message})
+				program.Send(showContextMsg{content: treeMidPrefix.String() + message})
 			}
 		}
 
 		// Send initial message
 		if program != nil {
-			msg := "\n" + systemPrefix + "Testing infrastructure"
+			msg := "\n" + systemPrefix.String() + "Testing infrastructure"
 			if retryCount > 0 {
 				msg += fmt.Sprintf(" (attempt %d/%d)", retryCount+1, maxRetries+1)
 			}
@@ -635,15 +635,15 @@ func verifyInitWithRetry(model *TUIModel, containerRunner runners.Runner, retryC
 
 			if err != nil || result.ExitCode != "0" {
 				slog.Warn("Failed to stage file", "file", file, "error", err, "exitCode", result.ExitCode)
-				report(fmt.Sprintf("⚠️  Failed to stage %s", file))
+				report(fmt.Sprintf("%sFailed to stage %s", glyphWarn, file))
 			} else {
 				slog.Debug("Staged file successfully", "file", file)
 			}
 		}
 
 		if program != nil {
-			msg := NewChatMsgBuilder(systemPrefix)
-			msg.WriteString(checkPrefix).WriteLn(" Verified!")
+			msg := NewChatMsgBuilder(systemPrefix.String())
+			msg.WriteString(checkPrefix.String()).WriteLn(" Verified!")
 			msg.WriteLn(strings.Join(filesToStage, ", ") + " staged")
 			msg.WriteLn("Start fresh with `:new` and review project's recipes with `:!just -l`")
 
@@ -656,10 +656,10 @@ func verifyInitWithRetry(model *TUIModel, containerRunner runners.Runner, retryC
 // checkFileExists checks if a file exists and reports the result
 func checkFileExists(filename, successMsg string, report func(string)) bool {
 	if _, err := os.Stat(filename); os.IsNotExist(err) {
-		report(fmt.Sprintf("❌ %s was not created", filename))
+		report(fmt.Sprintf("%s %s was not created", glyphError, filename))
 		return false
 	}
-	report(checkPrefix + " " + successMsg)
+	report(checkPrefix.String() + " " + successMsg)
 	return true
 }
 
@@ -672,14 +672,14 @@ func runBuildSandbox(ctx context.Context, projectRoot string, report func(string
 	}, projectRoot)
 
 	if err != nil || result.ExitCode != "0" {
-		report(fmt.Sprintf("❌ just build-sandbox failed (exit code: %s)", result.ExitCode))
+		report(fmt.Sprintf("%s just build-sandbox failed (exit code: %s)", glyphError, result.ExitCode))
 		if result.Output != "" {
 			*results = append(*results, fmt.Sprintf("   Output: %s", strings.TrimSpace(result.Output)))
 		}
 		return false
 	}
 
-	report(checkPrefix + " just build-sandbox completed successfully")
+	report(checkPrefix.String() + " just build-sandbox completed successfully")
 	return true
 }
 
@@ -688,7 +688,7 @@ func runSmokeTest(ctx context.Context, containerRunner runners.Runner, report fu
 	slog.Debug("runSmokeTest called", "containerRunner", containerRunner)
 	if containerRunner == nil {
 		slog.Error("containerRunner is nil in runSmokeTest")
-		report("❌ Container runner is not available")
+		report(glyphError.String() + " Container runner is not available")
 		return false
 	}
 
@@ -701,11 +701,11 @@ func runSmokeTest(ctx context.Context, containerRunner runners.Runner, report fu
 	slog.Debug("Smoke test result", "output", result.Output, "exitCode", result.ExitCode, "error", err)
 	isLinux := strings.Contains(result.Output, "Linux")
 	if err != nil || result.ExitCode != "0" || !isLinux {
-		report(fmt.Sprintf("❌ Sandbox smoke test failed (exit code: %s)", result.ExitCode))
+		report(fmt.Sprintf("%s Sandbox smoke test failed (exit code: %s)", glyphError, result.ExitCode))
 		return false
 	}
 
-	report(checkPrefix + " Sandbox smoke test passed")
+	report(checkPrefix.String() + " Sandbox smoke test passed")
 	return true
 }
 
@@ -718,14 +718,14 @@ func runHostTests(ctx context.Context, projectRoot string, report func(string), 
 	}, projectRoot)
 
 	if err != nil || result.ExitCode != "0" {
-		report(fmt.Sprintf("❌ just test on host failed (exit code: %s)", result.ExitCode))
+		report(fmt.Sprintf("%s just test on host failed (exit code: %s)", glyphError, result.ExitCode))
 		if result.Output != "" {
 			*results = append(*results, fmt.Sprintf("   Output: %s", strings.TrimSpace(result.Output)))
 		}
 		return false
 	}
 
-	report(checkPrefix + " just test on host passed")
+	report(checkPrefix.String() + " just test on host passed")
 	return true
 }
 
@@ -738,14 +738,14 @@ func runContainerTests(ctx context.Context, containerRunner runners.Runner, repo
 	})
 
 	if err != nil || result.ExitCode != "0" {
-		report(fmt.Sprintf("❌ just test in container failed (exit code: %s)", result.ExitCode))
+		report(fmt.Sprintf("%s just test in container failed (exit code: %s)", glyphError, result.ExitCode))
 		if result.Output != "" {
 			*results = append(*results, fmt.Sprintf("   Output: %s", strings.TrimSpace(result.Output)))
 		}
 		return false
 	}
 
-	report(checkPrefix + " just test in container passed")
+	report(checkPrefix.String() + " just test in container passed")
 	return true
 }
 
@@ -756,8 +756,8 @@ func handleVerificationFailure(model *TUIModel, containerRunner runners.Runner, 
 	// Check if we've exceeded the maximum retry count
 	if retryCount >= maxRetries {
 		slog.Debug("Max retries exceeded, giving up", "retryCount", retryCount, "maxRetries", maxRetries)
-		msg := NewChatMsgBuilder(systemPrefix)
-		msg.WriteLnf("❌ Initialization failed after %d attempts.", maxRetries+1)
+		msg := NewChatMsgBuilder(systemPrefix.String())
+		msg.WriteLnf(glyphError.String()+" Initialization failed after %d attempts.", maxRetries+1)
 		msg.WriteLn("The following issues could not be resolved:")
 		for _, result := range results {
 			msg.WriteLn(result)
@@ -871,7 +871,7 @@ func handleUpdateConfirm(model *TUIModel) tea.Cmd {
 	return func() tea.Msg {
 		// Show updating message
 		if program != nil {
-			msg := NewChatMsgBuilder(systemPrefix)
+			msg := NewChatMsgBuilder(systemPrefix.String())
 			msg.WriteLn("Downloading and installing update...")
 			msg.WriteLn("This may take a moment.")
 			program.Send(showContextMsg{content: msg.String()})
@@ -996,7 +996,7 @@ func handleContinueCommand(model *TUIModel, args []string) tea.Cmd {
 		if model.court.ResumeRitual(tab.Target) {
 			model.tabs.SetTabChatMode(tab.Target, false)
 			chat := model.tabs.ChatByTab(tab.Target)
-			chat.AddMessage(fmt.Sprintf("%s▶ Ritual resuming...", systemPrefix))
+			chat.AddMessage(fmt.Sprintf("%s%s Ritual resuming...", systemPrefix.String(), glyphSelection))
 		} else {
 			model.commandLine.AddToast("No paused ritual found on this tab", "warning", 3*time.Second)
 		}
@@ -1050,7 +1050,7 @@ func handleAbortCommand(model *TUIModel, args []string) tea.Cmd {
 	}
 	model.stopStreamingTab(tab.Target)
 	chat := model.tabs.ChatByTab(tab.Target)
-	chat.AddMessage(fmt.Sprintf("%s✋ Ritual aborted by ruler", systemPrefix))
+	chat.AddMessage(fmt.Sprintf("%s%s Ritual aborted by ruler", systemPrefix.String(), glyphWave))
 	return nil
 }
 
@@ -1510,7 +1510,7 @@ func cancelEdictCmd(model *TUIModel, edictID uint) tea.Cmd {
 			if err := model.court.CancelEdict(edictID); err != nil {
 				return showSystemMsg(fmt.Sprintf("Failed to cancel edict %d: %v", edictID, err))
 			}
-			return showContextMsg{content: systemPrefix + fmt.Sprintf("Edict %d cancelled", edictID)}
+			return showContextMsg{content: systemPrefix.String() + fmt.Sprintf("Edict %d cancelled", edictID)}
 		},
 		reloadEdictsListCmd(model),
 	)

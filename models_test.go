@@ -476,38 +476,85 @@ func TestModelsWindowRenderList(t *testing.T) {
 
 	render = window.RenderList(0, 0, window.GetVisibleSlots())
 	lines := strings.Split(render, "\n")
-	assert.True(t, strings.HasPrefix(lines[1], "▶ 🅰️  ✓ Claude 3.5 Sonnet"))
-	assert.True(t, strings.HasPrefix(lines[2], "  🅰️  Claude 3.5 Haiku"))
+	assert.True(t, strings.HasPrefix(lines[1], glyphSelection.fancy+" "+getProviderIcon("anthropic")+" "+glyphCheck.fancy+" Claude 3.5 Sonnet"))
+	assert.True(t, strings.HasPrefix(lines[2], "  "+getProviderIcon("anthropic")+" Claude 3.5 Haiku"))
 	assert.Equal(t, "", lines[3]) // Blank line between provider groups
-	assert.True(t, strings.HasPrefix(lines[4], "  🤖 GPT-4o"))
-	assert.True(t, strings.HasPrefix(lines[5], "  🤖 GPT-4o Mini"))
+	assert.True(t, strings.HasPrefix(lines[4], "  "+getProviderIcon("openai")+" GPT-4o"))
+	assert.True(t, strings.HasPrefix(lines[5], "  "+getProviderIcon("openai")+" GPT-4o Mini"))
 	assert.Equal(t, "", lines[6]) // Blank line between provider groups
-	assert.True(t, strings.HasPrefix(lines[7], "  🔷 Gemini 2.5 Pro"))
+	assert.True(t, strings.HasPrefix(lines[7], "  "+getProviderIcon("googleai")+" Gemini 2.5 Pro"))
 	assert.Equal(t, "", lines[8]) // Blank line between provider groups
-	assert.True(t, strings.HasPrefix(lines[9], "  🔀 anthropic/claude-3.5-sonnet"))
+	assert.True(t, strings.HasPrefix(lines[9], "  "+getProviderIcon("openrouter")+" anthropic/claude-3.5-sonnet"))
 
 	// Test Selection
 	render = window.RenderList(2, 0, window.GetVisibleSlots())
 	lines = strings.Split(render, "\n")
-	assert.True(t, strings.HasPrefix(lines[4], "▶ 🤖 GPT-4o"))
+	assert.True(t, strings.HasPrefix(lines[4], glyphSelection.fancy+" "+getProviderIcon("openai")+" GPT-4o"))
 }
 
 func TestGetProviderIcon(t *testing.T) {
-	assert.Equal(t, "🅰️ ", getProviderIcon("anthropic"))
-	assert.Equal(t, "🤖", getProviderIcon("openai"))
-	assert.Equal(t, "🔷", getProviderIcon("googleai"))
-	assert.Equal(t, "🦙", getProviderIcon("ollama"))
-	assert.Equal(t, "🔀", getProviderIcon("openrouter"))
+	defer SetFancy(true)
+
+	// Fancy column is unchanged from today's look.
+	SetFancy(true)
+	fancy := map[string]string{
+		"anthropic":  "🅰️ ",
+		"openai":     "🤖",
+		"googleai":   "🔷",
+		"openrouter": "🔀",
+		"ollama":     "🦙",
+		"bedrock":    "☁️ ",
+		"vertex":     "🗻",
+		"azure":      "🅱️ ",
+		"cohere":     "🔗",
+		"mistral":    "🌬️",
+		"groq":       "⚡",
+		"perplexity": "🔍",
+		"xai":        "✖️ ",
+		"deepinfra":  "🏗️ ",
+		"fireworks":  "🎆",
+		"together":   "🤝",
+	}
+	require.Equal(t, len(providerMeta), len(fancy), "the fancy table must cover every provider")
+	for provider, want := range fancy {
+		assert.Equal(t, want, getProviderIcon(provider), "fancy icon for %s", provider)
+	}
 	assert.Equal(t, "  ", getProviderIcon("unknown"))
+
+	// Every provider has a plain column, and it is ASCII-only.
+	SetFancy(false)
+	for provider := range providerMeta {
+		icon := getProviderIcon(provider)
+		assert.NotEmpty(t, icon, "provider %s must have a plain icon", provider)
+		for _, r := range icon {
+			assert.True(t, r < 128, "provider %s plain icon %q must be ASCII", provider, icon)
+		}
+	}
+	assert.Equal(t, "  ", getProviderIcon("unknown"), "unknown provider keeps the blank default in plain mode")
 }
 
 func TestGetStatusIcon(t *testing.T) {
-	assert.Equal(t, "✓", getStatusIcon("active"))
+	defer SetFancy(true)
+	SetFancy(true)
+
+	assert.Equal(t, glyphCheck.fancy, getStatusIcon("active"))
 	assert.Equal(t, "", getStatusIcon("ready"))
-	assert.Equal(t, "⚠", getStatusIcon("error"))
-	assert.Equal(t, "⚠", getStatusIcon("diagnostic"))
-	assert.Equal(t, "✏️", getStatusIcon("manual_entry"))
+	assert.Equal(t, glyphWarning.fancy, getStatusIcon("error"))
+	assert.Equal(t, glyphWarning.fancy, getStatusIcon("diagnostic"))
+	assert.Equal(t, glyphManualEntry.fancy, getStatusIcon("manual_entry"))
 	assert.Equal(t, "", getStatusIcon("unknown"))
+
+	// The plain column is the table's, and it is ASCII only.
+	SetFancy(false)
+	assert.Equal(t, glyphCheck.plain, getStatusIcon("active"))
+	assert.Equal(t, glyphWarning.plain, getStatusIcon("error"))
+	assert.Equal(t, glyphManualEntry.plain, getStatusIcon("manual_entry"))
+	for _, status := range []string{"active", "error", "diagnostic", "manual_entry"} {
+		icon := getStatusIcon(status)
+		for _, r := range icon {
+			assert.True(t, r < 128, "plain status icon %q for %s must be ASCII", icon, status)
+		}
+	}
 }
 
 func TestModelsWindowRenderList_ScrollingAndGrouping(t *testing.T) {
@@ -529,7 +576,7 @@ func TestModelsWindowRenderList_ScrollingAndGrouping(t *testing.T) {
 	assert.Contains(t, lines[0], "Select a model")
 	assert.Contains(t, lines[1], "  🅰️  Claude Haiku")
 	assert.Equal(t, "", lines[2])
-	assert.Contains(t, lines[3], "▶ 🤖 GPT-4")
+	assert.Contains(t, lines[3], glyphSelection.fancy+" "+getProviderIcon("openai")+" GPT-4")
 	assert.Contains(t, lines[4], "  🤖 GPT-3.5")
 }
 
@@ -1736,4 +1783,70 @@ func TestHandleModelsCommand_RefreshArgForcesRefetch(t *testing.T) {
 	// :model refresh forces a live fetch.
 	_, _ = batchModels(t, handleModelsCommand(model, []string{"refresh"}))
 	assert.Greater(t, atomic.LoadInt32(&calls), warm, ":model refresh must bypass the cache")
+}
+
+// TestModelsWindowPlainModeASCII verifies the model picker renders ASCII only
+// with ui.fancy off: the scanning line, the selection marker, the status
+// mark and the provider icons, and that fancy mode still shows today's glyphs.
+func TestModelsWindowPlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+
+	window := NewModelsWindow()
+	window.SetSize(80, 10)
+
+	SetFancy(false)
+	window.SetLoading(true)
+	plainLoading := stripANSI(window.RenderList(0, 0, window.GetVisibleSlots()))
+	require.Contains(t, plainLoading, glyphHourglass.plain+" Scanning available models")
+	assertPlainScreenASCII(t, plainLoading)
+
+	window.SetLoading(false)
+	window.SetModels([]Model{
+		{ID: "claude-3-5-sonnet-latest", DisplayName: "Claude 3.5 Sonnet", Provider: "anthropic", Status: "active"},
+		{ID: "gpt-4o", DisplayName: "GPT-4o", Provider: "openai", Status: "error"},
+		{ID: "local-model", DisplayName: "Local Model", Provider: "ollama", Status: "manual_entry"},
+	}, "claude-3-5-sonnet-latest", nil)
+
+	plain := stripANSI(window.RenderList(0, 0, window.GetVisibleSlots()))
+	lines := strings.Split(plain, "\n")
+	assert.True(t, strings.HasPrefix(lines[1], glyphSelection.plain+" "), "selected row uses the plain selection marker: %q", lines[1])
+	assert.Contains(t, lines[1], glyphCheck.plain)
+	assertPlainScreenASCII(t, plain)
+
+	// Fancy restores today's column.
+	SetFancy(true)
+	fancy := stripANSI(window.RenderList(0, 0, window.GetVisibleSlots()))
+	assert.Contains(t, fancy, glyphSelection.fancy)
+	assert.Contains(t, fancy, glyphCheck.fancy)
+}
+
+// TestGateSelectWindowPlainModeASCII pins the :gates summary lane: a gate's
+// summary may be court-composed text (a clarification with no Summary carries
+// q.Text), so the selection window must translate it at the display surface in
+// plain mode while leaving it byte-identical in fancy mode.
+func TestGateSelectWindowPlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+
+	courtText := "📜 Edict 9 intent ready for Ruler approval"
+	gate := GateItem{
+		RequestID:  "11112222-abcd",
+		EdictID:    9,
+		MinisterID: "secretary",
+		Summary:    courtText,
+	}
+
+	// Fancy mode: the summary is printed byte-identical.
+	SetFancy(true)
+	window := NewGateSelectWindow()
+	window.SetSize(80, 10)
+	window.SetItems([]GateItem{gate})
+	fancy := stripANSI(window.RenderList(0, 0, window.GetVisibleSlots()))
+	assert.Contains(t, fancy, "📜", "fancy mode leaves court text unchanged")
+
+	// Plain mode: the summary is translated and the frame is ASCII only.
+	SetFancy(false)
+	plain := stripANSI(window.RenderList(0, 0, window.GetVisibleSlots()))
+	assert.NotContains(t, plain, "📜")
+	assert.Contains(t, plain, glyphScroll.plain+" Edict 9 intent ready for Ruler approval")
+	assertPlainScreenASCII(t, plain)
 }

@@ -130,8 +130,10 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 	aq := make([]AnsweringQuestion, len(msg.Questions))
 	for i, q := range msg.Questions {
 		aq[i] = AnsweringQuestion{
-			Text:    q.Text,
-			Summary: q.Summary,
+			// The court composes the question; the display surface
+			// translates its known Ruler-facing codepoints in plain mode.
+			Text:    TranslateText(q.Text),
+			Summary: TranslateText(q.Summary),
 			Options: append(q.Options, "Chat"),
 		}
 	}
@@ -282,6 +284,9 @@ func NewPromptComponent(width, height int) PromptComponent {
 	ta := textarea.New()
 	ta.Placeholder = PlaceholderDefault
 	ta.ShowLineNumbers = false
+	// The textarea's gutter is a rendered glyph like any other: take it from
+	// the table so plain mode prints ASCII. Set before SetWidth measures it.
+	ta.Prompt = glyphPromptGutter.String()
 
 	// Remove background color from textarea styles
 	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
@@ -360,7 +365,7 @@ func NewPromptComponent(width, height int) PromptComponent {
 		viNormalKeyMap: viNormalKeyMap,
 		viInsertKeyMap: viInsertKeyMap,
 		Style: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(borderFor()).
 			BorderForeground(globalTheme.PromptOnBorder). // Use theme's on border for insert mode
 			Width(width).
 			Height(height),
@@ -483,11 +488,12 @@ func (p *PromptComponent) CalculateDesiredHeight() int {
 
 	visualLines := 0
 	for _, line := range strings.Split(value, "\n") {
-		if len(line) == 0 {
+		w := lipgloss.Width(line)
+		if w == 0 {
 			visualLines++
 		} else {
 			// Calculate how many visual rows this line takes
-			visualLines += (len(line) + textWidth - 1) / textWidth
+			visualLines += (w + textWidth - 1) / textWidth
 		}
 	}
 
@@ -1297,7 +1303,7 @@ func (p *PromptComponent) View() string {
 	// Parked gates are still open requests. Say so on the typable prompt so the
 	// Ruler knows a decision is outstanding and how to get back to it.
 	if n := p.PendingAnsweringCount(); n > 0 {
-		hint := fmt.Sprintf("⏳ %d Ruler request(s) awaiting an answer — ctrl+n to switch, :gates to list", n)
+		hint := fmt.Sprintf("%s %d Ruler request(s) awaiting an answer — ctrl+n to switch, :gates to list", glyphHourglass, n)
 		content = hint + "\n" + content
 	}
 	return p.Style.Render(wordwrap.String(content, p.Width))
@@ -1342,7 +1348,7 @@ func (p PromptComponent) viewAnswering() string {
 	for i, opt := range q.Options {
 		wrappedOpt := wordwrap.String(opt, optionWidth)
 		if i == q.Selected {
-			b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(globalTheme.PromptOnBorder).Render(fmt.Sprintf("  ▶ %s", wrappedOpt)))
+			b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(globalTheme.PromptOnBorder).Render(fmt.Sprintf("  %s %s", glyphSelection, wrappedOpt)))
 		} else {
 			b.WriteString(fmt.Sprintf("    %s", wrappedOpt))
 		}
@@ -1356,9 +1362,9 @@ func (p PromptComponent) viewAnswering() string {
 	// refused, say so in the same line.
 	if a.Consent {
 		b.WriteByte('\n')
-		hint := "⚖ Consent gate: press ctrl+y to confirm — Enter does not answer"
+		hint := fmt.Sprintf("%s Consent gate: press ctrl+y to confirm — Enter does not answer", glyphScale)
 		if a.ConsentHint {
-			hint = "⚖ Enter refused: press ctrl+y to confirm your consent, or esc to cancel"
+			hint = fmt.Sprintf("%s Enter refused: press ctrl+y to confirm your consent, or esc to cancel", glyphScale)
 		}
 		b.WriteString(lipgloss.NewStyle().Bold(true).Render(hint))
 	}

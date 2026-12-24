@@ -172,7 +172,7 @@ func (r *ResumeWindow) RenderList(selectedIndex, scrollOffset, visibleSlots int)
 		OnLoading: func(sb *strings.Builder) {
 			sb.WriteString("Loading sessions...\n")
 			sb.WriteString("\n")
-			sb.WriteString("⏳ Fetching previous sessions...\n")
+			sb.WriteString(glyphHourglass.String() + " Fetching previous sessions...\n")
 		},
 		CustomState: func(sb *strings.Builder) bool {
 			if r.loadingSession {
@@ -194,7 +194,7 @@ func (r *ResumeWindow) RenderList(selectedIndex, scrollOffset, visibleSlots int)
 		RenderItem: func(i int, session *court.Session, isSelected bool, sb *strings.Builder) {
 			prefix := "  "
 			if isSelected {
-				prefix = "▶ "
+				prefix = glyphSelection.String() + " "
 			}
 
 			timeStr := formatRelativeTime(session.LastUpdated)
@@ -507,7 +507,7 @@ func buildResumeChatMessages(allMessages []schemas.ChatMessage) []ChatMessage {
 					if tc.Function.Name != nil {
 						name = *tc.Function.Name
 					}
-					formatted := formatToolCallByName(name, checkPrefix, args, result, toolErr)
+					formatted := formatToolCallByName(name, checkPrefix.String(), args, result, toolErr)
 					out = append(out, ChatMessage{Content: formatted, Type: MessageTypeSystem})
 				}
 			}

@@ -5,9 +5,17 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/charmbracelet/lipgloss"
 )
 
-// Tree prefix constants for visual formatting
+// Tree prefix constants for visual formatting.
+//
+// These are the daemon's output: it composes tool blocks with the fancy
+// column and sends the string over the socket unchanged, deciding nothing.
+// The client's display surface translates the box-drawing prefixes through
+// the glyph table's TranslateText when ui.fancy is off, so a plain-mode
+// client renders ASCII without the daemon needing to know the setting.
 const (
 	TreeFinalPrefix = " ╰ "
 	TreeMidPrefix   = " │ "
@@ -127,49 +135,80 @@ func SanitizeUTF8(s string) string {
 
 // TruncateMiddle truncates a string by keeping the beginning and end portions
 // and replacing the middle with an ellipsis. The maxWidth parameter specifies
-// the maximum total width of the result. The beginning portion takes 1/3 of
-// the available space, and the end portion takes the remaining 2/3.
-// If the message fits within maxWidth, it is returned unchanged.
+// the maximum display width (terminal cells) of the result, so a double-width
+// glyph counts as two cells and can never overflow the requested width. The
+// beginning portion takes 1/3 of the available space, and the end portion
+// takes the remaining 2/3. If the message fits within maxWidth, it is returned
+// unchanged.
 func TruncateMiddle(message string, maxWidth int) string {
 	// Handle edge cases
 	if maxWidth <= 0 {
 		return ""
 	}
 
-	// Count runes for proper Unicode handling
+	// Measure each rune's display width; a wide glyph is two cells.
 	runes := []rune(message)
-	msgLen := len(runes)
+	widths := make([]int, len(runes))
+	totalWidth := 0
+	for i, r := range runes {
+		widths[i] = lipgloss.Width(string(r))
+		totalWidth += widths[i]
+	}
 
 	// If message fits, return as-is
-	if msgLen <= maxWidth {
+	if totalWidth <= maxWidth {
 		return message
 	}
 
-	// Need at least 4 characters for truncation to make sense (1 + ellipsis + 1 + 1)
+	// Need at least 4 cells for truncation to make sense (1 + ellipsis + 1 + 1)
 	if maxWidth < 4 {
-		return string(runes[:maxWidth])
+		return takePrefix(runes, widths, maxWidth)
 	}
 
 	// Calculate portions: beginning gets 1/3, end gets 2/3 (minus ellipsis)
-	ellipsisLen := 1 // Single rune
-	availableWidth := maxWidth - ellipsisLen
+	availableWidth := maxWidth - lipgloss.Width("…")
 
-	beginLen := availableWidth / 3
-	endLen := availableWidth - beginLen
+	beginWidth := availableWidth / 3
+	endWidth := availableWidth - beginWidth
 
-	// Ensure we have at least 1 character on each side
-	if beginLen < 1 {
-		beginLen = 1
-		endLen = availableWidth - 1
+	// Ensure we have at least 1 cell on each side
+	if beginWidth < 1 {
+		beginWidth = 1
+		endWidth = availableWidth - 1
 	}
-	if endLen < 1 {
-		endLen = 1
-		beginLen = availableWidth - 1
+	if endWidth < 1 {
+		endWidth = 1
+		beginWidth = availableWidth - 1
 	}
 
-	// Build truncated string
-	beginning := string(runes[:beginLen])
-	end := string(runes[msgLen-endLen:])
+	beginning := takePrefix(runes, widths, beginWidth)
+	end := takeSuffix(runes, widths, endWidth)
 
 	return beginning + "…" + end
+}
+
+// takePrefix returns the leading runes whose display widths fit within budget.
+func takePrefix(runes []rune, widths []int, budget int) string {
+	width, n := 0, 0
+	for i, w := range widths {
+		if width+w > budget {
+			break
+		}
+		width += w
+		n = i + 1
+	}
+	return string(runes[:n])
+}
+
+// takeSuffix returns the trailing runes whose display widths fit within budget.
+func takeSuffix(runes []rune, widths []int, budget int) string {
+	width, start := 0, len(runes)
+	for i := len(widths) - 1; i >= 0; i-- {
+		if width+widths[i] > budget {
+			break
+		}
+		width += widths[i]
+		start = i
+	}
+	return string(runes[start:])
 }

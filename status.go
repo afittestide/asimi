@@ -135,12 +135,12 @@ func (s *StatusComponent) ClearError() {
 // getStatusIcon returns the appropriate status icon based on connection and error state
 func (s StatusComponent) getStatusIcon() string {
 	if s.HasError {
-		return "❌"
+		return glyphError.String()
 	}
 	if s.Verified {
-		return "✅"
+		return glyphOK.String()
 	}
-	return "❓"
+	return glyphRequest.String()
 }
 
 // shortenProviderModel shortens provider and model names for display
@@ -220,23 +220,29 @@ func shortenProviderModel(provider, model string) string {
 	return fmt.Sprintf("%s-%s", provider, modelShort)
 }
 
+// agentConnectedToken is the non-glyph sentinel that marks a connected agent
+// in the legacy SetAgent string format ("<token> provider (model)"). It is a
+// word, never a glyph, so plain mode's glyph substitution cannot flip the
+// Connected signal.
+const agentConnectedToken = "connected"
+
 // SetAgent sets the current agent (legacy method for compatibility)
 func (s *StatusComponent) SetAgent(agent string) {
-	// Parse the agent string to extract provider and model info
-	if strings.Contains(agent, "✅") {
-		s.Connected = true
-	} else {
-		s.Connected = false
+	// Parse the agent string to extract provider and model info.
+	// Connected is a data signal carried by a non-glyph token, not by a
+	// decorative codepoint that plain mode substitutes.
+	rest := strings.Fields(agent)
+	s.Connected = len(rest) > 0 && rest[0] == agentConnectedToken
+	if s.Connected {
+		rest = rest[1:]
 	}
 
-	// Extract provider and model from agent string
-	// Format is usually "✅ provider (model)" or "🔌 provider (model)"
-	parts := strings.Split(agent, " ")
-	if len(parts) >= 2 {
-		s.Provider = parts[1]
-		if len(parts) >= 3 && strings.HasPrefix(parts[2], "(") && strings.HasSuffix(parts[len(parts)-1], ")") {
-			// Join all parts between parentheses
-			modelParts := strings.Join(parts[2:], " ")
+	// Extract provider and model from the remaining fields
+	// Format is usually "connected provider (model)".
+	if len(rest) >= 1 {
+		s.Provider = rest[0]
+		if len(rest) >= 2 && strings.HasPrefix(rest[1], "(") && strings.HasSuffix(rest[len(rest)-1], ")") {
+			modelParts := strings.Join(rest[1:], " ")
 			s.Model = strings.Trim(modelParts, "()")
 		}
 	}
@@ -323,7 +329,7 @@ func (s StatusComponent) renderLeftSection() string {
 		if timer := s.renderCommandStopwatch(); timer != "" {
 			parts = append(parts, timer)
 		}
-		parts = append(parts, "🪾no-git")
+		parts = append(parts, glyphNoGit.String())
 		return strings.Join(parts, " ")
 	}
 
@@ -335,7 +341,7 @@ func (s StatusComponent) renderLeftSection() string {
 		bs = lipgloss.NewStyle().Foreground(globalTheme.SuccessColor)
 	}
 
-	parts = append(parts, "🌴 "+bs.Render(branch))
+	parts = append(parts, glyphBranch.String()+bs.Render(branch))
 
 	// Add diff stats if available
 	if s.repoInfo != nil {
@@ -373,12 +379,12 @@ func (s StatusComponent) renderCommandStopwatch() string {
 	if !s.commandRunning || s.commandStartTime.IsZero() {
 		return ""
 	}
-	return "⏱ " + formatElapsed(time.Since(s.commandStartTime))
+	return glyphStopwatch.String() + formatElapsed(time.Since(s.commandStartTime))
 }
 
 // renderShellRunnerIndicator renders the shell runner status indicator
 func (s StatusComponent) renderShellRunnerIndicator() string {
-	ret := "🏖️ "
+	ret := glyphSandbox.String()
 	warnStyle := lipgloss.NewStyle().Foreground(globalTheme.Warning)
 
 	if s.ContainerID != "" {
@@ -387,23 +393,23 @@ func (s StatusComponent) renderShellRunnerIndicator() string {
 		if id == "" {
 			ret += "TBD"
 		} else {
-			ret += "📦 " + id[:4]
+			ret += glyphContainer.String() + id[:4]
 		}
 		return ret
 	}
 
-	return ret + warnStyle.Render("⚠ host")
+	return ret + warnStyle.Render(glyphHostWarn.String())
 }
 
 // renderMiddleSection renders the middle section with token usage and session age
 func (s StatusComponent) renderMiddleSection() string {
 	statusStyle := lipgloss.NewStyle().Foreground(globalTheme.TextColor)
 
-	statusStr := fmt.Sprintf("🪣 %.0f%%", s.ContextPercent)
+	statusStr := fmt.Sprintf("%s %.0f%%", glyphBucket, s.ContextPercent)
 	if s.waitingForResponse && !s.waitingSince.IsZero() {
 		waitSeconds := int(time.Since(s.waitingSince).Seconds())
 		if waitSeconds >= 3 {
-			statusStr += fmt.Sprintf("  ⏳ %ds", waitSeconds)
+			statusStr += fmt.Sprintf("  %s %ds", glyphHourglass, waitSeconds)
 		}
 	}
 

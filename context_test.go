@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestCalculateBarSegments(t *testing.T) {
@@ -37,7 +39,10 @@ func TestRenderContextBar(t *testing.T) {
 	}
 
 	bar := renderContextBar(info)
-	expected := "⛁ ⛁ ⛁ ⛁ ⛁ ⛀ ⛶ ⛶ ⛶ ⛝"
+	expected := glyphContextFull.fancy + " " + glyphContextFull.fancy + " " + glyphContextFull.fancy + " " +
+		glyphContextFull.fancy + " " + glyphContextFull.fancy + " " + glyphContextPartial.fancy + " " +
+		glyphContextFree.fancy + " " + glyphContextFree.fancy + " " + glyphContextFree.fancy + " " +
+		glyphContextBuffer.fancy
 	if bar != expected {
 		t.Fatalf("expected bar %q got %q", expected, bar)
 	}
@@ -117,4 +122,37 @@ func TestHandleContextCommand(t *testing.T) {
 			t.Fatalf("unexpected content: %s", contextMsg.content)
 		}
 	})
+}
+
+// TestContextPlainModeASCII verifies that with ui.fancy off the context bar
+// and the context info block render ASCII only (the ↓ and · are out of scope
+// per the ruling and stay).
+func TestContextPlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+	SetFancy(false)
+
+	info := ContextInfo{
+		Model:              "claude-3-5-sonnet-latest",
+		TotalTokens:        200_000,
+		UsedTokens:         40_000,
+		SystemPromptTokens: 2_000,
+		FreeTokens:         95_000,
+		AutocompactBuffer:  45_000,
+	}
+	out := stripANSI(renderContextInfo(info))
+	for _, r := range strings.NewReplacer("↓", "", "·", "").Replace(out) {
+		if r >= 128 {
+			t.Errorf("plain-mode context info contains non-ASCII rune %q (U+%04X)\n%s", r, r, out)
+		}
+	}
+	bar := renderContextBar(info)
+	require.Equal(t, contextBarWidth, strings.Count(bar, " ")+1, "bar keeps its segment count in plain mode")
+	for _, r := range bar {
+		if r >= 128 {
+			t.Errorf("plain-mode context bar contains non-ASCII rune %q (U+%04X)", r, r)
+		}
+	}
+
+	SetFancy(true)
+	require.Contains(t, renderContextBar(info), glyphContextFull.fancy)
 }

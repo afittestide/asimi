@@ -31,7 +31,7 @@ func NewCompletionDialog() CompletionDialog {
 		MaxHeight: 10, // Maximum height when there are many options
 		Offset:    0,
 		Style: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(borderFor()).
 			BorderForeground(globalTheme.SuccessColor).
 			Background(globalTheme.ModalBackground).
 			Foreground(globalTheme.ToastTextColor),

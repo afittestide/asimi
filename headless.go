@@ -74,6 +74,9 @@ func runHeadlessModeImpl() int {
 	}
 	defer app.Stop(context.Background())
 
+	// Fix the glyph column before any output, so headless obeys ui.fancy.
+	SetFancy(cfg == nil || cfg.UI.Fancy)
+
 	// Initialize the LLM client (same as TUI's Init → SetContext)
 	if err := c.SetContext(ctx, headlessContextParams(&repoInfo)); err != nil {
 		fmt.Fprintf(os.Stderr, "asimi: LLM init failed: %v\n", err)
@@ -482,8 +485,9 @@ func (s *headlessSink) handle(msg any) {
 
 	case court.RulerRevisionMsg:
 		// The Ruler's revision is a decision, not a failure: print the notice
-		// without any ✗ marker.
-		fmt.Fprintf(s.out(), "  %s %s\n", court.RulerRevisionPrefix, m.Message)
+		// without any ✗ marker. The court composes the notice; the display
+		// surface translates it so the daemon decides nothing.
+		fmt.Fprintf(s.out(), "  %s %s\n", glyphRevision, TranslateText(m.Message))
 
 	case court.MinisterInvokingMsg:
 		fmt.Printf("\n[%s] ", m.MinisterID)
@@ -647,10 +651,10 @@ func (s *headlessSink) handleRitualStep(msg court.RitualStepMsg) {
 		fmt.Fprintln(s.out(), msg.Message)
 	case "completed":
 		if msg.Message != "" {
-			fmt.Fprintf(s.out(), "  ✓ %s\n", msg.Message)
+			fmt.Fprintf(s.out(), "  %s %s\n", glyphCheck.String(), msg.Message)
 		}
 	case "failed":
-		text := fmt.Sprintf("  ✗ Failed: %s", msg.StepName)
+		text := fmt.Sprintf("  %s Failed: %s", glyphCross.String(), msg.StepName)
 		if msg.Message != "" {
 			text += " - " + msg.Message
 		}
@@ -953,11 +957,11 @@ func isEdictSuggestion(msg court.ZhengmingPendingMsg) bool {
 // stdout before the handsoff auto-answer approves it.
 func (s *headlessSink) printSuggestedEdict(msg court.ZhengmingPendingMsg) {
 	q := msg.Questions[0]
-	fmt.Fprintf(s.stdout, "\n📜 Suggested New Edict\n")
+	fmt.Fprintf(s.stdout, "\n%s Suggested New Edict\n", glyphScroll)
 	if q.Summary != "" {
-		fmt.Fprintf(s.stdout, "%s\n", q.Summary)
+		fmt.Fprintf(s.stdout, "%s\n", TranslateText(q.Summary))
 	}
-	fmt.Fprintf(s.stdout, "%s\n", q.Text)
+	fmt.Fprintf(s.stdout, "%s\n", TranslateText(q.Text))
 	fmt.Fprintf(s.stdout, "[handsoff] Approving...\n")
 }
 
@@ -1012,7 +1016,7 @@ func (s *headlessSink) autoAnswerZhengming(msg court.ZhengmingPendingMsg) {
 		if label == "" {
 			label = q.Text
 		}
-		fmt.Fprintf(s.stdout, "\n[headless] Auto-answering %q with %q\n", label, q.Options[0])
+		fmt.Fprintf(s.stdout, "\n[headless] Auto-answering %q with %q\n", TranslateText(label), q.Options[0])
 	}
 	slog.Info("headless: auto-answering zhengming",
 		"request_id", msg.RequestID, "kind", string(msg.Kind), "answer", answer)
@@ -1051,7 +1055,7 @@ func (s *headlessSink) promptQuestion(q storage.ZhengmingQuestion) string {
 	if q.Summary != "" {
 		label = q.Summary
 	}
-	fmt.Fprintf(s.stdout, "\n%s\n", label)
+	fmt.Fprintf(s.stdout, "\n%s\n", TranslateText(label))
 	for {
 		for j, opt := range q.Options {
 			if j > 0 {

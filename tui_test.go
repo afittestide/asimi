@@ -56,6 +56,7 @@ func mockConfig() *Config {
 		},
 		UI: UIConfig{
 			MarkdownEnabled:   true,
+			Fancy:             true, // the default; a config omits it only in tests
 			CtrlCDebounceTime: 150 * time.Millisecond,
 			CtrlCWindowTime:   2000 * time.Millisecond,
 			// Fast stopwatch tick: the shell-command tests drain a
@@ -172,8 +173,14 @@ func TestTUIModelWindowSizeMsg(t *testing.T) {
 
 // newTestModel creates a new TUIModel for testing purposes.
 func newTestModel(t *testing.T) *TUIModel {
+	return newTestModelWithConfig(t, mockConfig())
+}
+
+// newTestModelWithConfig is newTestModel with an explicit config, so tests can
+// fix ui.fancy (and other settings) through the real startup path.
+func newTestModelWithConfig(t *testing.T, cfg *Config) *TUIModel {
 	ri := &repo.RepoInfo{}
-	model := NewTUIModel(mockConfig(), ri, nil, nil, nil, nil, nil, nil)
+	model := NewTUIModel(cfg, ri, nil, nil, nil, nil, nil, nil)
 	// Disable persistent history to keep tests hermetic.
 	model.persistentPromptHistory = nil
 	model.initHistory()
@@ -1482,19 +1489,19 @@ func TestStatusComponent_WaitingIndicatorView(t *testing.T) {
 
 	// View without waiting
 	middleSection := status.renderMiddleSection()
-	require.NotContains(t, middleSection, "⏳")
+	require.NotContains(t, middleSection, glyphHourglass.fancy)
 
 	// Start waiting (less than 3 seconds ago)
 	status.StartWaiting()
 	status.waitingSince = time.Now().Add(-2 * time.Second)
 	middleSection = status.renderMiddleSection()
-	require.NotContains(t, middleSection, "⏳", "Should not show indicator before 3 seconds")
+	require.NotContains(t, middleSection, glyphHourglass.fancy, "Should not show indicator before 3 seconds")
 
 	// Waiting for more than 3 seconds - check middle section directly
 	status.StartWaiting()
 	status.waitingSince = time.Now().Add(-5 * time.Second)
 	middleSection = status.renderMiddleSection()
-	require.Contains(t, middleSection, "⏳", "Middle section should contain waiting indicator")
+	require.Contains(t, middleSection, glyphHourglass.fancy, "Middle section should contain waiting indicator")
 	require.Contains(t, middleSection, "5s", "Middle section should show elapsed time")
 }
 
@@ -2305,7 +2312,7 @@ func TestRitualStepMsg_CompletedWithMessage(t *testing.T) {
 	// The completed step with a Message should add a new message with checkmark and message
 	chancellorChat := updatedModel.tabs.ChatByTab("secretary")
 	lastMsg := chancellorChat.Messages[len(chancellorChat.Messages)-1]
-	assert.Contains(t, lastMsg.Content, "✓")
+	assert.Contains(t, lastMsg.Content, glyphCheck.fancy)
 	assert.Contains(t, lastMsg.Content, "三界 summary")
 }
 
@@ -3375,7 +3382,7 @@ func TestInitRitualWithLLM_E2E(t *testing.T) {
 
 	// 5. Wait for LLM to connect (status bar shows ❓ when connected but unverified)
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
-		return strings.Contains(string(bts), "❓")
+		return strings.Contains(string(bts), glyphRequest.fancy)
 	}, teatest.WithCheckInterval(200*time.Millisecond), teatest.WithDuration(15*time.Second))
 
 	// 6. Type :init and press Enter
@@ -5925,7 +5932,7 @@ func TestGatesCountNeverCountsTheEdictMenu(t *testing.T) {
 	require.Equal(t, "gate-1", prompt.ActiveAnsweringRequest())
 	renderTitle := func() string {
 		for _, line := range strings.Split(stripANSI(prompt.View()), "\n") {
-			line = strings.Trim(line, "│ ")
+			line = strings.Trim(line, borderFor().Left+" ")
 			if strings.Contains(line, "Edict") || strings.Contains(line, "Zhengming") {
 				return line
 			}
@@ -5985,7 +5992,7 @@ func TestEventSealGranted_RulerShowsToast(t *testing.T) {
 	toast := updated.commandLine.toasts[0]
 	assert.Equal(t, "success", toast.Type)
 	assert.Contains(t, toast.Message, "Edict 7 sealed")
-	assert.Contains(t, toast.Message, sealPrefix)
+	assert.Contains(t, toast.Message, sealPrefix.fancy)
 
 	// Chat should NOT contain the seal message
 	chat := updated.tabs.ChatByTab("secretary")
@@ -6142,7 +6149,7 @@ func TestEventRitualCompleted_ShowsToast(t *testing.T) {
 	assert.Equal(t, "success", toast.Type)
 	assert.Contains(t, toast.Message, "swift-strike")
 	assert.Contains(t, toast.Message, "1.234s")
-	assert.Contains(t, toast.Message, "✅")
+	assert.Contains(t, toast.Message, glyphOK.fancy)
 
 	// Chat should NOT contain the ritual completed message (it's a toast-only event)
 	chat := updated.tabs.ChatByTab("secretary")
@@ -7523,9 +7530,9 @@ func TestRulerRevision_RendersAsADecision(t *testing.T) {
 	}
 	assert.Equal(t, 1, strings.Count(rendered, "Ruler revised the intent"),
 		"the revision must be rendered exactly once, not once per event")
-	assert.Contains(t, rendered, "✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor")
+	assert.Contains(t, rendered, glyphRevision.fancy+" Ruler revised the intent — saved (21,386 bytes), back with the Chancellor")
 	assert.NotContains(t, rendered, "Failed:", "a Ruler revision must render no failure line")
-	assert.NotContains(t, rendered, "⁉️", "a Ruler revision must render no failed tool call")
+	assert.NotContains(t, rendered, glyphToolError.fancy, "a Ruler revision must render no failed tool call")
 
 	// Both steps of the pass that follows are labelled a revision pass.
 	for _, step := range []court.RitualStepMsg{
@@ -7542,9 +7549,9 @@ func TestRulerRevision_RendersAsADecision(t *testing.T) {
 	for _, m := range chat.Messages {
 		rendered += m.Content + "\n"
 	}
-	assert.Contains(t, rendered, "✎ revision pass: step: 1/2: drafting",
+	assert.Contains(t, rendered, glyphRevision.fancy+" revision pass: step: 1/2: drafting",
 		"the Secretary's drafting step must be labelled a revision pass")
-	assert.Contains(t, rendered, "✎ revision pass: step: 2/2: reviewing",
+	assert.Contains(t, rendered, glyphRevision.fancy+" revision pass: step: 2/2: reviewing",
 		"the Chancellor's reviewing step must keep the label in the same pass")
 	for _, line := range strings.Split(rendered, "\n") {
 		if strings.Contains(line, "step: 1/2: drafting") || strings.Contains(line, "step: 2/2: reviewing") {
@@ -9014,7 +9021,7 @@ func TestToolCallScheduledMsg_DebouncedRenderScheduling(t *testing.T) {
 	assert.True(t, updated.renderTickPending, "renderTickPending should be true")
 
 	// Verify the message is in the chat but viewport is stale until flush
-	assert.Equal(t, "📋 read_file: test.go", chat.Messages[0].Content)
+	assert.Equal(t, glyphToolScheduled.fancy+"read_file: test.go", chat.Messages[0].Content)
 
 	// The tick command should produce a chatRenderTickMsg
 	if cmd != nil {
@@ -10351,7 +10358,7 @@ func TestEventLingStartedAndFailed_OneLineBanners(t *testing.T) {
 	m = newModel.(TUIModel)
 	chat = m.tabs.ChatByTab("e1122")
 	chat.FlushDirty()
-	assert.Contains(t, chat.Viewport.View(), "[L2] ❌ minister not found")
+	assert.Contains(t, chat.Viewport.View(), "[L2] "+glyphError.fancy+" minister not found")
 
 	// StreamErrorMsg followed by EventLingFailed for the same ling suppresses the duplicate banner.
 	newModel, _ = m.Update(court.StreamErrorMsg{
@@ -10399,7 +10406,7 @@ func TestEventLingStartedAndFailed_OneLineBanners(t *testing.T) {
 	m = newModel.(TUIModel)
 	chat = m.tabs.ChatByTab("e1122")
 	chat.FlushDirty()
-	assert.Contains(t, chat.Viewport.View(), "[L3] ❌ git commit failed")
+	assert.Contains(t, chat.Viewport.View(), "[L3] "+glyphError.fancy+" git commit failed")
 
 	// EventLingFailed with empty ling_id (e.g. worktree_ensure_failed) must not create an empty ritual tab.
 	newModel, _ = m.Update(court.EventNotificationMsg{
@@ -11114,10 +11121,10 @@ func TestTrustDialog_ViewHidesPromptCentersAndFitsHeight(t *testing.T) {
 				// inside the main viewport (between tab bar and status/command line).
 				firstBoxLine, lastBoxLine := -1, -1
 				for i, line := range lines {
-					if strings.Contains(line, "╭") && firstBoxLine == -1 {
+					if strings.Contains(line, borderFor().TopLeft) && firstBoxLine == -1 {
 						firstBoxLine = i
 					}
-					if strings.Contains(line, "╰") {
+					if strings.Contains(line, borderFor().BottomLeft) {
 						lastBoxLine = i
 					}
 				}

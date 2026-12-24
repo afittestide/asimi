@@ -164,7 +164,7 @@ func renderWelcomeHeader(width int, updateAvail, configCreated bool) string {
 			Align(lipgloss.Center).
 			Width(width)
 		parts = append(parts,
-			updateStyle.Render("🚀 Update available! Run :update to install the latest version"))
+			updateStyle.Render(glyphRocket.String()+" Update available! Run :update to install the latest version"))
 	}
 	if configCreated {
 		configStyle := lipgloss.NewStyle().
@@ -173,7 +173,7 @@ func renderWelcomeHeader(width int, updateAvail, configCreated bool) string {
 			Align(lipgloss.Center).
 			Width(width)
 		parts = append(parts,
-			configStyle.Render("📝 User's config file created at ~/.config/asimi/asimi.conf"))
+			configStyle.Render(glyphNote.String()+" User's config file created at ~/.config/asimi/asimi.conf"))
 	}
 
 	parts = append(parts, hintStyle.Render("vi-like UI (INSERT/ESC) · :help · :qa to quit"))
