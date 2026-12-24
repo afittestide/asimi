@@ -279,7 +279,7 @@ func (s *SelectWindow[T]) Render(selectedIndex, scrollOffset int, config RenderC
 		} else {
 			sb.WriteString("Loading...\n")
 			sb.WriteString("\n")
-			sb.WriteString("⏳ Please wait...\n")
+			sb.WriteString(glyphHourglass.String() + " Please wait...\n")
 		}
 		return title + "\n" + sb.String()
 	}
@@ -338,7 +338,7 @@ func (s *SelectWindow[T]) Render(selectedIndex, scrollOffset int, config RenderC
 			// Default simple render
 			prefix := "  "
 			if isSelected {
-				prefix = "▶ "
+				prefix = glyphSelection.String() + " "
 			}
 			sb.WriteString(fmt.Sprintf("%s%v\n", prefix, s.Items[i]))
 		}

@@ -137,30 +137,10 @@ type ChatComponent struct {
 	hasShellStream bool
 }
 
-const (
-	userPrefix            = "👑  "
-	approvalPrefix        = "🙋"
-	asimiPrefix           = "🎏  "
-	completeSuccessPrefix = "🐉  "
-	completeFailurePrefix = "🦐  "
-	failureToken          = "[[FAILURE]]"
-	sealPrefix            = "🥂  "
-	systemPrefix          = "🛠️  "
-	checkPrefix           = "✓"
-	treeFinalPrefix       = " ╰ "
-	treeMidPrefix         = " │ "
-
-	// Court court branding
-	courtPrefix    = "🏯  "  // Court in session
-	greetingPrefix = "🏯  "  // Greeting message block
-	edictPrefix    = "📜  "  // Edict received
-	ministerPrefix = "🔱  "  // Minister invoked
-	ritualPrefix   = "⛩️  " // Ritual enacted
-
-	// revisionPassPrefix labels the pass a Ruler revision opened, so a return
-	// to drafting reads as a revision pass rather than the ritual resetting.
-	revisionPassPrefix = "✎ revision pass:"
-)
+// failureToken is the data sentinel marking a failed AI response. It is not a
+// glyph and deliberately stays out of the glyph table; the chat prefixes
+// (userPrefix, checkPrefix, ...) live in glyphs.go with a fancy and plain column.
+const failureToken = "[[FAILURE]]"
 
 // LingLabel assigns (on first sight) and returns the compact per-tab ordinal
 // label for a ling ("L1", "L2", ...). Returns "" when lingID is empty so
@@ -287,12 +267,12 @@ func (b *ChatMsgBuilder) String() string {
 
 	for i := 1; i < len(lines)-1; i++ {
 		result.WriteString("\n")
-		result.WriteString(treeMidPrefix)
+		result.WriteString(treeMidPrefix.String())
 		result.WriteString(lines[i])
 	}
 
 	result.WriteString("\n")
-	result.WriteString(treeFinalPrefix)
+	result.WriteString(treeFinalPrefix.String())
 	result.WriteString(lines[len(lines)-1])
 
 	return result.String()
@@ -312,7 +292,7 @@ func getOrCreateGlamourRenderer() *glamour.TermRenderer {
 	}
 	rendererStart := time.Now()
 	renderer, err := glamour.NewTermRenderer(
-		glamour.WithAutoStyle(),
+		glamourStyle(),
 		glamour.WithWordWrap(0), // 0 disables glamour's word wrapping
 	)
 	slog.Debug("[TIMING] Markdown renderer initialized", "load time", time.Since(rendererStart), "err", err)
@@ -909,14 +889,14 @@ func skipEscapeSequence(s string, i int) int {
 
 func renderShellLines(lines []string) string {
 	if len(lines) == 0 {
-		return treeFinalPrefix + "\n"
+		return treeFinalPrefix.String() + "\n"
 	}
 
 	var builder strings.Builder
 	for i, line := range lines {
-		prefix := treeMidPrefix
+		prefix := treeMidPrefix.String()
 		if i == len(lines)-1 {
-			prefix = treeFinalPrefix
+			prefix = treeFinalPrefix.String()
 		}
 		builder.WriteString(prefix)
 		builder.WriteString(line)
@@ -1285,7 +1265,7 @@ func applyIndent(rendered string, indentLevel int, isLastAtIndent bool) string {
 	if indentLevel <= 0 {
 		return rendered
 	}
-	indent := strings.Repeat(treeMidPrefix, indentLevel)
+	indent := strings.Repeat(treeMidPrefix.String(), indentLevel)
 	lines := strings.Split(rendered, "\n")
 
 	// Filter out empty lines to reduce blank line clutter
@@ -1303,7 +1283,7 @@ func applyIndent(rendered string, indentLevel int, isLastAtIndent bool) string {
 		}
 		if isLastAtIndent && lineIdx == len(lines)-1 {
 			// Replace the last treeMidPrefix with treeFinalPrefix
-			finalIndent := strings.Repeat(treeMidPrefix, indentLevel-1) + treeFinalPrefix
+			finalIndent := strings.Repeat(treeMidPrefix.String(), indentLevel-1) + treeFinalPrefix.String()
 			lines[lineIdx] = finalIndent + line
 		} else {
 			lines[lineIdx] = indent + line
@@ -1317,6 +1297,16 @@ func applyIndent(rendered string, indentLevel int, isLastAtIndent bool) string {
 // owner is the ling attribution of a streamed block or tool call. When empty
 // the rendering is byte-for-byte what it has always been.
 func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType, owner string) string {
+	// The Ruler's own input and captured shell output stay verbatim. Every
+	// other message can carry text the court composed (the Ruler revision
+	// notice, a gate prompt, a tool-call line, a minister report), so translate
+	// the known Ruler-facing codepoints at this display surface: the daemon's
+	// text is unchanged, and in fancy mode TranslateText is the identity.
+	switch msgType {
+	case MessageTypeUser, MessageTypeShell, MessageTypeShellOutput:
+	default:
+		message = TranslateText(message)
+	}
 	switch msgType {
 	case MessageTypeShell:
 		// Shell command input styling
@@ -1334,7 +1324,7 @@ func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType,
 		thinkingStyle := lipgloss.NewStyle().
 			Foreground(globalTheme.ThinkingColor)
 		attrib := c.lingPrefix(owner)
-		builder := NewChatMsgBuilder(attrib + "💭   ")
+		builder := NewChatMsgBuilder(attrib + thinkingPrefix.String())
 		// Word wrap and split into lines (c.Width-1 for gutter, -6 for prefix,
 		// minus the attribution token when this ling's block is tagged)
 		wrapped := wordwrap.String(message, c.Width-7-len(attrib))
@@ -1369,24 +1359,24 @@ func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType,
 			lines[i] = userIndent + lines[i]
 		}
 
-		return messageStyle.Render(fmt.Sprintf("%s %s", userPrefix, strings.Join(lines, "\n")))
+		return messageStyle.Render(fmt.Sprintf("%s %s", userPrefix.String(), strings.Join(lines, "\n")))
 
 	case MessageTypeAI, MessageTypeAISuccess, MessageTypeAIFailure:
 		// Render AI messages with markdown using Type field
 		var prefix string
 		switch msgType {
 		case MessageTypeAISuccess:
-			prefix = lipgloss.NewStyle().Bold(true).Render(completeSuccessPrefix)
+			prefix = lipgloss.NewStyle().Bold(true).Render(completeSuccessPrefix.String())
 		case MessageTypeAIFailure:
-			prefix = lipgloss.NewStyle().Bold(true).Render(completeFailurePrefix)
+			prefix = lipgloss.NewStyle().Bold(true).Render(completeFailurePrefix.String())
 		default: // MessageTypeAI (streaming, not finalized)
-			prefix = lipgloss.NewStyle().Bold(true).Render(asimiPrefix)
+			prefix = lipgloss.NewStyle().Bold(true).Render(asimiPrefix.String())
 		}
 		attrib := c.lingPrefix(owner)
 		return prefix + attrib + c.renderMarkdown(message)
 
 	case MessageTypeGreeting:
-		builder := NewChatMsgBuilder(greetingPrefix + " ")
+		builder := NewChatMsgBuilder(greetingPrefix.String() + " ")
 		// Word wrap and split into lines (c.Width-1 for gutter, -6 for prefix)
 		wrapped := wordwrap.String(message, c.Width-7)
 		lines := strings.Split(wrapped, "\n")
@@ -1404,7 +1394,7 @@ func (c *ChatComponent) renderSystemMessage(message string, msgType MessageType,
 		// cached renderer, so it reflows at the live width on resize —
 		// exactly like MessageTypeAI.
 		attrib := c.lingPrefix(owner)
-		return attrib + checkPrefix + " " + c.renderMarkdown(message)
+		return attrib + checkPrefix.String() + " " + c.renderMarkdown(message)
 	}
 
 	// Other messages (system, tool calls, etc.)
@@ -1481,9 +1471,9 @@ func (c *ChatComponent) formatToolResult(msg runners.ToolCallSuccessMsg) (string
 	var env resultEnvelope
 	if err := json.Unmarshal([]byte(msg.Result), &env); err != nil ||
 		env.Format != markdownTableFormat || len(env.Columns) == 0 {
-		return checkPrefix + " " + msg.Formatted, nil
+		return checkPrefix.String() + " " + msg.Formatted, nil
 	}
-	table := &tableMessage{Env: env, Fallback: checkPrefix + " " + msg.Formatted}
+	table := &tableMessage{Env: env, Fallback: checkPrefix.String() + " " + msg.Formatted}
 	return c.renderTableMessage(table, msg.LingID), table
 }
 
@@ -1511,17 +1501,44 @@ func sanitizeTableMessage(tm *tableMessage) *tableMessage {
 	return &clean
 }
 
+// translateTableMessage returns a copy of tm whose display strings are run
+// through TranslateText, the same display-surface translation
+// renderSystemMessage applies to every other message. A table envelope is
+// tool-controlled: the daemon composes its Fallback with the fancy tree
+// prefixes and its cells can carry court-composed text, so plain mode must
+// translate them here — the stored envelope stays raw.
+func translateTableMessage(tm *tableMessage) *tableMessage {
+	out := *tm
+	out.Fallback = TranslateText(tm.Fallback)
+	out.Env.Title = TranslateText(tm.Env.Title)
+	out.Env.Columns = make([]string, len(tm.Env.Columns))
+	for i, c := range tm.Env.Columns {
+		out.Env.Columns[i] = TranslateText(c)
+	}
+	out.Env.Rows = make([][]string, len(tm.Env.Rows))
+	for i, row := range tm.Env.Rows {
+		out.Env.Rows[i] = make([]string, len(row))
+		for j, cell := range row {
+			out.Env.Rows[i][j] = TranslateText(cell)
+		}
+	}
+	return &out
+}
+
 // renderTableMessage renders a retained table envelope at the live component
 // width, degrading to the tool's plain summary when the component is too narrow
 // to hold a table. Because it reads c.Width here, every render and resize
 // re-lays-out the table from its raw cells.
 func (c *ChatComponent) renderTableMessage(tm *tableMessage, owner string) string {
 	attrib := c.lingPrefix(owner)
+	// The display-surface translation for the table path: neither the rendered
+	// table nor the fallback passes through renderSystemMessage.
+	tm = translateTableMessage(tm)
 	table, ok := c.markdownTable(tm.Env)
 	if !ok {
 		return attrib + tm.Fallback
 	}
-	return attrib + checkPrefix + " " + c.renderMarkdown(table)
+	return attrib + checkPrefix.String() + " " + c.renderMarkdown(table)
 }
 
 // markdownTable builds a GitHub-style markdown table whose columns are
@@ -1809,9 +1826,9 @@ func (c ChatComponent) View() string {
 	for i := range lines {
 		var gutterChar string
 		if i == 0 && hasScrollback {
-			gutterChar = "⇡"
+			gutterChar = glyphGutterUp.String()
 		} else if i == len(lines)-1 && hasMoreBelow {
-			gutterChar = "⇣"
+			gutterChar = glyphGutterDown.String()
 		} else {
 			gutterChar = " "
 		}
@@ -1869,7 +1886,7 @@ func (c *ChatComponent) ClearToolCallMessageIndex() {
 
 // HandleToolCallScheduled handles a scheduled tool call message
 func (c *ChatComponent) HandleToolCallScheduled(msg runners.ToolCallScheduledMsg) {
-	c.AppendToolCallMessage("📋 " + msg.Formatted)
+	c.AppendToolCallMessage(glyphToolScheduled.String() + msg.Formatted)
 	idx := len(c.Messages) - 1
 	c.Messages[idx].Owner = msg.LingID
 	c.Messages[idx].OwnerMinister = msg.MinisterID
@@ -1878,7 +1895,7 @@ func (c *ChatComponent) HandleToolCallScheduled(msg runners.ToolCallScheduledMsg
 
 // HandleToolCallExecuting handles an executing tool call message
 func (c *ChatComponent) HandleToolCallExecuting(msg runners.ToolCallExecutingMsg) {
-	formatted := "⚙️ " + msg.Formatted
+	formatted := glyphToolExecuting.String() + msg.Formatted
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
 		c.Messages[idx].Content = formatted
@@ -1954,9 +1971,9 @@ func (c *ChatComponent) HandleToolCallSuccess(msg runners.ToolCallSuccessMsg) {
 // rendered on the line: a failed call whose error is invisible tells the Ruler
 // nothing about what went wrong.
 func (c *ChatComponent) HandleToolCallError(msg runners.ToolCallErrorMsg) {
-	icon := "⁉️"
+	icon := glyphToolError.String()
 	if strings.Contains(msg.Error, "command denied by user") {
-		icon = "⛔︎"
+		icon = glyphToolDenied.String()
 	}
 	c.setToolCallLine(msg.CallID, msg.LingID, msg.MinisterID, icon+" "+withReason(msg.Formatted, msg.Error))
 }
@@ -1965,6 +1982,8 @@ func (c *ChatComponent) HandleToolCallError(msg runners.ToolCallErrorMsg) {
 // interrupted with the ✎ revision notice: the Ruler decided, the call did not
 // fail.
 func (c *ChatComponent) HandleRulerRevision(msg court.RulerRevisionMsg) {
+	// The court composes the notice; the tool-call line renders it through
+	// TranslateText at the display surface, so the daemon decides nothing.
 	c.setToolCallLine(msg.CallID, "", "", court.RulerRevisionPrefix+" "+msg.Message)
 }
 
@@ -2011,7 +2030,7 @@ func (c *ChatComponent) setToolCallLine(callID, lingID, ministerID, formatted st
 
 // HandleToolCallAborted handles an aborted tool call message (e.g., due to sandbox restart)
 func (c *ChatComponent) HandleToolCallAborted(msg runners.ToolCallAbortedMsg) {
-	formatted := "🚫 " + msg.Formatted
+	formatted := glyphToolAborted.String() + msg.Formatted
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
 		c.Messages[idx].Content = formatted

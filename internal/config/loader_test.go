@@ -626,6 +626,42 @@ command_timer_interval = "500ms"
 	assert.Equal(t, 500*time.Millisecond, cfg.UI.CommandTimerInterval)
 }
 
+// TestLoadProjectConfig_Fancy verifies that ui.fancy defaults to true when
+// unset and unmarshals to false when explicitly disabled in config.
+func TestLoadProjectConfig_Fancy(t *testing.T) {
+	tempHome := t.TempDir()
+	originalHome := os.Getenv("HOME")
+	os.Setenv("HOME", tempHome)
+	defer os.Setenv("HOME", originalHome)
+
+	t.Run("default is true when unset", func(t *testing.T) {
+		projectDir := t.TempDir()
+
+		cfg, err := LoadProjectConfig(projectDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, cfg)
+
+		assert.True(t, cfg.UI.Fancy)
+	})
+
+	t.Run("fancy = false in config file", func(t *testing.T) {
+		projectDir := t.TempDir()
+		agentsDir := filepath.Join(projectDir, ".agents")
+		require.NoError(t, os.MkdirAll(agentsDir, 0o755))
+
+		projectConfig := `[ui]
+fancy = false
+`
+		require.NoError(t, os.WriteFile(filepath.Join(agentsDir, "asimi.conf"), []byte(projectConfig), 0o644))
+
+		cfg, err := LoadProjectConfig(projectDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, cfg)
+
+		assert.False(t, cfg.UI.Fancy)
+	})
+}
+
 func TestLoadProjectConfig_UserConfigPlusProjectOverride(t *testing.T) {
 	tempHome := t.TempDir()
 	originalHome := os.Getenv("HOME")

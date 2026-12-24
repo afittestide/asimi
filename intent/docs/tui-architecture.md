@@ -546,10 +546,11 @@ func (p *PromptComponent) CalculateDesiredHeight() int {
     }
     visualLines := 0
     for _, line := range strings.Split(value, "\n") {
-        if len(line) == 0 {
+        w := lipgloss.Width(line) // display cells, never bytes
+        if w == 0 {
             visualLines++
         } else {
-            visualLines += (len(line) + textWidth - 1) / textWidth
+            visualLines += (w + textWidth - 1) / textWidth
         }
     }
 
@@ -578,6 +579,7 @@ type UIConfig struct {
     CtrlCWindowTime      time.Duration `koanf:"ctrl_c_window_time"`
     PromptExpandedHeight int           `koanf:"prompt_expanded_height"` // Default: 10
     TickInterval   time.Duration `koanf:"tick_interval"`   // Chat render-tick debounce, Default: 100ms
+    Fancy          bool          `koanf:"fancy"`           // Default: true (emoji and icons; false = plain ASCII)
 }
 ```
 
@@ -586,7 +588,23 @@ type UIConfig struct {
 ui:
   prompt_expanded_height: 15  # Grow to 15 lines instead of default 10
   tick_interval: 250ms  # Debounce between streaming chat content updates
+  fancy: false  # true = emoji and icons, false = plain ASCII
 ```
+
+### Glyphs and the plain ASCII presentation
+
+Every in-scope glyph — asimi's prefixes and icons, the box-drawing borders and
+glamour's markdown markers — lives in one two-column table in `glyphs.go`
+(fancy and plain), selected once at startup by `SetFancy(cfg.UI.Fancy)` beside
+`markdownEnabled` in `NewTUIModel` and in `runHeadlessModeImpl`. The mode is
+fixed at startup because the chat render cache and markdown renderer are built
+once, keyed on `themeGeneration`; there is no live toggle. The border is taken
+from `borderFor()` inside the Theme, so the border swap sits beside the
+colours. Where asimi measures a line it uses display width (`lipgloss.Width`),
+never bytes or rune count, so a plain entry that is longer or shorter than its
+fancy counterpart never moves a border, a tab stop or a status line. Court
+composed text is translated at the display surface with `TranslateText`; the
+daemon emits and stores it unchanged.
 
 ### Integration with View()
 

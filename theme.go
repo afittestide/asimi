@@ -118,7 +118,7 @@ func NewTheme() *Theme {
 		},
 
 		Border: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(borderFor()).
 			BorderForeground(chatBorder),
 
 		Highlight: lipgloss.NewStyle().

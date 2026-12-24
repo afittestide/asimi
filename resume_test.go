@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,7 +51,7 @@ func TestResumeWindowSetSessionsAndRender(t *testing.T) {
 	render := window.RenderList(0, 0, window.GetVisibleSlots())
 	assert.Contains(t, render, sessionTitlePreview(&sessions[0]))
 	assert.Contains(t, render, sessionTitlePreview(&sessions[1]))
-	assert.Contains(t, render, "▶ ")
+	assert.Contains(t, render, glyphSelection.fancy+" ")
 	assert.Contains(t, render, "]    1 Need to refactor")
 }
 
@@ -278,3 +279,34 @@ func TestHandleResumeCommand_ZeroRetentionDoesNotPrune(t *testing.T) {
 	require.Equal(t, "resume-old", sessions[0].ID)
 }
 
+// TestResumeWindowPlainModeASCII verifies the resume window (waiting line and
+// selection marker) renders ASCII only with ui.fancy off.
+func TestResumeWindowPlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+	SetFancy(false)
+
+	window := NewResumeWindow()
+	now := time.Now()
+	window.SetSessions([]court.Session{
+		*testSession("s-1", "Refactor prompt", now, "Need to refactor"),
+		*testSession("s-2", "Investigate bug", now.Add(-2*time.Hour), "Bug details"),
+	})
+
+	render := stripANSI(window.RenderList(0, 0, window.GetVisibleSlots()))
+	for _, r := range render {
+		if r >= 128 && !strings.ContainsRune("…—¦·→←↑↓", r) {
+			t.Errorf("plain-mode resume window contains non-ASCII rune %q (U+%04X)\n%s", r, r, render)
+		}
+	}
+	require.Contains(t, render, glyphSelection.plain+" ")
+
+	window.SetSessions(nil)
+	window.SetLoading(true)
+	loading := stripANSI(window.RenderList(0, 0, window.GetVisibleSlots()))
+	require.Contains(t, loading, glyphHourglass.plain)
+	for _, r := range loading {
+		if r >= 128 && !strings.ContainsRune("…—¦·→←↑↓", r) {
+			t.Errorf("plain-mode resume loading line contains non-ASCII rune %q (U+%04X)\n%s", r, r, loading)
+		}
+	}
+}

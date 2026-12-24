@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/charmbracelet/lipgloss"
 )
 
 func TestMsgBlockBuilder_NewMsgBlockBuilder(t *testing.T) {
@@ -226,5 +228,65 @@ func TestGroupDigits(t *testing.T) {
 		if got := GroupDigits(in); got != want {
 			t.Errorf("GroupDigits(%d) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// TestTruncateMiddle_ASCII pins the plain-ASCII behaviour: maxWidth is the
+// rune budget, the head gets 1/3 and the tail 2/3 of what remains after the
+// ellipsis, and a string that fits is returned untouched.
+func TestTruncateMiddle_ASCII(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       string
+		maxWidth int
+		want     string
+	}{
+		{"fits unchanged", "hello", 5, "hello"},
+		{"empty", "", 5, ""},
+		{"zero width", "hello", 0, ""},
+		{"negative width", "hello", -3, ""},
+		{"cuts to 1/3 and 2/3", "abcdefghij", 6, "a…ghij"},
+		{"narrow width keeps prefix", "abcdefghij", 3, "abc"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := TruncateMiddle(tc.in, tc.maxWidth)
+			if got != tc.want {
+				t.Errorf("TruncateMiddle(%q, %d) = %q, want %q", tc.in, tc.maxWidth, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTruncateMiddle_DisplayWidth guards the width contract: a double-width
+// glyph occupies two cells, so counting runes would let the result overflow
+// maxWidth. Every result must fit within maxWidth display columns and keep the
+// ellipsis separator.
+func TestTruncateMiddle_DisplayWidth(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       string
+		maxWidth int
+	}{
+		{"CJK only", "中書令中書令中書令中書令", 10},
+		{"CJK mixed with ascii", "log: 中書令 尚書省 門下省 御史臺 done", 12},
+		{"wide at both ends", "中abcdefghij令", 8},
+		{"narrow width with wide glyph", "中書令", 3},
+		{"fits unchanged", "中書令", 6},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := TruncateMiddle(tc.in, tc.maxWidth)
+			if w := lipgloss.Width(got); w > tc.maxWidth {
+				t.Errorf("TruncateMiddle(%q, %d) = %q has width %d, want <= %d",
+					tc.in, tc.maxWidth, got, w, tc.maxWidth)
+			}
+			if tc.maxWidth >= 4 && lipgloss.Width(tc.in) > tc.maxWidth && !strings.Contains(got, "…") {
+				t.Errorf("TruncateMiddle(%q, %d) = %q should keep the ellipsis separator",
+					tc.in, tc.maxWidth, got)
+			}
+		})
 	}
 }

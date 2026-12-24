@@ -89,10 +89,10 @@ func TestStatusComponentIcon(t *testing.T) {
 		hasError bool
 		expected string
 	}{
-		{name: "error takes priority", verified: true, hasError: true, expected: "❌"},
-		{name: "error without verified", verified: false, hasError: true, expected: "❌"},
-		{name: "verified shows check", verified: true, hasError: false, expected: "✅"},
-		{name: "unverified shows question", verified: false, hasError: false, expected: "❓"},
+		{name: "error takes priority", verified: true, hasError: true, expected: glyphError.fancy},
+		{name: "error without verified", verified: false, hasError: true, expected: glyphError.fancy},
+		{name: "verified shows check", verified: true, hasError: false, expected: glyphOK.fancy},
+		{name: "unverified shows question", verified: false, hasError: false, expected: glyphRequest.fancy},
 	}
 
 	for _, tt := range tests {
@@ -117,9 +117,9 @@ func TestRenderRightSectionIcon(t *testing.T) {
 		hasError bool
 		icon     string
 	}{
-		{name: "unverified shows question icon", verified: false, hasError: false, icon: "❓"},
-		{name: "verified shows check icon", verified: true, hasError: false, icon: "✅"},
-		{name: "error shows x icon", verified: false, hasError: true, icon: "❌"},
+		{name: "unverified shows question icon", verified: false, hasError: false, icon: glyphRequest.fancy},
+		{name: "verified shows check icon", verified: true, hasError: false, icon: glyphOK.fancy},
+		{name: "error shows x icon", verified: false, hasError: true, icon: glyphError.fancy},
 	}
 
 	for _, tt := range tests {
@@ -164,17 +164,17 @@ func TestCommandStopwatch(t *testing.T) {
 	require.False(t, s.commandRunning)
 
 	// Not running: no stopwatch in the left section.
-	require.NotContains(t, s.renderLeftSection(), "⏱")
+	require.NotContains(t, s.renderLeftSection(), glyphStopwatch.fancy)
 
 	s.StartCommand()
 	require.True(t, s.commandRunning)
 	require.False(t, s.commandStartTime.IsZero())
-	require.Contains(t, s.renderLeftSection(), "⏱ 00:00")
+	require.Contains(t, s.renderLeftSection(), glyphStopwatch.fancy+"00:00")
 
 	s.StopCommand()
 	require.False(t, s.commandRunning)
 	require.True(t, s.commandStartTime.IsZero())
-	require.NotContains(t, s.renderLeftSection(), "⏱")
+	require.NotContains(t, s.renderLeftSection(), glyphStopwatch.fancy)
 }
 
 func TestCommandStopwatchLeftOfShellIndicator(t *testing.T) {
@@ -185,8 +185,8 @@ func TestCommandStopwatchLeftOfShellIndicator(t *testing.T) {
 		commandStartTime: time.Now(),
 	}
 	rendered := s.renderLeftSection()
-	require.Contains(t, rendered, "⏱")
-	require.Less(t, strings.Index(rendered, "⏱"), strings.Index(rendered, "🏖️"),
+	require.Contains(t, rendered, glyphStopwatch.fancy)
+	require.Less(t, strings.Index(rendered, glyphStopwatch.fancy), strings.Index(rendered, glyphSandbox.fancy),
 		"stopwatch should render left of the shell/system indicator")
 }
 
@@ -263,4 +263,56 @@ func TestCommandTimerTick_StopsWhenFinished(t *testing.T) {
 
 	_, cmd := model.handleCustomMessages(commandTimerTickMsg{})
 	require.Nil(t, cmd, "a tick received after completion must not reschedule")
+}
+
+// TestSetAgent_ConnectedIsNotAGlyph pins that SetAgent's Connected signal is
+// carried by a non-glyph token, not by a decorative codepoint: it must be
+// correct with fancy on and with fancy off.
+func TestSetAgent_ConnectedIsNotAGlyph(t *testing.T) {
+	defer SetFancy(true)
+
+	for _, fancy := range []bool{true, false} {
+		SetFancy(fancy)
+		connected := StatusComponent{}
+		connected.SetAgent(agentConnectedToken + " anthropic (claude-3-5-sonnet)")
+		require.True(t, connected.Connected, "fancy=%v: connected token must set Connected", fancy)
+		require.Equal(t, "anthropic", connected.Provider)
+		require.Equal(t, "claude-3-5-sonnet", connected.Model)
+
+		notConnected := StatusComponent{}
+		notConnected.SetAgent("not configured")
+		require.False(t, notConnected.Connected, "fancy=%v: missing token must clear Connected", fancy)
+	}
+}
+
+// TestStatusPlainModeASCII verifies that with ui.fancy off the whole status
+// bar — mode, branch, stopwatch, sandbox indicator, context bucket and the
+// connection icon — renders ASCII only, and that fancy restores today's icons.
+func TestStatusPlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+	SetFancy(false)
+
+	s := StatusComponent{
+		Provider:         "anthropic",
+		Model:            "claude-3-5-sonnet",
+		Verified:         true,
+		Width:            120,
+		Style:            lipgloss.NewStyle(),
+		repoInfo:         &repo.RepoInfo{Branch: "main"},
+		commandRunning:   true,
+		commandStartTime: time.Now(),
+		ContextPercent:   42,
+	}
+	view := stripANSI(s.View())
+	for _, r := range view {
+		if r >= 128 {
+			t.Errorf("plain-mode status bar contains non-ASCII rune %q (U+%04X)\n%s", r, r, view)
+		}
+	}
+	require.Contains(t, view, glyphOK.plain)
+
+	SetFancy(true)
+	fancyView := stripANSI(s.View())
+	require.Contains(t, fancyView, glyphOK.fancy)
+	require.Contains(t, fancyView, glyphBranch.fancy)
 }

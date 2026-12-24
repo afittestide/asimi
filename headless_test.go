@@ -413,8 +413,9 @@ func TestHeadlessSink_RulerRevisionIsADecision(t *testing.T) {
 	text := out.String()
 	assert.Equal(t, 1, strings.Count(text, "Ruler revised the intent"),
 		"the revision must be printed exactly once, not once per event")
-	assert.Contains(t, text, "✎ Ruler revised the intent — saved (21,386 bytes), back with the Chancellor")
-	assert.NotContains(t, text, "✗ Failed", "a Ruler revision must print no failure line")
+	// Fancy mode (the default): these assertions pin today's look.
+	assert.Contains(t, text, glyphRevision.fancy+" Ruler revised the intent — saved (21,386 bytes), back with the Chancellor")
+	assert.NotContains(t, text, glyphCross.fancy+" Failed", "a Ruler revision must print no failure line")
 	assert.Contains(t, text, "step 1/2: drafting (revision pass)")
 	assert.Contains(t, text, "step 2/2: reviewing (revision pass)")
 
@@ -435,7 +436,152 @@ func TestHeadlessSink_RulerRevisionIsADecision(t *testing.T) {
 		Status:  "failed",
 		Message: "cancelled by ruler",
 	})
-	assert.Contains(t, out.String(), "✗ Failed: forging - cancelled by ruler")
+	assert.Contains(t, out.String(), glyphCross.fancy+" Failed: forging - cancelled by ruler")
+}
+
+// plainASCIIAllowlist is the punctuation the plain-mode funnel leaves
+// untouched: typographic marks that are not glyphs (out of scope per the
+// edict's ruling).
+const plainHeadlessAllowlist = "…—¦·→←↑↓"
+
+// assertPlainHeadlessASCII fails when text carries any non-ASCII rune outside
+// the explicit allowlist.
+func assertPlainHeadlessASCII(t *testing.T, text string) {
+	t.Helper()
+	for _, r := range text {
+		if r < 128 {
+			continue
+		}
+		if strings.ContainsRune(plainHeadlessAllowlist, r) {
+			continue
+		}
+		t.Errorf("plain-mode headless output contains non-ASCII rune %q (U+%04X), allowed: %q\noutput:\n%s",
+			r, r, plainHeadlessAllowlist, text)
+	}
+}
+
+// TestHeadlessSink_TranslatesCourtText pins that a court-composed question
+// beginning with a glyph is rendered byte-identical in fancy mode and ASCII
+// only in plain mode.
+func TestHeadlessSink_TranslatesCourtText(t *testing.T) {
+	defer SetFancy(true)
+	courtText := "📜 Edict 9 intent ready for Ruler approval"
+
+	SetFancy(true)
+	sink := newHeadlessSink(nil)
+	sink.handsoff = true
+	var out strings.Builder
+	sink.stdout = &out
+	sink.printSuggestedEdict(court.ZhengmingPendingMsg{
+		RequestID:  "req-t",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindEdictSuggestion,
+		Questions:  storage.ZhengmingQuestions{{Text: courtText, Options: []string{tools.AnswerApproveEdict}}},
+	})
+	require.Contains(t, out.String(), courtText, "fancy mode leaves court text byte-identical")
+
+	SetFancy(false)
+	out.Reset()
+	sink.printSuggestedEdict(court.ZhengmingPendingMsg{
+		RequestID:  "req-t",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindEdictSuggestion,
+		Questions:  storage.ZhengmingQuestions{{Text: courtText, Options: []string{tools.AnswerApproveEdict}}},
+	})
+	plain := out.String()
+	assert.NotContains(t, plain, "📜")
+	assert.Contains(t, plain, glyphScroll.plain+" Edict 9 intent ready for Ruler approval")
+	assertPlainHeadlessASCII(t, plain)
+}
+
+// TestHeadlessSink_AutoAnswerLabelTranslatesCourtText pins the handsoff
+// auto-answer line: the label is the question's summary or, when absent, its
+// court-composed text, and it is printed to the Ruler's terminal. Plain mode
+// must translate it like the other court-text display sites.
+func TestHeadlessSink_AutoAnswerLabelTranslatesCourtText(t *testing.T) {
+	defer SetFancy(true)
+
+	db := setupHeadlessCourtDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
+
+	req := storage.Zhengming{
+		RequestID:  "headless-auto-label",
+		Username:   config.OSUsername(),
+		Project:    cfg.Project,
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{
+			{Text: "📜 Edict 9 intent ready for Ruler approval", Options: []string{"A", "B"}},
+		},
+		Status:   storage.ZhengmingPending,
+		Priority: storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&req).Error)
+
+	sink := newHeadlessSink(s)
+	sink.handsoff = true
+	var out strings.Builder
+	sink.stdout = &out
+
+	SetFancy(false)
+	sink.handle(court.ZhengmingPendingMsg{
+		RequestID:  "headless-auto-label",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{
+			{Text: "📜 Edict 9 intent ready for Ruler approval", Options: []string{"A", "B"}},
+		},
+	})
+	require.Contains(t, out.String(), "[headless] Auto-answering", "the decision is printed before answering")
+	assert.NotContains(t, out.String(), "📜")
+	assertPlainHeadlessASCII(t, out.String())
+}
+
+// TestHeadlessSink_PlainModeASCII verifies that with ui.fancy off the same
+// events — the Ruler-revision line, a completed step, a failed step and the
+// suggested-edict block — emit ASCII only.
+func TestHeadlessSink_PlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+	SetFancy(false)
+
+	sink := newHeadlessSink(nil)
+	sink.handsoff = true
+	var out strings.Builder
+	sink.stdout = &out
+
+	sink.handle(court.RulerRevisionMsg{
+		CallID:  "tc-gate",
+		Message: "Ruler revised the intent — saved (21,386 bytes), back with the Chancellor",
+	})
+	sink.handleRitualStep(court.RitualStepMsg{
+		RitualName: "swift-strike", StepName: "forging",
+		Status: "completed", Message: "forging done",
+	})
+	sink.handleRitualStep(court.RitualStepMsg{
+		RitualName: "swift-strike", StepName: "forging",
+		Status:  "failed",
+		Message: "cancelled by ruler",
+	})
+	sink.printSuggestedEdict(court.ZhengmingPendingMsg{
+		RequestID:  "req-suggest-plain",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindEdictSuggestion,
+		Questions: storage.ZhengmingQuestions{
+			{Text: "Edict 4 intent ready", Summary: "Add login page", Options: []string{tools.AnswerApproveEdict}},
+		},
+	})
+
+	text := out.String()
+	assert.NotContains(t, text, "✎")
+	assert.NotContains(t, text, "✗")
+	assert.NotContains(t, text, "✓")
+	assert.NotContains(t, text, "📜")
+	assert.Contains(t, text, glyphRevision.String()+" Ruler revised the intent")
+	assert.Contains(t, text, glyphCheck.String()+" forging done")
+	assert.Contains(t, text, glyphCross.String()+" Failed: forging - cancelled by ruler")
+	assert.Contains(t, text, glyphScroll.String()+" Suggested New Edict")
+	assertPlainHeadlessASCII(t, text)
 }
 
 // TestHeadlessContextParams verifies that headlessContextParams builds
@@ -862,7 +1008,7 @@ func TestHeadlessSink_SuggestedEdictPrints(t *testing.T) {
 	})
 
 	outStr := out.String()
-	assert.Contains(t, outStr, "📜 Suggested New Edict")
+	assert.Contains(t, outStr, glyphScroll.fancy+" Suggested New Edict")
 	assert.Contains(t, outStr, "Add login page")
 	assert.Contains(t, outStr, "Add a login page and wire it to the auth service")
 	assert.Contains(t, outStr, "[handsoff] Approving")
@@ -877,7 +1023,7 @@ func TestHeadlessSink_SuggestedEdictPrints(t *testing.T) {
 			{Text: "Which option?", Options: []string{"A", "B"}},
 		},
 	})
-	assert.NotContains(t, out.String(), "📜 Suggested New Edict")
+	assert.NotContains(t, out.String(), glyphScroll.fancy+" Suggested New Edict")
 }
 
 // TestHeadlessSink_EditorRequest_HandsoffReportsUnchangedAfterPrinting

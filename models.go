@@ -595,15 +595,15 @@ func (m *ModelsWindow) ClearSearch() {
 func getStatusIcon(status string) string {
 	switch status {
 	case "active":
-		return "✓"
+		return glyphCheck.String()
 	case "ready":
 		return ""
 	case "error":
-		return "⚠"
+		return glyphWarning.String()
 	case "diagnostic":
-		return "⚠"
+		return glyphWarning.String()
 	case "manual_entry":
-		return "✏️"
+		return glyphManualEntry.String()
 	default:
 		return ""
 	}
@@ -643,7 +643,7 @@ func (m *ModelsWindow) RenderList(selectedIndex, scrollOffset, visibleSlots int)
 		OnLoading: func(sb *strings.Builder) {
 			sb.WriteString("Loading models...\n")
 			sb.WriteString("\n")
-			sb.WriteString("⏳ Scanning available models across all providers...\n")
+			sb.WriteString(glyphHourglass.String() + " Scanning available models across all providers...\n")
 		},
 		OnError: func(sb *strings.Builder, err error) {
 			sb.WriteString("Error loading models:\n")
@@ -673,7 +673,7 @@ func (m *ModelsWindow) RenderList(selectedIndex, scrollOffset, visibleSlots int)
 			}
 
 			if isSelected {
-				prefix = "▶ "
+				prefix = glyphSelection.String() + " "
 			}
 
 			providerIcon := getProviderIcon(model.Provider)
@@ -805,17 +805,17 @@ func (s *EdictSelectWindow) RenderList(selectedIndex, scrollOffset, visibleSlots
 		RenderItem: func(i int, edict storage.ActiveEdict, isSelected bool, sb *strings.Builder) {
 			prefix := "  "
 			if isSelected {
-				prefix = "▶ "
+				prefix = glyphSelection.String() + " "
 			}
 
 			judge := "  "
 			if edict.HasJudgeSeal {
-				judge = "👩‍⚖️"
+				judge = glyphJudgeSeal.String()
 			}
 
 			chancellor := "  "
 			if edict.HasChancellorSeal {
-				chancellor = "☯️"
+				chancellor = glyphChancellorSeal.String()
 			}
 
 			linePrefix := fmt.Sprintf("%s[%3d] %s %s ", prefix, edict.ID, judge, chancellor)
@@ -824,7 +824,7 @@ func (s *EdictSelectWindow) RenderList(selectedIndex, scrollOffset, visibleSlots
 				intentWidth = 0
 			}
 
-			cleaned :=  strings.TrimLeft(edict.Intent, " \t\r\n#")
+			cleaned := strings.TrimLeft(edict.Intent, " \t\r\n#")
 			intent := lipgloss.NewStyle().Inline(true).MaxWidth(intentWidth).Render(" " + cleaned)
 
 			style := lipgloss.NewStyle().Inline(true).MaxWidth(s.Width)
@@ -893,12 +893,12 @@ func (s *GateSelectWindow) RenderList(selectedIndex, scrollOffset, visibleSlots 
 		RenderItem: func(i int, gate GateItem, isSelected bool, sb *strings.Builder) {
 			prefix := "  "
 			if isSelected {
-				prefix = "▶ "
+				prefix = glyphSelection.String() + " "
 			}
 
 			marker := " "
 			if gate.OnScreen {
-				marker = "◉"
+				marker = glyphOnScreen.String()
 			}
 			priority := " "
 			if gate.Priority == string(storage.PriorityUrgent) {
@@ -908,7 +908,7 @@ func (s *GateSelectWindow) RenderList(selectedIndex, scrollOffset, visibleSlots 
 			linePrefix := fmt.Sprintf("%s%s%s %-8s [e%d] %-9s %5s ",
 				prefix, marker, priority, shortGateID(gate.RequestID), gate.EdictID, gate.MinisterID, gateAge(gate.Age))
 
-			summary := gate.Summary
+			summary := TranslateText(gate.Summary)
 			if gate.ChannelID != "" && gate.ChannelID != gate.MinisterID {
 				summary = fmt.Sprintf("(%s) %s", gate.ChannelID, summary)
 			}

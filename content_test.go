@@ -70,8 +70,8 @@ func TestAddGreetingMessage_RendersWithCastleEmoji(t *testing.T) {
 	chat.AddGreetingMessage("Welcome, Ruler")
 
 	view := chat.Viewport.View()
-	assert.True(t, strings.Contains(view, "🏯"),
-		"rendered greeting should contain the 🏯 prefix emoji")
+	assert.True(t, strings.Contains(view, greetingPrefix.fancy),
+		"rendered greeting should contain the greeting prefix emoji")
 }
 
 func TestAddGreetingMessage_NoSystemPrefix(t *testing.T) {
@@ -81,8 +81,8 @@ func TestAddGreetingMessage_NoSystemPrefix(t *testing.T) {
 
 	view := chat.Viewport.View()
 	// The old rendering used systemPrefix ("🛠️  ") — greetings should no longer include it
-	assert.False(t, strings.Contains(view, "🛠️"),
-		"greeting should not contain the system/tool prefix 🛠️")
+	assert.False(t, strings.Contains(view, systemPrefix.fancy),
+		"greeting should not contain the system/tool prefix")
 }
 
 func TestAddGreetingMessage_MarkdownRendered(t *testing.T) {
@@ -803,4 +803,20 @@ func TestCourtGuideAuditEventsAreDocumentedAndIntact(t *testing.T) {
 		}
 	}
 	assert.Zero(t, fences%2, "court_guide.md leaves an unclosed code fence")
+}
+
+// TestWelcomeHeaderPlainModeASCII verifies the welcome header (update and
+// config-created notices) renders ASCII only with ui.fancy off.
+func TestWelcomeHeaderPlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+	SetFancy(false)
+
+	view := stripANSI(renderWelcomeHeader(80, true, true))
+	for _, r := range view {
+		if r >= 128 && !strings.ContainsRune("…—¦·→←↑↓", r) {
+			t.Errorf("plain-mode welcome header contains non-ASCII rune %q (U+%04X)\n%s", r, r, view)
+		}
+	}
+	require.Contains(t, view, glyphRocket.plain)
+	require.Contains(t, view, glyphNote.plain)
 }

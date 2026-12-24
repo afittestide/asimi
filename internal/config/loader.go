@@ -179,6 +179,7 @@ func DefaultConfig() Config {
 		},
 		UI: UIConfig{
 			MarkdownEnabled:      true,
+			Fancy:                true,
 			CtrlCDebounceTime:    200 * time.Millisecond, // Debounce for duplicate CTRL-C events from terminals
 			CtrlCWindowTime:      2000 * time.Millisecond,
 			PromptExpandedHeight: 10,

@@ -471,7 +471,7 @@ func (r *PodmanRunner) ensureStarted(ctx context.Context, conn context.Context) 
 
 				if r.msgChan != nil {
 					r.msgChan <- SandboxUnhealthyMsg{
-						Message:       "🔄 Stale container detected and recreated",
+						Message:       "Stale container detected and recreated",
 						ContainerName: r.containerName,
 					}
 				}
@@ -881,7 +881,7 @@ func (r *PodmanRunner) createContainer(ctx context.Context) (string, error) {
 func (r *PodmanRunner) sendContainerLaunched(containerID string) {
 	if r.msgChan != nil {
 		r.msgChan <- ContainerLaunchedMsg{
-			Message:     "🐳 Container launched",
+			Message:     "Container launched",
 			ContainerID: containerID,
 		}
 	}

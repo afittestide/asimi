@@ -43,9 +43,9 @@ func renderSealChain(seals []storage.Seal, w int) string {
 			title = strings.ToUpper(ministerID[:1]) + ministerID[1:]
 		}
 		if granted[ministerID] {
-			b.WriteString(activeStyle.Render(fmt.Sprintf("[✓ %s]", title)))
+			b.WriteString(activeStyle.Render(fmt.Sprintf("[%s %s]", glyphCheck, title)))
 		} else {
-			b.WriteString(labelStyle.Render(fmt.Sprintf("[○ %s]", title)))
+			b.WriteString(labelStyle.Render(fmt.Sprintf("[%s %s]", glyphNoSeal, title)))
 		}
 	}
 

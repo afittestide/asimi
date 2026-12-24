@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/reflow/wordwrap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1568,4 +1569,153 @@ func TestEstablishAnsweringGeometryMatchesView(t *testing.T) {
 	if helped.Width != asView.Width {
 		t.Fatalf("establishAnsweringGeometry left Width=%d while View() would use %d", helped.Width, asView.Width)
 	}
+}
+
+// ===== Plain-mode glyph funnel (edict 16) =====
+
+// plainPromptAllowlist is the punctuation the plain-mode funnel leaves
+// untouched: typographic marks that are not glyphs (out of scope per the
+// edict's ruling).
+const plainPromptAllowlist = "…—¦·→←↑↓"
+
+// assertPlainPromptASCII fails when text carries any non-ASCII rune outside
+// the explicit allowlist.
+func assertPlainPromptASCII(t *testing.T, text string) {
+	t.Helper()
+	for _, r := range text {
+		if r < 128 {
+			continue
+		}
+		if strings.ContainsRune(plainPromptAllowlist, r) {
+			continue
+		}
+		t.Errorf("plain-mode prompt output contains non-ASCII rune %q (U+%04X), allowed: %q\noutput:\n%s",
+			r, r, plainPromptAllowlist, text)
+	}
+}
+
+// TestPromptPlainModeASCII verifies that with ui.fancy off the prompt — the
+// border, the parked-request hint, the selection marker and the consent-gate
+// hint — renders ASCII only, and that fancy mode still shows today's glyphs.
+func TestPromptPlainModeASCII(t *testing.T) {
+	defer SetFancy(true)
+	SetFancy(false)
+
+	// A parked gate: the typable prompt carries the awaiting-requests hint.
+	parked := NewPromptComponent(80, 10)
+	parked.SetScreenHeight(60)
+	parked.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "gate-plain",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	parked.ParkAnswering("gate-plain")
+	parkedView := stripANSI(parked.View())
+	require.Contains(t, parkedView, "awaiting an answer")
+	assertPlainPromptASCII(t, parkedView)
+
+	// A consent gate on screen: selection marker and the consent hint.
+	gate := NewPromptComponent(80, 10)
+	gate.SetScreenHeight(60)
+	gate.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "gate-plain",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	gateView := stripANSI(gate.View())
+	require.Contains(t, gateView, "Consent gate")
+	assertPlainPromptASCII(t, gateView)
+
+	// Fancy restores today's column.
+	SetFancy(true)
+	fancy := NewPromptComponent(80, 10)
+	fancy.SetScreenHeight(60)
+	fancy.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "gate-fancy",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	fancyView := stripANSI(fancy.View())
+	assert.Contains(t, fancyView, glyphSelection.fancy)
+	assert.Contains(t, fancyView, glyphScale.fancy)
+}
+
+// TestPromptVisualLineCountUsesDisplayWidth pins that the prompt's visual-line
+// count measures display width, never bytes: a plain ASCII line counts as
+// before, while a double-width line that fits counts as one row even though
+// its byte length exceeds the width.
+func TestPromptVisualLineCountUsesDisplayWidth(t *testing.T) {
+	// Width 80 leaves textWidth 76 for the content.
+	tests := []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{
+			name:  "plain line that fits stays at minimum height",
+			value: strings.Repeat("a", 40),
+			want:  2,
+		},
+		{
+			name:  "plain line that wraps grows",
+			value: strings.Repeat("a", 80),
+			want:  10,
+		},
+		{
+			// 30 wide runes are 60 cells (one row) but 90 bytes (two rows).
+			name:  "wide characters count by cells, not bytes",
+			value: strings.Repeat("漢", 30),
+			want:  2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prompt := NewPromptComponent(80, 5)
+			prompt.SetScreenHeight(40)
+			prompt.SetValue(tt.value)
+			prompt.ViCurrentMode = ViModeInsert
+
+			if got := prompt.CalculateDesiredHeight(); got != tt.want {
+				t.Errorf("CalculateDesiredHeight() = %d, want %d (len=%d, width=%d)",
+					got, tt.want, len(tt.value), lipgloss.Width(tt.value))
+			}
+		})
+	}
+}
+
+// TestAnsweringState_TranslateCourtText pins the display-surface translation:
+// the court composes the question and the client renders it unchanged in
+// fancy mode; in plain mode the known Ruler-facing codepoints map to the
+// table's plain column.
+func TestAnsweringState_TranslateCourtText(t *testing.T) {
+	defer SetFancy(true)
+	courtText := "📜 Edict 9 intent ready for Ruler approval"
+
+	SetFancy(true)
+	fancy := answeringStateFromPending(court.ZhengmingPendingMsg{
+		RequestID: "req-t",
+		Questions: storage.ZhengmingQuestions{{Text: courtText, Options: []string{"A"}}},
+	})
+	require.Equal(t, courtText, fancy.Questions[0].Text, "fancy mode leaves court text byte-identical")
+
+	SetFancy(false)
+	plain := answeringStateFromPending(court.ZhengmingPendingMsg{
+		RequestID: "req-t",
+		Questions: storage.ZhengmingQuestions{{Text: courtText, Options: []string{"A"}}},
+	})
+	assertPlainPromptASCII(t, plain.Questions[0].Text)
+	require.Contains(t, plain.Questions[0].Text, glyphScroll.plain)
 }
