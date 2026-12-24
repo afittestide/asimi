@@ -305,6 +305,21 @@ func (k ZhengmingKind) IsDeliberateAnswer() bool {
 	return k.IsRulerConsent() || k == ZhengmingKindUnspecified
 }
 
+// DeliberateAnswerMapping returns what a deliberate y and n commit for a gate
+// of kind, together with the hint labels naming those choices. The Ruler
+// consent gate is bound to the wire values court dispatches on; any other
+// gate maps to its own first two options, never an invented wire constant. A
+// gate with fewer than two options has no mapping at all.
+func DeliberateAnswerMapping(kind ZhengmingKind, options []string) (yes, no, yesLabel, noLabel string) {
+	if kind.IsRulerConsent() {
+		return "Approve intent", "Cancel edict", "approve the intent", "cancel the edict"
+	}
+	if len(options) >= 2 {
+		return options[0], options[1], options[0], options[1]
+	}
+	return "", "", "", ""
+}
+
 // IsAutoAnswerable reports whether automation may answer a gate of this kind.
 // The empty kind is deliberately not auto-answerable: an unlabelled gate might
 // be a consent gate written by an older build, and guessing is forbidden.

@@ -807,6 +807,53 @@ func TestZhengmingKind_PersistsAndSurvivesReordering(t *testing.T) {
 	}
 }
 
+// TestDeliberateAnswerMapping pins the one place that decides what a
+// deliberate y and n commit. The consent gate is bound to the wire values
+// court dispatches on (asserted as literals: this package cannot import
+// court/tools); an unlabelled gate maps to its own first two options, with
+// those same strings as hint labels; fewer than two options yield no mapping.
+func TestDeliberateAnswerMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		kind                       ZhengmingKind
+		options                    []string
+		yes, no, yesLabel, noLabel string
+	}{
+		{
+			name:     "consent gate",
+			kind:     ZhengmingKindIntentApproval,
+			options:  []string{"something", "else"},
+			yes:      "Approve intent",
+			no:       "Cancel edict",
+			yesLabel: "approve the intent",
+			noLabel:  "cancel the edict",
+		},
+		{
+			name:     "unlabelled gate with two options",
+			kind:     ZhengmingKindUnspecified,
+			options:  []string{"Option A", "Option B"},
+			yes:      "Option A",
+			no:       "Option B",
+			yesLabel: "Option A",
+			noLabel:  "Option B",
+		},
+		{
+			name:    "unlabelled gate with fewer than two options",
+			kind:    ZhengmingKindUnspecified,
+			options: []string{"OnlyChoice"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yes, no, yesLabel, noLabel := DeliberateAnswerMapping(tc.kind, tc.options)
+			if yes != tc.yes || no != tc.no || yesLabel != tc.yesLabel || noLabel != tc.noLabel {
+				t.Errorf("DeliberateAnswerMapping(%q, %v) = (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+					tc.kind, tc.options, yes, no, yesLabel, noLabel,
+					tc.yes, tc.no, tc.yesLabel, tc.noLabel)
+			}
+		})
+	}
+}
+
 // TestZhengmingKind_UnspecifiedIsNotAutoAnswerable pins the conservative rule:
 // a row with no kind and no recognisable legacy shape must not be guessed at.
 func TestZhengmingKind_UnspecifiedIsNotAutoAnswerable(t *testing.T) {

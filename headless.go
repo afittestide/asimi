@@ -1049,19 +1049,6 @@ func (s *headlessSink) interactiveAnswerZhengming(msg court.ZhengmingPendingMsg)
 	}()
 }
 
-// deliberateAnswers returns what a deliberate y and n commit for kind, mirroring
-// the TUI: the Ruler consent gate is bound to the kind's constants, an
-// unlabelled gate to its own options (never an invented wire constant).
-func deliberateAnswers(kind storage.ZhengmingKind, q storage.ZhengmingQuestion) (yes, no string) {
-	if kind.IsRulerConsent() {
-		return tools.AnswerApproveIntent, tools.AnswerCancelEdict
-	}
-	if len(q.Options) >= 2 {
-		return q.Options[0], q.Options[1]
-	}
-	return "", ""
-}
-
 // promptDeliberateQuestion asks a deliberate-answer gate the same yes/no
 // question the TUI does — no numbered option menu, only a deliberate y or n
 // accepted. A bare newline re-prompts: it never answers the gate.
@@ -1070,7 +1057,7 @@ func (s *headlessSink) promptDeliberateQuestion(kind storage.ZhengmingKind, q st
 	if q.Summary != "" {
 		label = q.Summary
 	}
-	yes, no := deliberateAnswers(kind, q)
+	yes, no, yesLabel, noLabel := storage.DeliberateAnswerMapping(kind, q.Options)
 	fmt.Fprintf(s.stdout, "\n%s\n", label)
 	if yes == "" || no == "" {
 		// No y/n mapping exists: y and n are inert, so only dismissal remains.
@@ -1078,7 +1065,7 @@ func (s *headlessSink) promptDeliberateQuestion(kind storage.ZhengmingKind, q st
 		return tools.AnswerChat
 	}
 	for {
-		fmt.Fprintf(s.stdout, "y %s, n %s — type y or n and press Enter\n> ", yes, no)
+		fmt.Fprintf(s.stdout, "y %s, n %s — type y or n and press Enter\n> ", yesLabel, noLabel)
 
 		var input string
 		_, err := fmt.Fscanln(s.stdin, &input)

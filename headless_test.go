@@ -1058,6 +1058,8 @@ func TestHeadlessDeliberateQuestion_NoNumberedMenu_YesAndNo(t *testing.T) {
 			assert.Equal(t, tc.want, answer)
 			assert.NotContains(t, out.String(), "1)", "a deliberate gate must print no numbered option menu")
 			assert.Contains(t, out.String(), "Approve intent for edict 7")
+			assert.Contains(t, out.String(), "y approve the intent, n cancel the edict",
+				"the hint names the choices in words, not the wire values court dispatches on")
 		})
 	}
 }
@@ -1097,6 +1099,8 @@ func TestHeadlessDeliberateQuestion_UnlabelledGateAnswersByOwnOptions(t *testing
 			Options: []string{"Option A", "Option B"},
 		})
 	assert.Equal(t, "Option A", answer)
+	assert.Contains(t, out.String(), "y Option A, n Option B",
+		"an unlabelled deliberate gate names its own options in the hint")
 }
 
 // TestHeadlessDeliberateQuestion_NonDeliberateKeepsMenu guards against
@@ -1132,6 +1136,8 @@ func TestHeadlessDeliberateQuestion_UnmappedGateReturnsChat(t *testing.T) {
 		"a gate with no y/n mapping answers with the dismissal sentinel")
 	assert.NotContains(t, out.String(), "OnlyChoice", "no option row is offered")
 	assert.NotContains(t, out.String(), "1)", "a deliberate gate prints no numbered menu")
+	assert.Contains(t, out.String(), "cannot be confirmed by y/n",
+		"a gate with no mapping says y/n do not confirm it")
 	assert.Contains(t, out.String(), "Esc dismisses")
 }
 

@@ -7,7 +7,6 @@ import (
 	"unicode"
 
 	"github.com/afittestide/asimi/court"
-	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/storage"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
@@ -139,20 +138,11 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 			Text:    q.Text,
 			Summary: q.Summary,
 		}
-		switch {
-		case deliberate && msg.Kind.IsRulerConsent():
-			// Answer values are bound to the kind, never to an option's
-			// position; a deliberate gate renders no option rows.
-			aq[i].YesAnswer = tools.AnswerApproveIntent
-			aq[i].NoAnswer = tools.AnswerCancelEdict
-		case deliberate:
-			// An unlabelled gate fails closed: the mapping uses the gate's own
-			// options — never an invented wire constant.
-			if len(q.Options) >= 2 {
-				aq[i].YesAnswer = q.Options[0]
-				aq[i].NoAnswer = q.Options[1]
-			}
-		default:
+		if deliberate {
+			// A deliberate gate renders no option rows; its y/n values and
+			// hint labels come from the one shared mapping.
+			aq[i].YesAnswer, aq[i].NoAnswer, aq[i].YesLabel, aq[i].NoLabel = storage.DeliberateAnswerMapping(msg.Kind, q.Options)
+		} else {
 			// A non-deliberate gate keeps its own rows plus the client-side
 			// Chat row.
 			aq[i].Options = append(q.Options, "Chat")
@@ -174,12 +164,15 @@ type AnsweringQuestion struct {
 	Summary  string   // Short display text; Text is used if empty
 	Options  []string // 2-4 options from LLM; "Other..." appended automatically
 	Selected int      // cursor position (includes "Other..." entry)
-	// YesAnswer and NoAnswer are what a deliberate y or n answer commits.
-	// They are set for DeliberateAnswer gates only, bound to the gate's kind
-	// (or, for an unlabelled gate, to its own options) and never to an option
-	// index.
+	// YesAnswer and NoAnswer are what a deliberate y or n answer commits,
+	// bound to the gate's kind (or, for an unlabelled gate, to its own
+	// options) and never to an option index. YesLabel and NoLabel are the
+	// hint labels naming those choices; they travel with the state because a
+	// deliberate gate's Options is empty.
 	YesAnswer string
 	NoAnswer  string
+	YesLabel  string
+	NoLabel   string
 }
 
 // answeringQuestionDisplay returns the text the answering dialog shows for q.
@@ -1421,22 +1414,18 @@ func captionLines(a *AnsweringState, q *AnsweringQuestion, contentWidth int) int
 // deliberateHint names what the deliberate keys do and which choice Enter
 // would commit, so the pending choice is legible before it is committed.
 func deliberateHint(a *AnsweringState, q *AnsweringQuestion) string {
-	yes, no := q.YesAnswer, q.NoAnswer
-	if a.Kind.IsRulerConsent() {
-		yes, no = "approve the intent", "cancel the edict"
-	}
-	if yes == "" || no == "" {
+	if q.YesAnswer == "" || q.NoAnswer == "" {
 		// No y/n mapping exists (an unlabelled gate with fewer than two
 		// options): y and n are inert, so the hint names only dismissal.
 		return "⚖ this gate cannot be confirmed by y/n — Esc dismisses"
 	}
 	switch a.deliberateChoice {
 	case "y":
-		return fmt.Sprintf("⚖ y chosen: %s — Enter commits, Esc dismisses", yes)
+		return fmt.Sprintf("⚖ y chosen: %s — Enter commits, Esc dismisses", q.YesLabel)
 	case "n":
-		return fmt.Sprintf("⚖ n chosen: %s — Enter commits, Esc dismisses", no)
+		return fmt.Sprintf("⚖ n chosen: %s — Enter commits, Esc dismisses", q.NoLabel)
 	}
-	return fmt.Sprintf("⚖ y %s, n %s — Enter commits, Esc dismisses", yes, no)
+	return fmt.Sprintf("⚖ y %s, n %s — Enter commits, Esc dismisses", q.YesLabel, q.NoLabel)
 }
 
 // updateAnswering handles key input in answering mode

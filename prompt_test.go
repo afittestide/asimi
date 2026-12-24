@@ -1389,6 +1389,10 @@ func TestUnspecifiedKindAnswersByOwnOptions(t *testing.T) {
 	})
 	_ = prompt.View()
 
+	view := stripANSI(prompt.View())
+	assert.Contains(t, view, "y Option A, n Option B",
+		"an unlabelled deliberate gate must name its own options in the hint")
+
 	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	require.Nil(t, cmd)
 	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
