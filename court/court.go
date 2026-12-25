@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/afittestide/asimi/archive"
+	archivev1 "github.com/afittestide/asimi/archive/v1"
 	courtmcp "github.com/afittestide/asimi/court/mcp"
 	"github.com/afittestide/asimi/court/skills"
 	"github.com/afittestide/asimi/court/tools"
@@ -95,6 +97,13 @@ type Court struct {
 	config *config.CourtConfig
 	runner runners.Runner
 
+	// archive is the Court's durable-record client. It is constructed in Start
+	// from the storage handles the Court already holds, and is the single seam
+	// a remote team archive will later be dialled through (edict 838). Reads
+	// migrated off ./storage route through it; the rest of the tree still uses
+	// storage directly until the follow-up migration lands.
+	archive archive.ArchiveClient
+
 	// username is the Court's ledger-scope identity. It is resolved from the
 	// OS user at construction — never from committed or user config, which a
 	// repository could otherwise use to re-scope the session onto another
@@ -144,7 +153,8 @@ type Court struct {
 	msgChan chan<- runners.Msg
 
 	// idAllocator, if set, allocates new edict IDs instead of local MAX(id)+1.
-	// Used as the seam for external multi-user ID allocators (GitHub Issues / Mandate).
+	// Used as the seam for external multi-user ID allocators (GitHub Issues /
+	// Archive server).
 	idAllocator func() (uint, error)
 
 	ctx    context.Context
@@ -738,6 +748,12 @@ func (s *Court) Start(ctx context.Context) error {
 	}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 
+	// Construct the durable-record client over the storage handles the Court
+	// already holds. Best-effort: a Court without an archive keeps serving the
+	// paths that have not migrated yet, and the failure is visible in the log
+	// rather than silently swallowed.
+	s.initArchive()
+
 	// Reap sandbox containers left by dead processes before this process
 	// starts handing out runners. Runs off the startup path so a slow or
 	// unavailable podman daemon cannot delay the Court. The runner is
@@ -798,6 +814,41 @@ func (s *Court) Start(ctx context.Context) error {
 		"rituals", s.ritualGuard.RitualRegistry().List())
 
 	return nil
+}
+
+// initArchive constructs the Court's durable-record client. It is idempotent:
+// an already-built client is left alone, so a restart path cannot leak a second
+// one.
+func (s *Court) initArchive() {
+	if s == nil || s.archive != nil || s.db == nil {
+		return
+	}
+	client, err := archive.NewLocalArchiveFromGormDB(s.db)
+	if err != nil {
+		s.logger.Warn("failed to construct archive client", "error", err)
+		return
+	}
+	s.archive = client
+}
+
+// ArchiveClient returns the Court's durable-record client, or nil when it was
+// not constructed. Consumers must treat nil as "archive unavailable" rather
+// than reaching for a storage handle.
+func (s *Court) ArchiveClient() archive.ArchiveClient {
+	if s == nil {
+		return nil
+	}
+	return s.archive
+}
+
+// SetArchiveClient installs the durable-record client. It is the seam a remote
+// team archive will use in the follow-up edict, and it lets tests inject a
+// client they can inspect.
+func (s *Court) SetArchiveClient(client archive.ArchiveClient) {
+	if s == nil {
+		return
+	}
+	s.archive = client
 }
 
 // SetRepoInfo sets the repo info on the court and all ministers.
@@ -1286,7 +1337,8 @@ func (s *Court) CourtEdictKey() storage.EdictKey {
 }
 
 // SetEdictIDAllocator installs a custom edict ID allocator (e.g. GitHub Issues
-// or Mandate server). Passing nil restores the default local MAX(id)+1 allocator.
+// or the Archive server). Passing nil restores the default local MAX(id)+1
+// allocator.
 func (s *Court) SetEdictIDAllocator(fn func() (uint, error)) {
 	s.idAllocator = fn
 }
@@ -2673,6 +2725,26 @@ func (s *Court) GetZhengming(requestID string) (*storage.Zhengming, error) {
 		return nil, fmt.Errorf("court not initialized")
 	}
 	var req storage.Zhengming
+	if s.archive != nil {
+		// The pilot read for the archive seam (edict 838). It goes through the
+		// published contract, not a Court-private query, so the follow-up
+		// migration has one fewer caller to move and a remote archive is a
+		// dial change rather than a rewrite.
+		ctx := s.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		resp, err := s.archive.GetZhengming(ctx, &archivev1.GetZhengmingRequest{
+			RequestId: requestID,
+			Username:  s.username,
+			Project:   s.config.Project,
+		})
+		if err != nil {
+			return nil, err
+		}
+		req = archive.ZhengmingFromWire(resp.GetZhengming())
+		return &req, nil
+	}
 	if err := s.db.Where("request_id = ? AND username = ? AND project = ?",
 		requestID, s.username, s.config.Project).First(&req).Error; err != nil {
 		return nil, err

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -12,6 +13,12 @@ import (
 	"gorm.io/gorm"
 	_ "modernc.org/sqlite" // SQLite driver
 )
+
+// ErrNotFound reports that the requested record does not exist. Callers that
+// distinguish "absent" from "broken" (the archive contract maps absent to
+// gRPC NOT_FOUND and everything else to INTERNAL) must test it with
+// errors.Is, because the storage methods below wrap it with context.
+var ErrNotFound = errors.New("record not found")
 
 // DBPath extracts the database file path from a gorm.DB using PRAGMA database_list.
 func DBPath(db *gorm.DB) string {
@@ -858,6 +865,18 @@ func (db *DB) Close() error {
 // Conn returns the underlying database connection
 func (db *DB) Conn() *sql.DB {
 	return db.conn
+}
+
+// NewDBFromConn wraps an existing *sql.DB that has ALREADY had the schema and
+// migrations applied. It exists so code that owns a gorm.DB (the Court) can
+// hand storage's raw-SQL half the same connection rather than opening a second
+// one to the same file, which SQLite handles badly: two pools race on the file
+// lock and PRAGMA busy_timeout is per-connection.
+//
+// It does not run migrations and does not take ownership: closing the returned
+// DB closes the shared pool, exactly as closing the caller's DB would.
+func NewDBFromConn(conn *sql.DB, path string) *DB {
+	return &DB{conn: conn, path: path}
 }
 
 // Path returns the database file path
