@@ -854,6 +854,27 @@ func TestDeliberateAnswerMapping(t *testing.T) {
 	}
 }
 
+// TestDeliberateChoiceHint pins the shared choice wording: the pending choice
+// is named, and no dismissal key is claimed — that clause belongs to each
+// client (client-contract.md §5.3).
+func TestDeliberateChoiceHint(t *testing.T) {
+	got := DeliberateChoiceHint("approve the intent", "cancel the edict", "")
+	if got != "y approve the intent, n cancel the edict" {
+		t.Errorf("unset choice = %q", got)
+	}
+	if got := DeliberateChoiceHint("approve the intent", "cancel the edict", "y"); got != "y chosen: approve the intent" {
+		t.Errorf("pending y = %q", got)
+	}
+	if got := DeliberateChoiceHint("approve the intent", "cancel the edict", "n"); got != "n chosen: cancel the edict" {
+		t.Errorf("pending n = %q", got)
+	}
+	for _, pending := range []string{"", "y", "n"} {
+		if s := DeliberateChoiceHint("a", "b", pending); strings.Contains(s, "dismiss") || strings.Contains(strings.ToLower(s), "esc") {
+			t.Errorf("the shared wording must not name a dismissal key: %q", s)
+		}
+	}
+}
+
 // TestZhengmingKind_UnspecifiedIsNotAutoAnswerable pins the conservative rule:
 // a row with no kind and no recognisable legacy shape must not be guessed at.
 func TestZhengmingKind_UnspecifiedIsNotAutoAnswerable(t *testing.T) {

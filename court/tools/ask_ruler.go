@@ -24,7 +24,7 @@ const (
 	AnswerApproveIntent     = "Approve intent"
 	AnswerCancelEdict       = "Cancel edict"
 	AnswerReject            = "Reject"
-	AnswerChat              = "Chat" // Dismissal sentinel (Esc / explicit cancel)
+	AnswerChat              = "Chat" // Client-side chat option; not a dismissal
 	AnswerApproveAndProceed = "Approve and proceed"
 	AnswerLetMeClarify      = "Let me clarify"
 )

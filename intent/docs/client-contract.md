@@ -428,7 +428,7 @@ the plugins.
 - [ ] Drop chunks for cancelled streams. (§1.5)
 - [ ] Distinguish a replayed terminal ritual event (stale execution identity)
       from the live tab's result. (§4.6)
-- [ ] Render gates by `kind`; refuse bare Enter on consent — a deliberate y/n then Enter, with a legible refusal. (§5.3)
+- [ ] Render gates by `kind`; refuse bare Enter on every deliberate gate — a deliberate y/n then Enter, with a legible refusal. (§5.3)
 - [ ] Serve the approval and editor requests. (§4.8)
 - [ ] On reconnect, compare instance identity before resubmitting a prompt.
       (§5.2)

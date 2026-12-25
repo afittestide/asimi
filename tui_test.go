@@ -6208,6 +6208,30 @@ func TestShowEdictActionMenu_EntersAnsweringMode(t *testing.T) {
 		model.prompt().answering.Questions[0].Options)
 }
 
+// TestEdictActionMenuIsNotADeliberateGate pins the NotARequest half of the
+// deliberate rule: the menu carries no Kind (ZhengmingKindUnspecified answers
+// IsDeliberateAnswer), so only the NotARequest exclusion keeps it an ordinary
+// gate with its option rows and a working Enter.
+func TestEdictActionMenuIsNotADeliberateGate(t *testing.T) {
+	model := newTestModel(t)
+	model.court = &mockCourtClient{}
+
+	showEdictActionMenu(model, 42)
+	state := model.prompt().answering
+	require.NotNil(t, state)
+	assert.True(t, state.NotARequest, "the menu is a local affordance")
+	assert.False(t, state.deliberate(), "the edict action menu is not a deliberate gate")
+	require.Len(t, state.Questions, 1)
+	assert.Len(t, state.Questions[0].Options, 7, "the menu still shows its option rows")
+
+	_ = model.prompt().View() // the gate answers keys only once rendered
+	_, cmd := model.prompt().Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd, "Enter on the menu commits the selected option")
+	msg, ok := cmd().(AnsweredMsg)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Status"}, msg.Answers, "Enter commits the first option")
+}
+
 func TestDispatchEdictAction_Status(t *testing.T) {
 	mock := &mockCourtClient{
 		sealsFn: func() ([]storage.Seal, error) {
@@ -12566,8 +12590,8 @@ func TestGateClassSurvivesOptionReordering(t *testing.T) {
 	require.True(t, ok)
 
 	require.NotNil(t, updated.prompt().answering)
-	assert.True(t, updated.prompt().answering.DeliberateAnswer,
-		"the intent gate is a DeliberateAnswer gate by its kind, whatever the wire order")
+	assert.True(t, updated.prompt().answering.deliberate(),
+		"the intent gate is a deliberate gate by its kind, whatever the wire order")
 	assert.Empty(t, updated.prompt().answering.Questions[0].Options,
 		"a deliberate gate renders no option rows, whatever the wire order")
 	// The answer mapping is bound to the kind, not to the reordered options.
@@ -12724,6 +12748,140 @@ func TestCtrlCOnIntentGateDismissesNotQuits(t *testing.T) {
 	cancelMsg, ok := cmd().(AnsweringCancelMsg)
 	require.True(t, ok, "ctrl+c must emit a dismissal, not an answer")
 	assert.Equal(t, "g", cancelMsg.RequestID)
+}
+
+// TestIntentGateDismissalIsNotAnAnswer is the headline behaviour of this
+// edict for the TUI: dismissing a deliberate gate (Esc / ctrl+c) retires the
+// request through Court.DismissZhengming, submits no answer, and leaves the
+// edict in draft.
+func TestIntentGateDismissalIsNotAnAnswer(t *testing.T) {
+	db := setupTestGormDB(t)
+	cfg := config.DefaultCourtConfig()
+	c := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
+
+	key := storage.EdictKey{ID: 24, Username: config.OSUsername(), Project: cfg.Project}
+	require.NoError(t, db.Create(&storage.Edict{
+		ID: key.ID, Username: key.Username, Project: key.Project, Summary: "Dismiss me",
+	}).Error)
+
+	req := storage.Zhengming{
+		RequestID:  "tui-dismiss",
+		EdictID:    key.ID,
+		Username:   key.Username,
+		Project:    key.Project,
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+		Status:   storage.ZhengmingPending,
+		Priority: storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&req).Error)
+
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.court = c
+
+	nm, _ := model.handleCustomMessages(court.ZhengmingPendingMsg{
+		RequestID:  req.RequestID,
+		EdictKey:   key,
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions:  req.Questions,
+	})
+	m := nm.(TUIModel)
+	_ = m.prompt().View() // a gate answers keys only once rendered
+
+	escModel, cmd := pressKey(t, &m, tea.KeyMsg{Type: tea.KeyEsc})
+	require.NotNil(t, cmd, "esc on a rendered deliberate gate must emit a dismissal")
+	cancelMsg, ok := cmd().(AnsweringCancelMsg)
+	require.True(t, ok, "esc must emit a dismissal, not an answer")
+	require.Equal(t, req.RequestID, cancelMsg.RequestID)
+
+	_, _ = escModel.handleCustomMessages(cancelMsg)
+
+	require.Eventually(t, func() bool {
+		var stored storage.Zhengming
+		if err := db.First(&stored, "request_id = ?", req.RequestID).Error; err != nil {
+			return false
+		}
+		return stored.Status == storage.ZhengmingDismissed
+	}, 3*time.Second, 20*time.Millisecond, "the dismissed gate must be recorded as dismissed")
+
+	var stored storage.Zhengming
+	require.NoError(t, db.First(&stored, "request_id = ?", req.RequestID).Error)
+	assert.Empty(t, stored.Answer, "a dismissal is never submitted as an answer")
+	assert.NotEmpty(t, stored.DispositionReason, "the dismissal carries a reason")
+
+	status, err := storage.NewSealService(db).GetEdictStatus(key)
+	require.NoError(t, err)
+	assert.Equal(t, storage.EdictDraft, status, "a dismissed intent gate leaves the edict in draft")
+}
+
+// TestEscOnOrdinaryGateDismissesNotAnswers pins the other half of "a
+// dismissal is never an answer" (client-contract.md §5.3 rule 4): the prompt's
+// esc arm is not gated on a deliberate gate, so esc on an ordinary gate also
+// retires the request through Court.DismissZhengming rather than submitting the
+// Chat sentinel as an answer.
+func TestEscOnOrdinaryGateDismissesNotAnswers(t *testing.T) {
+	db := setupTestGormDB(t)
+	cfg := config.DefaultCourtConfig()
+	c := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
+
+	key := storage.EdictKey{ID: 25, Username: config.OSUsername(), Project: cfg.Project}
+	req := storage.Zhengming{
+		RequestID:  "tui-ordinary-dismiss",
+		EdictID:    key.ID,
+		Username:   key.Username,
+		Project:    key.Project,
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Proceed?",
+			Summary: "Proceed?",
+			Options: []string{"Yes", "No"},
+		}},
+		Status:   storage.ZhengmingPending,
+		Priority: storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&req).Error)
+
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.court = c
+
+	nm, _ := model.handleCustomMessages(court.ZhengmingPendingMsg{
+		RequestID:  req.RequestID,
+		EdictKey:   key,
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions:  req.Questions,
+	})
+	m := nm.(TUIModel)
+	_ = m.prompt().View() // a gate answers keys only once rendered
+
+	escModel, cmd := pressKey(t, &m, tea.KeyMsg{Type: tea.KeyEsc})
+	require.NotNil(t, cmd, "esc on a rendered ordinary gate must emit a dismissal")
+	cancelMsg, ok := cmd().(AnsweringCancelMsg)
+	require.True(t, ok, "esc must emit a dismissal, not an answer")
+	require.Equal(t, req.RequestID, cancelMsg.RequestID)
+
+	_, _ = escModel.handleCustomMessages(cancelMsg)
+
+	require.Eventually(t, func() bool {
+		var stored storage.Zhengming
+		if err := db.First(&stored, "request_id = ?", req.RequestID).Error; err != nil {
+			return false
+		}
+		return stored.Status == storage.ZhengmingDismissed
+	}, 3*time.Second, 20*time.Millisecond, "the dismissed gate must be recorded as dismissed")
+
+	var stored storage.Zhengming
+	require.NoError(t, db.First(&stored, "request_id = ?", req.RequestID).Error)
+	assert.Empty(t, stored.Answer, "a dismissal is never submitted as an answer")
+	assert.NotEmpty(t, stored.DispositionReason, "the dismissal carries a reason")
 }
 
 // TestEscCancelsRenderedGateInTUI is the acceptance test for BLOCKING 3

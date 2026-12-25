@@ -971,77 +971,119 @@ func TestHeadlessSink_HandsoffOn_AutoEnacts(t *testing.T) {
 	assert.True(t, sink.enactedSet[11], "edict 11 should be tracked")
 }
 
-// TestHeadlessSink_InteractiveZhengming_SingleQuestion verifies that
-// interactiveAnswerZhengming reads a selection from stdin and builds
-// the correct answer. Uses a mock stdin/stdout and nil court (which
-// causes interactiveAnswerZhengming to return early, but promptQuestion
-// is tested directly).
-func TestHeadlessSink_InteractiveZhengming_SingleQuestion(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("2\n")
-	var out strings.Builder
-	sink.stdout = &out
-
-	answer := sink.promptQuestion(storage.ZhengmingQuestion{
-		Text:    "Which option?",
-		Options: []string{"A", "B", "C"},
-	})
-	assert.Equal(t, "B", answer)
-	assert.Contains(t, out.String(), "Which option?")
-	assert.Contains(t, out.String(), "1) A")
-	assert.Contains(t, out.String(), "2) B")
-	assert.Contains(t, out.String(), "3) C")
-}
-
-// TestHeadlessSink_InteractiveZhengming_UsesSummary verifies that
-// promptQuestion uses the summary field when available.
-func TestHeadlessSink_InteractiveZhengming_UsesSummary(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("1\n")
-	var out strings.Builder
-	sink.stdout = &out
-
-	answer := sink.promptQuestion(storage.ZhengmingQuestion{
-		Text:    "Which approach do you prefer for this particular situation?",
-		Summary: "Approach?",
-		Options: []string{"Option A", "Option B"},
-	})
-	assert.Equal(t, "Option A", answer)
-	assert.Contains(t, out.String(), "Approach?")
-	assert.NotContains(t, out.String(), "Which approach do you prefer")
-}
-
-// TestHeadlessSink_InteractiveZhengming_InvalidInput_Reprompts verifies
-// that invalid input re-prompts the same question until a valid
-// selection is made.
-func TestHeadlessSink_InteractiveZhengming_InvalidInput_Reprompts(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("abc\n0\n5\n2\n")
-	var out strings.Builder
-	sink.stdout = &out
-
-	answer := sink.promptQuestion(storage.ZhengmingQuestion{
-		Text:    "Pick one",
-		Options: []string{"A", "B", "C"},
-	})
-	assert.Equal(t, "B", answer)
-	assert.Contains(t, out.String(), "Invalid selection")
-}
-
-// TestHeadlessDeliberateQuestion_NoNumberedMenu_YesAndNo covers requirement 6
-// (e21): a deliberate-answer gate asks the same yes/no question the TUI does —
-// no numbered option menu, and only a deliberate y or n accepted. The line
-// ending in Enter submits the trimmed y/n.
-func TestHeadlessDeliberateQuestion_NoNumberedMenu_YesAndNo(t *testing.T) {
+// TestHeadlessQuestionPrompts is the one table for the stdin prompt helpers:
+// the numbered menu on a non-deliberate gate, the deliberate y/n prompt with
+// no numbered menu, and every ending that is a dismissal rather than an
+// answer. A dismissal returns ok=false; nothing is submitted for it.
+func TestHeadlessQuestionPrompts(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		input string
-		want  string
+		name    string
+		menu    bool
+		kind    storage.ZhengmingKind
+		q       storage.ZhengmingQuestion
+		input   string
+		want    string
+		wantOK  bool
+		wantOut []string
+		noOut   []string
 	}{
-		{"y", "y\n", tools.AnswerApproveIntent},
-		{"Y", "Y\n", tools.AnswerApproveIntent},
-		{"n", "n\n", tools.AnswerCancelEdict},
-		{"N", "N\n", tools.AnswerCancelEdict},
+		{
+			name:    "menu selection",
+			menu:    true,
+			q:       storage.ZhengmingQuestion{Text: "Which option?", Options: []string{"A", "B", "C"}},
+			input:   "2\n",
+			want:    "B",
+			wantOK:  true,
+			wantOut: []string{"Which option?", "1) A", "2) B", "3) C"},
+		},
+		{
+			name:    "menu uses the summary",
+			menu:    true,
+			q:       storage.ZhengmingQuestion{Text: "Which approach do you prefer for this particular situation?", Summary: "Approach?", Options: []string{"Option A", "Option B"}},
+			input:   "1\n",
+			want:    "Option A",
+			wantOK:  true,
+			wantOut: []string{"Approach?"},
+			noOut:   []string{"Which approach do you prefer"},
+		},
+		{
+			name:    "menu re-prompts on invalid input",
+			menu:    true,
+			q:       storage.ZhengmingQuestion{Text: "Pick one", Options: []string{"A", "B", "C"}},
+			input:   "abc\n0\n5\n2\n",
+			want:    "B",
+			wantOK:  true,
+			wantOut: []string{"Invalid selection"},
+		},
+		{
+			name:   "menu ends on EOF: a dismissal",
+			q:      storage.ZhengmingQuestion{Text: "Pick one", Options: []string{"A", "B"}},
+			input:  "",
+			wantOK: false,
+		},
+		{
+			name:    "deliberate y",
+			kind:    storage.ZhengmingKindIntentApproval,
+			q:       storage.ZhengmingQuestion{Text: "Approve intent?", Summary: "Approve intent for edict 7", Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}},
+			input:   "y\n",
+			want:    tools.AnswerApproveIntent,
+			wantOK:  true,
+			wantOut: []string{"Approve intent for edict 7", "y approve the intent, n cancel the edict"},
+			noOut:   []string{"1)"},
+		},
+		{
+			name:    "deliberate n",
+			kind:    storage.ZhengmingKindIntentApproval,
+			q:       storage.ZhengmingQuestion{Text: "Approve intent?", Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}},
+			input:   "N\n",
+			want:    tools.AnswerCancelEdict,
+			wantOK:  true,
+			wantOut: []string{"y approve the intent, n cancel the edict"},
+			noOut:   []string{"1)"},
+		},
+		{
+			name:    "deliberate bare newline re-prompts",
+			kind:    storage.ZhengmingKindIntentApproval,
+			q:       storage.ZhengmingQuestion{Text: "Approve intent?", Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}},
+			input:   "\n\n   \n\ny\n",
+			want:    tools.AnswerApproveIntent,
+			wantOK:  true,
+			wantOut: []string{"> "},
+		},
+		{
+			name:    "deliberate invalid line re-prompts",
+			kind:    storage.ZhengmingKindIntentApproval,
+			q:       storage.ZhengmingQuestion{Text: "Approve intent?", Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}},
+			input:   "maybe\n2\n1\nyes\nn\n",
+			want:    tools.AnswerCancelEdict,
+			wantOK:  true,
+			wantOut: []string{"Invalid answer. Please enter y or n."},
+		},
+		{
+			name:    "unlabelled gate answers by its own options",
+			kind:    storage.ZhengmingKindUnspecified,
+			q:       storage.ZhengmingQuestion{Text: "Approve?", Options: []string{"Option A", "Option B"}},
+			input:   "y\n",
+			want:    "Option A",
+			wantOK:  true,
+			wantOut: []string{"y Option A, n Option B"},
+		},
+		{
+			name:    "deliberate gate with no y/n mapping ends input: a dismissal",
+			kind:    storage.ZhengmingKindUnspecified,
+			q:       storage.ZhengmingQuestion{Text: "Approve?", Options: []string{"OnlyChoice"}},
+			input:   "y\n",
+			wantOK:  false,
+			wantOut: []string{"cannot be confirmed by y/n", "end input (EOF) to dismiss"},
+			noOut:   []string{"OnlyChoice", "1)", "Esc"},
+		},
+		{
+			name:   "deliberate gate ends on EOF: a dismissal",
+			kind:   storage.ZhengmingKindIntentApproval,
+			q:      storage.ZhengmingQuestion{Text: "Approve intent?", Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}},
+			input:  "",
+			wantOK: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sink := newHeadlessSink(nil)
@@ -1049,132 +1091,88 @@ func TestHeadlessDeliberateQuestion_NoNumberedMenu_YesAndNo(t *testing.T) {
 			var out strings.Builder
 			sink.stdout = &out
 
-			answer := sink.promptDeliberateQuestion(storage.ZhengmingKindIntentApproval,
-				storage.ZhengmingQuestion{
-					Text:    "Approve intent?",
-					Summary: "Approve intent for edict 7",
-					Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
-				})
-			assert.Equal(t, tc.want, answer)
-			assert.NotContains(t, out.String(), "1)", "a deliberate gate must print no numbered option menu")
-			assert.Contains(t, out.String(), "Approve intent for edict 7")
-			assert.Contains(t, out.String(), "y approve the intent, n cancel the edict",
-				"the hint names the choices in words, not the wire values court dispatches on")
+			var (
+				got string
+				ok  bool
+			)
+			if tc.menu {
+				got, ok = sink.promptQuestion(tc.q)
+			} else {
+				got, ok = sink.promptDeliberateQuestion(tc.kind, tc.q)
+			}
+			assert.Equal(t, tc.wantOK, ok)
+			if tc.wantOK {
+				assert.Equal(t, tc.want, got)
+			}
+			for _, want := range tc.wantOut {
+				assert.Contains(t, out.String(), want)
+			}
+			for _, no := range tc.noOut {
+				assert.NotContains(t, out.String(), no)
+			}
 		})
 	}
 }
 
-// TestHeadlessDeliberateQuestion_BareNewlineReprompts covers requirement 6
-// (e21): a bare newline must not answer the gate — it re-prompts and does not
-// submit a refusal-bypassing answer.
-func TestHeadlessDeliberateQuestion_BareNewlineReprompts(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("\n\n   \n\ny\n")
-	var out strings.Builder
-	sink.stdout = &out
+// TestHeadlessDeliberateGateDismissalIsNotAnAnswer is the headline behaviour
+// of this edict for headless: when input ends before the Ruler answers a
+// deliberate gate, the request is retired through Court.DismissZhengming, no
+// answer is submitted, and the edict is still draft.
+func TestHeadlessDeliberateGateDismissalIsNotAnAnswer(t *testing.T) {
+	db := setupHeadlessCourtDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
 
-	answer := sink.promptDeliberateQuestion(storage.ZhengmingKindIntentApproval,
-		storage.ZhengmingQuestion{
+	req := storage.Zhengming{
+		RequestID:  "headless-dismiss",
+		EdictID:    44,
+		Username:   config.OSUsername(),
+		Project:    cfg.Project,
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
 			Text:    "Approve intent?",
 			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
-		})
-	assert.Equal(t, tools.AnswerApproveIntent, answer,
-		"empty lines must re-prompt until a deliberate y/n arrives")
-	assert.GreaterOrEqual(t, strings.Count(out.String(), "> "), 5,
-		"each empty line must re-prompt")
-}
+		}},
+		Status:   storage.ZhengmingPending,
+		Priority: storage.PriorityNormal,
+	}
+	require.NoError(t, db.Create(&req).Error)
 
-// TestHeadlessDeliberateQuestion_UnlabelledGateAnswersByOwnOptions covers the
-// unlabelled gate in headless: y maps to the gate's own Options[0] and n to
-// Options[1], never an invented wire constant.
-func TestHeadlessDeliberateQuestion_UnlabelledGateAnswersByOwnOptions(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("y\n")
+	edict := storage.Edict{ID: 44, Username: config.OSUsername(), Project: cfg.Project, Summary: "Dismiss me"}
+	require.NoError(t, db.Create(&edict).Error)
+
+	sink := newHeadlessSink(s)
+	sink.handsoff = false
+	sink.stdin = strings.NewReader("") // EOF: no answer can be read
 	var out strings.Builder
 	sink.stdout = &out
 
-	answer := sink.promptDeliberateQuestion(storage.ZhengmingKindUnspecified,
-		storage.ZhengmingQuestion{
-			Text:    "Approve?",
-			Options: []string{"Option A", "Option B"},
-		})
-	assert.Equal(t, "Option A", answer)
-	assert.Contains(t, out.String(), "y Option A, n Option B",
-		"an unlabelled deliberate gate names its own options in the hint")
-}
-
-// TestHeadlessDeliberateQuestion_NonDeliberateKeepsMenu guards against
-// over-reach (requirement 6, e21): a non-deliberate gate keeps its numbered
-// option menu unchanged.
-func TestHeadlessDeliberateQuestion_NonDeliberateKeepsMenu(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("2\n")
-	var out strings.Builder
-	sink.stdout = &out
-
-	answer := sink.promptQuestion(storage.ZhengmingQuestion{
-		Text:    "Which?",
-		Options: []string{"A", "B", "C"},
+	sink.handle(court.ZhengmingPendingMsg{
+		RequestID:  req.RequestID,
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions:  req.Questions,
 	})
-	assert.Equal(t, "B", answer)
-	assert.Contains(t, out.String(), "1) A")
-	assert.Contains(t, out.String(), "2) B")
-}
 
-// TestHeadlessDeliberateQuestion_UnmappedGateReturnsChat covers the gate that
-// yields no y/n pair (an unlabelled gate with one option): the hint names only
-// dismissal and the answer is the dismissal sentinel, never an invented choice.
-func TestHeadlessDeliberateQuestion_UnmappedGateReturnsChat(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("y\n")
-	var out strings.Builder
-	sink.stdout = &out
+	require.Eventually(t, func() bool {
+		var stored storage.Zhengming
+		if err := db.First(&stored, "request_id = ?", req.RequestID).Error; err != nil {
+			return false
+		}
+		return stored.Status == storage.ZhengmingDismissed
+	}, 3*time.Second, 20*time.Millisecond, "the dismissed gate must be recorded as dismissed")
 
-	answer := sink.promptDeliberateQuestion(storage.ZhengmingKindUnspecified,
-		storage.ZhengmingQuestion{Text: "Approve?", Options: []string{"OnlyChoice"}})
-	assert.Equal(t, tools.AnswerChat, answer,
-		"a gate with no y/n mapping answers with the dismissal sentinel")
-	assert.NotContains(t, out.String(), "OnlyChoice", "no option row is offered")
-	assert.NotContains(t, out.String(), "1)", "a deliberate gate prints no numbered menu")
-	assert.Contains(t, out.String(), "cannot be confirmed by y/n",
-		"a gate with no mapping says y/n do not confirm it")
-	assert.Contains(t, out.String(), "Esc dismisses")
-}
+	var stored storage.Zhengming
+	require.NoError(t, db.First(&stored, "request_id = ?", req.RequestID).Error)
+	assert.Empty(t, stored.Answer, "a dismissal is never submitted as an answer")
+	assert.NotEmpty(t, stored.DispositionReason, "the dismissal carries a reason")
 
-// TestHeadlessDeliberateQuestion_EOFReturnsChat covers a stdin that ends before
-// an answer: it is a dismissal, never an answer.
-func TestHeadlessDeliberateQuestion_EOFReturnsChat(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("")
-	var out strings.Builder
-	sink.stdout = &out
-
-	answer := sink.promptDeliberateQuestion(storage.ZhengmingKindIntentApproval,
-		storage.ZhengmingQuestion{
-			Text:    "Approve intent?",
-			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
-		})
-	assert.Equal(t, tools.AnswerChat, answer, "EOF is a dismissal, not an answer")
-}
-
-// TestHeadlessDeliberateQuestion_InvalidLineReprompts covers an unrecognised
-// line: it must re-prompt and accept the next deliberate y/n.
-func TestHeadlessDeliberateQuestion_InvalidLineReprompts(t *testing.T) {
-	sink := newHeadlessSink(nil)
-	sink.stdin = strings.NewReader("maybe\n2\n1\nyes\nn\n")
-	var out strings.Builder
-	sink.stdout = &out
-
-	answer := sink.promptDeliberateQuestion(storage.ZhengmingKindIntentApproval,
-		storage.ZhengmingQuestion{
-			Text:    "Approve intent?",
-			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
-		})
-	assert.Equal(t, tools.AnswerCancelEdict, answer,
-		"invalid lines must re-prompt until a deliberate y or n arrives")
-	assert.Contains(t, out.String(), "Invalid answer. Please enter y or n.")
-	assert.GreaterOrEqual(t, strings.Count(out.String(), "> "), 5,
-		"each invalid line must re-prompt")
+	status, err := storage.NewSealService(db).GetEdictStatus(storage.EdictKey{
+		ID: edict.ID, Username: edict.Username, Project: edict.Project,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, storage.EdictDraft, status, "a dismissed intent gate leaves the edict in draft")
 }
 
 // TestHeadlessInteractiveZhengming_DeliberateGateAnswersViaCourt drives

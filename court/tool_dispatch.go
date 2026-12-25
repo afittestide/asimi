@@ -141,7 +141,10 @@ func (s *Court) recordZhengmingPresented(requestID, ministerID string, kind stor
 	}
 }
 
-// WaitForZhengming blocks until the zhengming answer arrives or ctx is cancelled.
+// WaitForZhengming blocks until the zhengming answer arrives, the request is
+// dismissed, or ctx is cancelled. A dismissal (CancelZhengmingDispatch) closes
+// the dispatch channel and returns ErrZhengmingDismissed, so a parked ritual is
+// released at once rather than left waiting for a restart.
 func (s *Court) WaitForZhengming(ctx context.Context, requestID string) (string, error) {
 	ch := make(chan ZhengmingAnswer, 1)
 	s.zhengming.mu.Lock()
@@ -155,7 +158,10 @@ func (s *Court) WaitForZhengming(ctx context.Context, requestID string) (string,
 	}()
 
 	select {
-	case answer := <-ch:
+	case answer, ok := <-ch:
+		if !ok {
+			return "", ErrZhengmingDismissed
+		}
 		return answer.Answer, nil
 	case <-ctx.Done():
 		return "", ctx.Err()
@@ -166,8 +172,8 @@ func (s *Court) WaitForZhengming(ctx context.Context, requestID string) (string,
 // Returns true if the answer was delivered.
 func (s *Court) DeliverZhengmingAnswer(answer ZhengmingAnswer) bool {
 	s.zhengming.mu.Lock()
+	defer s.zhengming.mu.Unlock()
 	ch, ok := s.zhengming.pending[answer.RequestID]
-	s.zhengming.mu.Unlock()
 	if !ok {
 		return false
 	}
@@ -179,15 +185,20 @@ func (s *Court) DeliverZhengmingAnswer(answer ZhengmingAnswer) bool {
 	}
 }
 
-// CancelZhengmingDispatch cancels a pending zhengming wait, unblocking
-// WaitForZhengming by deleting the channel from the pending map.
+// CancelZhengmingDispatch releases a pending zhengming wait: the dispatch
+// channel is closed under the dispatch lock, which unblocks WaitForZhengming
+// with ErrZhengmingDismissed. Holding the lock means DeliverZhengmingAnswer can
+// never send on a closed channel.
 func (s *Court) CancelZhengmingDispatch(requestID string) {
 	if s == nil || s.zhengming == nil {
 		return
 	}
 	s.zhengming.mu.Lock()
 	defer s.zhengming.mu.Unlock()
-	delete(s.zhengming.pending, requestID)
+	if ch, ok := s.zhengming.pending[requestID]; ok {
+		delete(s.zhengming.pending, requestID)
+		close(ch)
+	}
 }
 
 // --- MinisterConsultant (tools.MinisterConsultant) ---

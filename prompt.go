@@ -92,12 +92,6 @@ type AnsweringState struct {
 	Questions []AnsweringQuestion
 	Answers   []string // collected answers
 	Current   int      // index of current question being answered
-	// DeliberateAnswer marks a gate that must be answered deliberately — true
-	// for every kind whose IsDeliberateAnswer() holds (the Ruler consent gate
-	// and an unlabelled gate, which fails closed). The answer is chosen with y
-	// or n and committed with Enter, so consent cannot be given by accident
-	// (R2, e1138): a bare Enter never answers a deliberate gate.
-	DeliberateAnswer bool
 	// deliberateChoice is the y or n the Ruler has chosen but not yet
 	// committed with Enter. It is shown in the hint so the pending choice is
 	// visible before it is committed.
@@ -127,7 +121,7 @@ type AnsweringState struct {
 //
 // Both HandleZhengmingPending and the tab-suppression probe use it, so the probe
 // prices exactly the state the renderer draws. Building a partial synthetic
-// state (no "Chat" option, no DeliberateAnswer bit) is off by the lines those
+// state (no "Chat" option, no Kind) is off by the lines those
 // two cost and produces a probe that disagrees with the dialog it predicts
 // (e1146).
 func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
@@ -149,13 +143,20 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 		}
 	}
 	return &AnsweringState{
-		RequestID:        msg.RequestID,
-		Title:            fmt.Sprintf("Zhengming: %s asks", msg.MinisterID),
-		Questions:        aq,
-		Answers:          make([]string, len(aq)),
-		DeliberateAnswer: deliberate,
-		Kind:             msg.Kind,
+		RequestID: msg.RequestID,
+		Title:     fmt.Sprintf("Zhengming: %s asks", msg.MinisterID),
+		Questions: aq,
+		Answers:   make([]string, len(aq)),
+		Kind:      msg.Kind,
 	}
+}
+
+// deliberate reports whether the state is a gate that must be answered
+// deliberately: a Court request (not a local affordance) whose kind answers
+// deliberately. Kind is the single source of truth; the NotARequest exclusion
+// keeps the edict action menu — which carries no kind — an ordinary menu.
+func (a *AnsweringState) deliberate() bool {
+	return a != nil && !a.NotARequest && a.Kind.IsDeliberateAnswer()
 }
 
 // AnsweringQuestion holds a single question with selectable options
@@ -226,13 +227,12 @@ func answeringDocumentBudget(a *AnsweringState, q *AnsweringQuestion, contentWid
 	if optionWidth <= 0 {
 		optionWidth = 1
 	}
-	// title + blank, then the options, then the deliberate-answer caption/hint.
+	// title + blank, then the options, then the deliberate-answer hint.
 	h := a.renderMax - 2
 	for _, opt := range q.Options {
 		h -= countVisualLines(wordwrap.String(opt, optionWidth))
 	}
-	h -= captionLines(a, q, contentWidth)
-	if a.DeliberateAnswer {
+	if a.deliberate() {
 		h -= countVisualLines(wordwrap.String(deliberateHint(a, q), contentWidth))
 	}
 	if h < 1 {
@@ -474,9 +474,8 @@ func (p *PromptComponent) CalculateDesiredHeight() int {
 			h += countVisualLines(wordwrap.String(opt, optionWidth))
 		}
 
-		// The deliberate-answer caption and hint, when the gate requires them.
-		h += captionLines(p.answering, &q, contentWidth)
-		if p.answering.DeliberateAnswer {
+		// The deliberate-answer hint, when the gate requires it.
+		if p.answering.deliberate() {
 			h += countVisualLines(wordwrap.String(deliberateHint(p.answering, &q), contentWidth))
 		}
 
@@ -727,7 +726,7 @@ func (p *PromptComponent) ActiveAnsweringRequest() string {
 func (p *PromptComponent) RenderedDeliberateAnswer() bool {
 	return p.answering != nil &&
 		p.answering.RequestID == p.renderedAnsweringRequest &&
-		p.answering.DeliberateAnswer
+		p.answering.deliberate()
 }
 
 // OpenAnsweringRequests returns the IDs of every state this prompt holds — the
@@ -1363,10 +1362,6 @@ func (p PromptComponent) viewAnswering() string {
 	// budget the height calculation used (R5, e1146).
 	a.renderMax = p.MaxHeight
 	displayText := answeringQuestionDisplay(a, &q, contentWidth)
-	if caption := deliberateCaption(a, &q); caption != "" {
-		b.WriteString(wordwrap.String(caption, contentWidth))
-		b.WriteByte('\n')
-	}
 	b.WriteString(displayText)
 	b.WriteByte('\n')
 
@@ -1385,7 +1380,7 @@ func (p PromptComponent) viewAnswering() string {
 
 	// A gate that must be answered deliberately names what y, n, Enter and
 	// Esc do, so the pending choice is visible before it is committed.
-	if a.DeliberateAnswer {
+	if a.deliberate() {
 		b.WriteByte('\n')
 		b.WriteString(lipgloss.NewStyle().Bold(true).Render(wordwrap.String(deliberateHint(a, &q), contentWidth)))
 	}
@@ -1393,39 +1388,17 @@ func (p PromptComponent) viewAnswering() string {
 	return p.Style.Render(b.String())
 }
 
-// deliberateCaption returns the gate's wire Summary as a caption line of its
-// own for a gate answered deliberately, or "" when there is none.
-func deliberateCaption(a *AnsweringState, q *AnsweringQuestion) string {
-	if a == nil || !a.DeliberateAnswer || q == nil || q.Summary == "" {
-		return ""
-	}
-	return q.Summary
-}
-
-// captionLines is the number of rendered lines the caption occupies, 0 when
-// there is no caption.
-func captionLines(a *AnsweringState, q *AnsweringQuestion, contentWidth int) int {
-	if deliberateCaption(a, q) == "" {
-		return 0
-	}
-	return countVisualLines(wordwrap.String(deliberateCaption(a, q), contentWidth))
-}
-
 // deliberateHint names what the deliberate keys do and which choice Enter
-// would commit, so the pending choice is legible before it is committed.
+// would commit, so the pending choice is legible before it is committed. The
+// choice wording is shared with headless; the dismissal key is the TUI's own
+// (client-contract.md §5.3).
 func deliberateHint(a *AnsweringState, q *AnsweringQuestion) string {
 	if q.YesAnswer == "" || q.NoAnswer == "" {
 		// No y/n mapping exists (an unlabelled gate with fewer than two
 		// options): y and n are inert, so the hint names only dismissal.
-		return "⚖ this gate cannot be confirmed by y/n — Esc dismisses"
+		return "⚖ this gate cannot be confirmed by y/n — Esc/ctrl+c dismisses"
 	}
-	switch a.deliberateChoice {
-	case "y":
-		return fmt.Sprintf("⚖ y chosen: %s — Enter commits, Esc dismisses", q.YesLabel)
-	case "n":
-		return fmt.Sprintf("⚖ n chosen: %s — Enter commits, Esc dismisses", q.NoLabel)
-	}
-	return fmt.Sprintf("⚖ y %s, n %s — Enter commits, Esc dismisses", q.YesLabel, q.NoLabel)
+	return "⚖ " + storage.DeliberateChoiceHint(q.YesLabel, q.NoLabel, a.deliberateChoice) + " — Enter commits, Esc/ctrl+c dismisses"
 }
 
 // updateAnswering handles key input in answering mode
@@ -1451,19 +1424,19 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 	case "y", "Y":
 		// A deliberate y or n is a pending choice until Enter commits it, so
 		// the choice is visible before it becomes an answer.
-		if !a.DeliberateAnswer || q.YesAnswer == "" {
+		if !a.deliberate() || q.YesAnswer == "" {
 			return p, nil
 		}
 		a.deliberateChoice = "y"
 		return p, nil
 	case "n", "N":
-		if !a.DeliberateAnswer || q.NoAnswer == "" {
+		if !a.deliberate() || q.NoAnswer == "" {
 			return p, nil
 		}
 		a.deliberateChoice = "n"
 		return p, nil
 	case "enter":
-		if a.DeliberateAnswer {
+		if a.deliberate() {
 			// A pending y/n commits the chosen answer; with nothing chosen
 			// Enter is a legible refusal — it commits nothing.
 			if a.deliberateChoice == "y" {
@@ -1482,7 +1455,7 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 		// ctrl+c dismisses a deliberately answered gate and nowhere else; the
 		// TUI routes it here only for a rendered one, exempt from the
 		// double-press quit.
-		if !a.DeliberateAnswer {
+		if !a.deliberate() {
 			return p, nil
 		}
 		return p, func() tea.Msg { return AnsweringCancelMsg{RequestID: a.RequestID} }
@@ -1498,12 +1471,8 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 }
 
 // commitAnswer applies the selected option: Chat arms chat capture, anything
-// else is recorded as the answer. A question with no option rows (a deliberate
-// gate) commits nothing and never indexes an empty slice.
+// else is recorded as the answer.
 func (p PromptComponent) commitAnswer(a *AnsweringState, q *AnsweringQuestion) (PromptComponent, tea.Cmd) {
-	if len(q.Options) == 0 {
-		return p, nil
-	}
 	if q.Options[q.Selected] == "Chat" {
 		requestID := a.RequestID
 		return p, func() tea.Msg {

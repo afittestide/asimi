@@ -361,7 +361,7 @@ This is used when requirements are unclear and the minister needs guidance to pr
 
 The built-in `drafting` ritual reviews a new edict's intent with the Chancellor and then asks the Ruler to decide it. It is triggered automatically by `edict_drafted`.
 
-When the gate opens, the Ruler sees the full intent document and decides it: approve the intent, cancel the edict, or revise the intent in `$EDITOR` — a saved edit becomes the intent, which the Chancellor reviews again before a fresh gate is raised. Dismissing the gate leaves the edict untouched — nothing is answered.
+When the gate opens, the Ruler sees the full intent document and decides it: approve the intent, cancel the edict, or revise the intent in `$EDITOR` — a saved edit becomes the intent, which the Chancellor reviews again before a fresh gate is raised. Dismissing the gate leaves the edict untouched — nothing is answered, and the dismissal itself is a recorded disposition carrying a reason for the ledger.
 
 **Draft guard:** Earth rituals (`swift-strike`, `castle-siege`, `merge-worktree`, etc.) abort up front when invoked on a `draft` edict — only `drafting` (and read-only `print-edict`) may run before the Ruler grants the `(ruler, intent)` seal.
 

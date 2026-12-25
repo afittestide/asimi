@@ -320,6 +320,20 @@ func DeliberateAnswerMapping(kind ZhengmingKind, options []string) (yes, no, yes
 	return "", "", "", ""
 }
 
+// DeliberateChoiceHint words a deliberate gate's choices for display: what y
+// and n commit (their labels) and which choice, if any, is pending. It says
+// nothing about dismissal — key routing is the client's own contract
+// (client-contract.md §5.3), so each client states its own dismissal key.
+func DeliberateChoiceHint(yesLabel, noLabel, pending string) string {
+	switch pending {
+	case "y":
+		return fmt.Sprintf("y chosen: %s", yesLabel)
+	case "n":
+		return fmt.Sprintf("n chosen: %s", noLabel)
+	}
+	return fmt.Sprintf("y %s, n %s", yesLabel, noLabel)
+}
+
 // IsAutoAnswerable reports whether automation may answer a gate of this kind.
 // The empty kind is deliberately not auto-answerable: an unlabelled gate might
 // be a consent gate written by an older build, and guessing is forbidden.

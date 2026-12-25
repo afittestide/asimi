@@ -3622,7 +3622,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if _, ok := parseEdictActionRequestID(msg.RequestID); ok {
 			return m, reloadEdictsListCmd(&m)
 		}
-		go m.handleAnsweringComplete(AnsweredMsg{RequestID: msg.RequestID, Answers: []string{tools.AnswerChat}})
+		// A dismissal is never an answer: the request is retired through
+		// Court.DismissZhengming with a reason, never submitted as Chat.
+		go m.dismissZhengming(msg.RequestID)
 		return m, nil
 
 	case AnsweringChatMsg:
@@ -5306,6 +5308,17 @@ func (m *TUIModel) handleAnsweringComplete(msg AnsweredMsg) {
 		"court_type", fmt.Sprintf("%T", m.court))
 	if err := m.court.HandleZhengmingResponse(context.Background(), msg.RequestID, answer); err != nil {
 		slog.Error("failed to handle zhengming response", "error", err)
+	}
+}
+
+// dismissZhengming retires a gate the Ruler dismissed (Esc / ctrl+c) without
+// answering it. Runs in a goroutine from the Update loop.
+func (m *TUIModel) dismissZhengming(requestID string) {
+	if m.court == nil {
+		return
+	}
+	if err := m.court.DismissZhengming(requestID, "court: dismissed by ruler"); err != nil {
+		slog.Error("failed to dismiss zhengming", "request_id", requestID, "error", err)
 	}
 }
 
