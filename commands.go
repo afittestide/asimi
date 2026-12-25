@@ -901,7 +901,7 @@ func handleTabNewCommand(model *TUIModel, args []string) tea.Cmd {
 		if _, ok := defsByID[string(active.Type)]; ok && active.EdictID == 0 {
 			ministerID = string(active.Type)
 		}
-		addMinisterTab(model, defsByID, ministerID)
+		addMinisterTab(model, ministerID)
 		return nil
 	}
 
@@ -919,7 +919,7 @@ func handleTabNewCommand(model *TUIModel, args []string) tea.Cmd {
 		// Treat as minister name — accept any minister known from defs
 		// or registered on the court.
 		if _, ok := defsByID[target]; ok || (model.court != nil && model.court.HasMinister(target)) {
-			addMinisterTab(model, defsByID, target)
+			addMinisterTab(model, target)
 		} else {
 			model.commandLine.AddToast(fmt.Sprintf("Unknown minister: %s", target), "error", time.Second*3)
 		}
@@ -927,16 +927,10 @@ func handleTabNewCommand(model *TUIModel, args []string) tea.Cmd {
 	return nil
 }
 
-// addMinisterTab creates a new tab for the given minister ID, deriving the
-// label from defs (falling back to a capitalized ID), and shows a toast.
-func addMinisterTab(model *TUIModel, defsByID map[string]ministers.MinisterDef, ministerID string) {
-	d := defsByID[ministerID]
-	label := d.Label()
-	if label == "" {
-		label = strings.ToUpper(ministerID[:1]) + ministerID[1:]
-	}
-	target := model.tabs.UniqueTarget(ministerID)
-	tab := model.tabs.Add(label, TabType(ministerID), target)
+// addMinisterTab opens a tab for the given minister ID and shows a toast with
+// the tab's final label.
+func addMinisterTab(model *TUIModel, ministerID string) {
+	tab := model.tabs.OpenMinisterTab(ministerID)
 	model.commandLine.AddToast(fmt.Sprintf("Opened %s tab", tab.Label), "success", time.Second*2)
 }
 

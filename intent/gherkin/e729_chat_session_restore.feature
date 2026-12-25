@@ -72,6 +72,14 @@ Feature: Edict Chat Session Restoration — User Prompt Visibility
     When a session is selected with TabType "chancellor"
     Then the active tab switches to the chancellor tab
     And currentEdictKey is cleared
-    And RestoreMinisterSession is called without a channel ID
+    And RestoreMinisterSession is called with the active tab as its channel ID
     And no prompt is submitted
     And a toast confirms "Resumed session from"
+
+  Scenario: Normal session resume onto a suffixed tab uses that tab's target as the channel
+    Given no pending edict prompt or key
+    And the current active tab is the secretary tab
+    And the chancellor tab already has history
+    When a session is selected with TabType "chancellor"
+    Then the active tab switches to the chancellor tab
+    And RestoreMinisterSession is called with channel ID "chancellor-2"

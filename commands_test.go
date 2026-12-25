@@ -917,12 +917,8 @@ func TestAddMinisterTab_ToastReportsFinalLabel(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 	model.commandLine.ClearToasts()
-	defs, err := ministers.LoadMinisters()
-	require.NoError(t, err)
-	defsByID := ministers.LookupMap(defs)
-
 	// Secretary already has a default tab, so the new one is suffixed.
-	addMinisterTab(model, defsByID, ministers.Secretary)
+	addMinisterTab(model, ministers.Secretary)
 
 	toasts := model.commandLine.ActiveToasts()
 	require.Len(t, toasts, 1)
@@ -932,7 +928,7 @@ func TestAddMinisterTab_ToastReportsFinalLabel(t *testing.T) {
 	require.NotNil(t, model.tabs.TabByTarget("secretary-2"))
 
 	// A second duplicate advances the suffix, and the toast follows it.
-	addMinisterTab(model, defsByID, ministers.Secretary)
+	addMinisterTab(model, ministers.Secretary)
 	toasts = model.commandLine.ActiveToasts()
 	require.Len(t, toasts, 2)
 	assert.Equal(t, "Opened Secretary 3 tab", toasts[1].Message)

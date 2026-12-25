@@ -368,8 +368,24 @@ func registerEdictChatStepDefs(ctx *godog.ScenarioContext, t *testing.T) {
 		return nil
 	})
 
-	ctx.Step(`^RestoreMinisterSession is called without a channel ID$`, func() error {
+	ctx.Step(`^RestoreMinisterSession is called with the active tab as its channel ID$`, func() error {
 		assert.Len(t, s.mock.restoreMinisterSessions, 1)
+		require.Len(t, s.mock.restoreMinisterSessionChannels, 1)
+		assert.Equal(t, "chancellor", s.mock.restoreMinisterSessionChannels[0])
+		return nil
+	})
+
+	ctx.Step(`^the chancellor tab already has history$`, func() error {
+		chancellor := s.model.tabs.TabByTarget("chancellor")
+		require.NotNil(t, chancellor)
+		chancellor.Content.Chat.Clear()
+		chancellor.Content.Chat.AddUserMessage("earlier chancellor history")
+		return nil
+	})
+
+	ctx.Step(`^RestoreMinisterSession is called with channel ID "([^"]*)"$`, func(channel string) error {
+		require.Len(t, s.mock.restoreMinisterSessionChannels, 1)
+		assert.Equal(t, channel, s.mock.restoreMinisterSessionChannels[0])
 		return nil
 	})
 }

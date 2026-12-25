@@ -3959,18 +3959,20 @@ type mockCourtClient struct {
 	ensureWorktreeFn   func(uint) (string, error)
 	ensuredWorktreeIDs []uint
 
-	setIntentFn             func(uint, string) error
-	snapshot                court.Snapshot
-	getZhengmingFn          func(string) (*storage.Zhengming, error)
-	dismissZhengmingFn      func(string, string) error
-	dismissedZhengming      []dismissedZhengming
-	submitPromptTarget      string
-	submitPromptMsg         string
-	submitPromptChanID      string
-	submitPromptEdictKey    storage.EdictKey
-	submitPromptCalls       int
-	resetMinisterSessionIDs []string
-	restoreMinisterSessions []string
+	setIntentFn                    func(uint, string) error
+	snapshot                       court.Snapshot
+	getZhengmingFn                 func(string) (*storage.Zhengming, error)
+	dismissZhengmingFn             func(string, string) error
+	dismissedZhengming             []dismissedZhengming
+	submitPromptTarget             string
+	submitPromptMsg                string
+	submitPromptChanID             string
+	submitPromptEdictKey           storage.EdictKey
+	submitPromptCalls              int
+	resetMinisterSessionIDs        []string
+	restoreMinisterSessions        []string
+	restoreMinisterSessionChannels []string
+	restoreMinisterSessionErr      error
 
 	// `:!` shell command harness (issues #169/#170): shellCalls records
 	// every RunShellCommand; runShellFn overrides the default blocking
@@ -4193,7 +4195,12 @@ func (m *mockCourtClient) ResetMinisterSession(id string, channelID ...string) {
 
 func (m *mockCourtClient) RestoreMinisterSession(tabType string, msgs []schemas.ChatMessage, channelID ...string) error {
 	m.restoreMinisterSessions = append(m.restoreMinisterSessions, tabType)
-	return nil
+	channel := ""
+	if len(channelID) > 0 {
+		channel = channelID[0]
+	}
+	m.restoreMinisterSessionChannels = append(m.restoreMinisterSessionChannels, channel)
+	return m.restoreMinisterSessionErr
 }
 
 func (m *mockCourtClient) SessionSeams() ([]config.Seam, error) {
@@ -6352,11 +6359,14 @@ func TestHandleSessionSelected_SwitchesToSessionTab(t *testing.T) {
 
 func TestHandleSessionSelected_EmptyTabTypeStaysOnCurrentTab(t *testing.T) {
 	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
 	model.tabs.DismissWelcome()
 
-	// Start on the chancellor tab
-	model.tabs.SwitchToTabType("secretary")
-	require.Equal(t, "secretary", string(model.tabs.ActiveTab().Type))
+	// Start on a non-secretary tab so a switch to the default would be visible
+	model.tabs.SwitchToTabType("forge")
+	require.Equal(t, "forge", string(model.tabs.ActiveTab().Type))
+	before := len(model.tabs.tabs)
 
 	// Session with no TabType — should not switch
 	session := &court.Session{
@@ -6365,8 +6375,14 @@ func TestHandleSessionSelected_EmptyTabTypeStaysOnCurrentTab(t *testing.T) {
 	}
 	model.handleSessionSelected(session)
 
-	assert.Equal(t, "secretary", string(model.tabs.ActiveTab().Type),
+	assert.Equal(t, "forge", string(model.tabs.ActiveTab().Type),
 		"empty TabType should not cause a tab switch")
+	assert.Len(t, model.tabs.tabs, before, "empty TabType should not open a tab")
+
+	// The history is filed under the resolved secretary type with no channel,
+	// never under the active forge tab's target.
+	assert.Equal(t, []string{"secretary"}, mock.restoreMinisterSessions)
+	assert.Equal(t, []string{""}, mock.restoreMinisterSessionChannels)
 }
 
 func TestHandleSessionSelected_NilSessionIsNoOp(t *testing.T) {
@@ -8077,6 +8093,8 @@ func TestHandleSessionSelected_RitualTabRestoration(t *testing.T) {
 	// Should have called RestoreMinisterSession
 	require.Len(t, mock.restoreMinisterSessions, 1)
 	assert.Equal(t, "chancellor", mock.restoreMinisterSessions[0])
+	require.Len(t, mock.restoreMinisterSessionChannels, 1)
+	assert.Equal(t, "e647", mock.restoreMinisterSessionChannels[0])
 
 	// Should have submitted the pending prompt
 	assert.Equal(t, 1, mock.submitPromptCalls)
@@ -8124,6 +8142,8 @@ func TestHandleSessionSelected_NormalResumeUnchanged(t *testing.T) {
 	// Should have called RestoreMinisterSession
 	require.Len(t, mock.restoreMinisterSessions, 1)
 	assert.Equal(t, "chancellor", mock.restoreMinisterSessions[0])
+	require.Len(t, mock.restoreMinisterSessionChannels, 1)
+	assert.Equal(t, "chancellor", mock.restoreMinisterSessionChannels[0])
 
 	// Should NOT have submitted a prompt
 	assert.Equal(t, 0, mock.submitPromptCalls)
@@ -8183,6 +8203,8 @@ func TestHandleSessionSelected_RitualTabRestoration_ShowsUserMessage(t *testing.
 		}
 	}
 	assert.True(t, foundOriginal, "expected original session messages to be rebuilt in chat")
+	require.Len(t, mock.restoreMinisterSessionChannels, 1)
+	assert.Equal(t, "e647", mock.restoreMinisterSessionChannels[0])
 
 	// Pending fields should be cleared
 	assert.Empty(t, model.pendingPrompt)
@@ -8223,6 +8245,8 @@ func TestHandleSessionSelected_EdictRestoreChatAction(t *testing.T) {
 	// Should have called RestoreMinisterSession with channelID
 	require.Len(t, mock.restoreMinisterSessions, 1)
 	assert.Equal(t, "chancellor", mock.restoreMinisterSessions[0])
+	require.Len(t, mock.restoreMinisterSessionChannels, 1)
+	assert.Equal(t, "e647", mock.restoreMinisterSessionChannels[0])
 
 	// Should NOT have submitted a prompt (Chat action restores without submitting)
 	assert.Equal(t, 0, mock.submitPromptCalls,

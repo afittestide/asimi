@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/afittestide/asimi/court"
 	"github.com/afittestide/asimi/internal/ministers"
@@ -409,6 +410,47 @@ func (tm *TabManager) Add(label string, tabType TabType, target string) *Tab {
 	tm.tabs = append(tm.tabs, NewTab(label, tabType, target, newContent))
 	tm.SwitchTo(len(tm.tabs) - 1)
 	return &tm.tabs[len(tm.tabs)-1]
+}
+
+// OpenMinisterTab adds and switches to a new tab for the minister. The label
+// comes from ministers.yaml, falling back to the id with its first letter
+// capitalised.
+func (tm *TabManager) OpenMinisterTab(ministerID string) *Tab {
+	label := ministers.LookupByID(tm.defs, ministerID).Label()
+	if label == "" && ministerID != "" {
+		label = strings.ToUpper(ministerID[:1]) + ministerID[1:]
+	}
+	return tm.Add(label, TabType(ministerID), tm.UniqueTarget(ministerID))
+}
+
+// ReusableTab returns the index of a tab of tabType that can take a resumed
+// session without losing anything: it is not streaming and holds no history
+// beyond its greeting. The active tab is preferred. ok is false if none fits.
+func (tm *TabManager) ReusableTab(tabType TabType) (index int, ok bool) {
+	found := -1
+	for i := range tm.tabs {
+		t := &tm.tabs[i]
+		if t.Type != tabType || t.Streaming || tabHasHistory(t) {
+			continue
+		}
+		if i == tm.activeTab {
+			return i, true
+		}
+		if found < 0 {
+			found = i
+		}
+	}
+	return found, found >= 0
+}
+
+// tabHasHistory reports whether the tab holds anything beyond its greeting.
+func tabHasHistory(t *Tab) bool {
+	for _, message := range t.Content.Chat.Messages {
+		if message.Type != MessageTypeGreeting {
+			return true
+		}
+	}
+	return false
 }
 
 // SetLoadSessionFn wires a session-loading function into every tab's

@@ -278,3 +278,152 @@ func TestHandleResumeCommand_ZeroRetentionDoesNotPrune(t *testing.T) {
 	require.Equal(t, "resume-old", sessions[0].ID)
 }
 
+// TestHandleSessionSelected_NonEmptyDestinationOpensNewTab verifies that a
+// resume preserves history in the destination minister tab and routes the
+// restored court session to the new tab's target.
+func TestHandleSessionSelected_NonEmptyDestinationOpensNewTab(t *testing.T) {
+	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
+	model.tabs.DismissWelcome()
+	forge := model.tabs.TabByTarget("forge")
+	forge.Content.Chat.Clear()
+	forge.Content.Chat.AddUserMessage("old forge history")
+	model.tabs.SwitchToTarget("forge")
+	before := len(model.tabs.tabs)
+
+	session := testSession("resume-new-tab", "Hard nut", time.Now(), "resumed answer")
+	session.TabType = "forge"
+	model.handleSessionSelected(session)
+	drainResumePager(model)
+
+	assert.Len(t, model.tabs.tabs, before+1, "resume should open a new tab")
+	assert.Equal(t, "forge-2", model.tabs.ActiveTab().Target, "session should land on a fresh forge tab")
+	assert.Equal(t, "old forge history", model.tabs.TabByTarget("forge").Content.Chat.Messages[0].Content)
+	assert.Equal(t, "resumed answer", model.tabs.ActiveTab().Content.Chat.Messages[0].Content)
+	require.Equal(t, []string{"forge"}, mock.restoreMinisterSessions)
+	require.Equal(t, []string{"forge-2"}, mock.restoreMinisterSessionChannels)
+}
+
+func TestHandleSessionSelected_NonActiveDestinationWithHistoryOpensNewTab(t *testing.T) {
+	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
+	model.tabs.DismissWelcome()
+	forge := model.tabs.TabByTarget("forge")
+	forge.Content.Chat.Clear()
+	forge.Content.Chat.AddUserMessage("old forge history")
+	secretary := model.tabs.TabByTarget("secretary")
+	secretary.Content.Chat.Clear()
+	secretary.Content.Chat.AddUserMessage("secretary work")
+	model.tabs.SwitchToTarget("secretary")
+
+	session := testSession("resume-cross-tab", "Hard nut", time.Now(), "resumed answer")
+	session.TabType = "forge"
+	model.handleSessionSelected(session)
+	drainResumePager(model)
+
+	assert.Equal(t, "forge-2", model.tabs.ActiveTab().Target)
+	assert.Equal(t, "old forge history", model.tabs.TabByTarget("forge").Content.Chat.Messages[0].Content)
+	assert.Equal(t, "secretary work", model.tabs.TabByTarget("secretary").Content.Chat.Messages[0].Content,
+		"resume must not clear the unrelated active tab")
+	assert.Equal(t, "resumed answer", model.tabs.ActiveTab().Content.Chat.Messages[0].Content)
+	require.Equal(t, []string{"forge-2"}, mock.restoreMinisterSessionChannels)
+}
+
+func TestHandleSessionSelected_StreamingDestinationOpensNewTab(t *testing.T) {
+	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
+	model.tabs.DismissWelcome()
+	forge := model.tabs.TabByTarget("forge")
+	forge.Streaming = true
+	model.tabs.SwitchToTarget("secretary")
+	before := len(model.tabs.tabs)
+
+	session := testSession("resume-streaming", "Hard nut", time.Now(), "resumed answer")
+	session.TabType = "forge"
+	model.handleSessionSelected(session)
+	drainResumePager(model)
+
+	assert.Len(t, model.tabs.tabs, before+1, "a streaming destination must not be reused")
+	assert.Equal(t, "forge-2", model.tabs.ActiveTab().Target)
+	assert.True(t, model.tabs.TabByTarget("forge").Streaming, "the streaming tab must be left alone")
+	require.Equal(t, []string{"forge-2"}, mock.restoreMinisterSessionChannels)
+}
+
+func TestHandleSessionSelected_NoSameTypeTabCreatesTab(t *testing.T) {
+	model := newTestModel(t)
+	mock := &mockCourtClient{restoreMinisterSessionErr: fmt.Errorf("minister not found: unknownminister")}
+	model.court = mock
+	model.tabs.DismissWelcome()
+	model.commandLine.ClearToasts()
+	before := len(model.tabs.tabs)
+
+	session := testSession("resume-unknown-minister", "Hard nut", time.Now(), "resumed answer")
+	session.TabType = "unknownminister"
+	model.handleSessionSelected(session)
+	drainResumePager(model)
+
+	assert.Len(t, model.tabs.tabs, before+1, "an unknown minister type should get a new tab")
+	assert.Equal(t, "unknownminister", string(model.tabs.ActiveTab().Type))
+	require.Equal(t, []string{"unknownminister"}, mock.restoreMinisterSessions)
+	require.Equal(t, []string{"unknownminister"}, mock.restoreMinisterSessionChannels)
+
+	// The transcript is shown but the court has no history, so say so.
+	toasts := model.commandLine.ActiveToasts()
+	require.NotEmpty(t, toasts)
+	assert.Equal(t, "error", toasts[0].Type)
+	assert.Contains(t, toasts[0].Message, "minister not found: unknownminister")
+}
+
+func TestHandleSessionSelected_ActiveEmptyTabOfTypeIsPreferred(t *testing.T) {
+	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
+	model.tabs.DismissWelcome()
+	forge := model.tabs.TabByTarget("forge")
+	forge.Content.Chat.Clear()
+	forge.Content.Chat.AddUserMessage("old forge history")
+	model.tabs.SwitchToTarget("forge")
+	model.tabs.Add("Forge", TabType("forge"), model.tabs.UniqueTarget("forge"))
+	forge2 := model.tabs.ActiveTab().Target
+	before := len(model.tabs.tabs)
+
+	session := testSession("resume-active-empty", "Hard nut", time.Now(), "resumed answer")
+	session.TabType = "forge"
+	model.handleSessionSelected(session)
+	drainResumePager(model)
+
+	assert.Len(t, model.tabs.tabs, before, "active empty forge tab should be reused")
+	assert.Equal(t, forge2, model.tabs.ActiveTab().Target)
+	assert.Equal(t, "old forge history", model.tabs.TabByTarget("forge").Content.Chat.Messages[0].Content)
+	require.Equal(t, []string{forge2}, mock.restoreMinisterSessionChannels)
+}
+
+func TestHandleSessionSelected_GreetingOnlyDestinationIsReused(t *testing.T) {
+	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
+	model.tabs.DismissWelcome()
+	forge := model.tabs.TabByTarget("forge")
+	forge.Content.Chat.Clear()
+	forge.Content.Chat.AddGreetingMessage("Welcome to Forge")
+	secretary := model.tabs.TabByTarget("secretary")
+	secretary.Content.Chat.Clear()
+	secretary.Content.Chat.AddUserMessage("secretary work")
+	model.tabs.SwitchToTarget("secretary")
+	before := len(model.tabs.tabs)
+
+	session := testSession("resume-greeting-only", "Hard nut", time.Now(), "resumed answer")
+	session.TabType = "forge"
+	model.handleSessionSelected(session)
+	drainResumePager(model)
+
+	assert.Len(t, model.tabs.tabs, before, "greeting-only destination should be reused")
+	assert.Equal(t, "forge", model.tabs.ActiveTab().Target)
+	assert.Equal(t, "secretary work", secretary.Content.Chat.Messages[0].Content,
+		"switching destination must preserve the previous tab")
+	assert.Equal(t, "resumed answer", forge.Content.Chat.Messages[0].Content)
+	require.Equal(t, []string{"forge"}, mock.restoreMinisterSessionChannels)
+}
