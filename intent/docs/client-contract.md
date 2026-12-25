@@ -112,9 +112,11 @@ half-heard.
 
 A gate is a question the Court cannot proceed without. Its class comes from its
 declared `kind` — never from an option's position, never from the question's
-wording. A consent gate cannot be answered by a keystroke the Ruler could press
-by accident. And a prompt the Court retired (dismissed) must never be rendered
-as the Ruler having spoken.
+wording. A consent gate is answered in two deliberate steps — choose `y` or `n`, then
+Enter — with the pending choice visible before it is committed. A bare Enter
+cannot answer it, and the refusal is legible. A prompt the Court retired
+(dismissed) is never an answer and must never be rendered as the Ruler having
+spoken, nor as a cancellation.
 
 ### 1.8 Power passes only through the mandate
 
@@ -370,19 +372,23 @@ Gates are the Ruler's sovereignty made operational. Four rules are normative.
 
 1. **Class comes from `kind`.** Never from option index, never from wording. A
    `.kind`-blind client once turned a bare Enter into a Ruler seal (e1138).
-2. **Consent requires a deliberate key.** For an intent-approval gate, a bare
-   Enter MUST be refused, and the refusal MUST be legible ("press ctrl+y to
-   consent"). Any key the Ruler cannot press by accident is acceptable; Enter
-   is not.
-3. **"Chat" is a client-side option.** The TUI appends a *Chat* option to every
-   question at render time; it is not on the wire. Choosing it arms the next
-   typed prompt as that gate's answer — the Ruler's question reaches the
-   minister without answering. A client that does not reproduce this is still
-   conforming, but it removes the Ruler's only way to ask what a gate means
-   before deciding.
+2. **Consent requires a deliberate answer.** An intent-approval gate is
+   answered in two steps: a pending choice — `y` to approve, `n` to cancel —
+   then Enter commits it. The pending choice MUST be visible before Enter
+   commits. A bare Enter MUST NOT answer the gate, and the refusal MUST be
+   legible. Dismissal (`Esc`/`ctrl+c`) is never an answer and MUST NOT map to
+   cancellation.
+3. **"Chat" is a client-side option on non-deliberate gates.** A client
+   appends a *Chat* option to every non-deliberate question at render time; it
+   is not on the wire. Choosing it arms the next typed prompt as that gate's
+   answer — the Ruler's question reaches the minister without answering. A
+   deliberate-answer gate offers no Chat row. A client that does not reproduce
+   this is still conforming, but it removes the Ruler's only way to ask what a
+   gate means before deciding.
 4. **Dismissal is not an answer.** Dismissing records that the *Court* retired
-   the prompt. It must never surface as the Ruler having spoken. Likewise a
-   reconnect-triage summary states dispositions written, not intentions.
+   the prompt. It must never surface as the Ruler having spoken, never as a
+   cancellation, and never as an answer. Likewise a reconnect-triage summary
+   states dispositions written, not intentions.
 
 ---
 
@@ -422,7 +428,7 @@ the plugins.
 - [ ] Drop chunks for cancelled streams. (§1.5)
 - [ ] Distinguish a replayed terminal ritual event (stale execution identity)
       from the live tab's result. (§4.6)
-- [ ] Render gates by `kind`; refuse bare Enter on consent. (§5.3)
+- [ ] Render gates by `kind`; refuse bare Enter on every deliberate gate — a deliberate y/n then Enter, with a legible refusal. (§5.3)
 - [ ] Serve the approval and editor requests. (§4.8)
 - [ ] On reconnect, compare instance identity before resubmitting a prompt.
       (§5.2)

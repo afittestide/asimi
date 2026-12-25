@@ -136,6 +136,12 @@ const (
 // has been created and the ritual must block until the ruler answers.
 var ErrZhengmingPending = errors.New("zhengming pending")
 
+// ErrZhengmingDismissed is returned by WaitForZhengming when the pending
+// request was retired without the Ruler answering it (a dismissal). It names
+// the retirement for what it is instead of the generic context.Canceled a
+// released waiter would otherwise report.
+var ErrZhengmingDismissed = errors.New("zhengming dismissed")
+
 // ErrRulerRevisionRequested is returned when the ruler responds to an intent
 // approval gate with freeform revision feedback rather than approving or
 // cancelling. executeStep returns ("", err) so exec.Data["error"] carries the

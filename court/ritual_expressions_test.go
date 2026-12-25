@@ -4828,9 +4828,9 @@ func TestRequestRulerIntentApproval_Outcomes(t *testing.T) {
 	assert.Equal(t, "Approve intent for edict 410: Empty", capturedQuestions[0].Summary)
 	assert.Equal(t, []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict}, capturedQuestions[0].Options)
 
-	// 2. Esc dismissal (AnswerChat) leaves edict in draft untouched.
+	// 2. A dismissal leaves the edict in draft untouched and answers nothing.
 	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
-		return tools.AnswerChat, nil
+		return "", ErrZhengmingDismissed
 	}
 	require.NoError(t, runner.runThenStep(context.Background(), exec, entry))
 	hasSeal, err := storage.NewSealService(db).HasSeal(key, "ruler", "intent")
@@ -4853,6 +4853,30 @@ func TestRequestRulerIntentApproval_Outcomes(t *testing.T) {
 	assert.Equal(t, storage.EventSealGranted, events[0].evType)
 	assert.Equal(t, "ruler", events[0].payload["minister_id"])
 	assert.Equal(t, "intent", events[0].payload["realm"])
+
+	// 3b. A dismissal leaves the edict in draft, grants no seal, cancels
+	// nothing and answers nothing: the then-step returns nil (not an error).
+	dismissEdict := storage.Edict{ID: 412, Username: "testuser", Project: "testproject", Summary: "Dismiss me", Intent: "Draft to dismiss"}
+	require.NoError(t, db.Create(&dismissEdict).Error)
+	dismissKey := storage.EdictKey{ID: 412, Username: "testuser", Project: "testproject"}
+	execDismiss := &RitualExecution{
+		ID: "exec-412", RitualName: "drafting", EdictID: 412, Username: "testuser", Project: "testproject", Data: storage.JSON{},
+	}
+	events = nil
+	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
+		return "", ErrZhengmingDismissed
+	}
+	require.NoError(t, runner.runThenStep(context.Background(), execDismiss, entry))
+	var afterDismiss storage.Edict
+	require.NoError(t, db.Where("id = ?", 412).First(&afterDismiss).Error)
+	assert.Nil(t, afterDismiss.CancelledAt, "a dismissal must not cancel the edict")
+	hasDismissSeal, err := storage.NewSealService(db).HasSeal(dismissKey, "ruler", "intent")
+	require.NoError(t, err)
+	assert.False(t, hasDismissSeal, "a dismissal grants no seal")
+	dismissStatus, err := storage.NewSealService(db).GetEdictStatus(dismissKey)
+	require.NoError(t, err)
+	assert.Equal(t, storage.EdictDraft, dismissStatus, "a dismissed gate leaves the edict in draft")
+	assert.Empty(t, events, "a dismissal emits no seal and no cancellation")
 
 	// 4. Cancel edict sets cancelled_at and emits EventEdictCancelled without error.
 	cancelEdict := storage.Edict{ID: 411, Username: "testuser", Project: "testproject", Summary: "Cancel me", Intent: "Draft to cancel"}

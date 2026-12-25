@@ -312,6 +312,7 @@ func TestHandleZhengmingPendingAppendsChat(t *testing.T) {
 	msg := court.ZhengmingPendingMsg{
 		RequestID:  "zhengming-1",
 		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindClarification,
 		Questions: storage.ZhengmingQuestions{
 			{Text: "Which approach?", Summary: "Approach?", Options: []string{"Option A", "Option B"}},
 			{Text: "Confirm?", Summary: "Confirm?", Options: []string{"Yes", "No"}},
@@ -353,6 +354,7 @@ func TestAnsweringModeChatOption(t *testing.T) {
 	state := &AnsweringState{
 		RequestID: "test-chat-1",
 		Title:     "Zhengming: Sage asks",
+		Kind:      storage.ZhengmingKindClarification,
 		Questions: []AnsweringQuestion{
 			{
 				Text:     "Pick one",
@@ -397,6 +399,7 @@ func TestCalculateDesiredHeightAnsweringMode(t *testing.T) {
 	state := &AnsweringState{
 		RequestID: "test-height-1",
 		Title:     "Zhengming",
+		Kind:      storage.ZhengmingKindClarification,
 		Questions: []AnsweringQuestion{
 			{
 				Text:    "Question?",
@@ -616,6 +619,7 @@ func TestCalculateDesiredHeightAnsweringModeLongOptions(t *testing.T) {
 	state := &AnsweringState{
 		RequestID: "test-long-opts",
 		Title:     "Zhengming",
+		Kind:      storage.ZhengmingKindClarification,
 		Questions: []AnsweringQuestion{
 			{
 				Text:    shortQuestion,
@@ -646,6 +650,7 @@ func TestViewAnsweringHeightMatchesCalculateDesiredHeight(t *testing.T) {
 	state := &AnsweringState{
 		RequestID: "test-view-height",
 		Title:     "Zhengming: Sage asks",
+		Kind:      storage.ZhengmingKindClarification,
 		Questions: []AnsweringQuestion{
 			{
 				Text:    "Which approach do you prefer for handling the edge case?",
@@ -687,6 +692,7 @@ func TestCalculateDesiredHeightAnsweringModeLongQuestion(t *testing.T) {
 
 	state := &AnsweringState{
 		RequestID: "test-long-q",
+		Kind:      storage.ZhengmingKindClarification,
 		Title:     "Zhengming",
 		Questions: []AnsweringQuestion{
 			{
@@ -724,6 +730,7 @@ func TestViewAnsweringHeightMatchesCalculateDesiredHeightLongQuestion(t *testing
 
 	state := &AnsweringState{
 		RequestID: "test-view-long-q",
+		Kind:      storage.ZhengmingKindClarification,
 		Title:     "Zhengming: Sage asks",
 		Questions: []AnsweringQuestion{
 			{
@@ -760,6 +767,7 @@ func TestCalculateDesiredHeightAnsweringModeExplicitNewlineQuestion(t *testing.T
 
 	state := &AnsweringState{
 		RequestID: "test-newline-q",
+		Kind:      storage.ZhengmingKindClarification,
 		Title:     "Zhengming",
 		Questions: []AnsweringQuestion{
 			{
@@ -1220,19 +1228,21 @@ func TestGateNotAnswerableUntilRendered(t *testing.T) {
 	assert.Contains(t, answered.OpenAnsweringRequests(), "invisible-gate",
 		"the gate must still be open and unanswered")
 
-	// Once rendered, it becomes answerable — but only by the deliberate key for
-	// a consent gate (R2).
+	// Once rendered it answers — by an explicit y then Enter, so consent
+	// cannot be given by accident (R2).
 	_ = answered.View()
-	_, ctrlY := answered.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
-	require.NotNil(t, ctrlY, "a rendered consent gate must be answerable by ctrl+y")
-	msg, ok := ctrlY().(AnsweredMsg)
+	answered, cmd = answered.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	require.Nil(t, cmd, "y only records the pending choice; Enter commits it")
+	_, cmd = answered.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd, "a rendered intent gate must be answerable by y then Enter")
+	msg, ok := cmd().(AnsweredMsg)
 	require.True(t, ok)
 	assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
 }
 
 // TestConsentGateRefusesBareEnter is the acceptance test for R2 (e1138): an
-// intent-consent gate is not answerable by a bare Enter. Only the explicit
-// consent key answers it.
+// intent-consent gate is not answerable by a bare Enter. The gate renders no
+// option rows, so Enter with no pending y/n commits nothing at all.
 func TestConsentGateRefusesBareEnter(t *testing.T) {
 	prompt := NewPromptComponent(80, 10)
 	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
@@ -1241,25 +1251,329 @@ func TestConsentGateRefusesBareEnter(t *testing.T) {
 		Kind:       storage.ZhengmingKindIntentApproval,
 		Questions: storage.ZhengmingQuestions{{
 			Text:    "Approve intent?",
-			Summary: "Approve intent?",
+			Summary: "Approve intent for edict 7: short",
 			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
 		}},
 	})
+	require.NotNil(t, prompt.answering)
+	assert.Empty(t, prompt.answering.Questions[0].Options,
+		"a deliberate-answer gate renders no option rows")
 	_ = prompt.View() // render it so it is answerable at all
 
-	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	assert.Nil(t, cmd, "a bare Enter must not answer a consent gate")
-
-	// The refusal is legible: the prompt says what consent requires.
 	view := stripANSI(prompt.View())
-	assert.Contains(t, view, "ctrl+y", "the consent gate must name the deliberate key")
+	assert.NotContains(t, view, "Chat", "a deliberate gate must not offer a Chat row")
 
-	// The explicit key does answer it.
-	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Nil(t, cmd, "a bare Enter commits nothing on a consent gate")
+
+	// The hint is legible: it names what y, n and Esc do.
+	assert.Contains(t, view, "y approve the intent", "the consent gate must name what y does")
+	assert.Contains(t, view, "n cancel the edict", "the consent gate must name what n does")
+	assert.Contains(t, view, "Esc/ctrl+c", "the consent gate must name both keys that dismiss it")
+
+	// An explicit n then Enter cancels; y then Enter approves.
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	require.Nil(t, cmd)
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	require.NotNil(t, cmd)
 	msg, ok := cmd().(AnsweredMsg)
 	require.True(t, ok)
 	assert.Equal(t, []string{tools.AnswerApproveIntent}, msg.Answers)
+
+	prompt = NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "consent-enter",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent for edict 7: short",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	_ = prompt.View()
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	require.Nil(t, cmd)
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	msg, ok = cmd().(AnsweredMsg)
+	require.True(t, ok)
+	assert.Equal(t, []string{tools.AnswerCancelEdict}, msg.Answers)
+}
+
+// TestDeliberateGateWithNoOptionsDoesNotPanic guards requirement 2 (e21): a
+// deliberate gate with zero option rows is a legal state. Cursor keys are a
+// no-op and Enter with no pending choice never indexes the empty slice.
+func TestDeliberateGateWithNoOptionsDoesNotPanic(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "zero-rows",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	_ = prompt.View()
+	require.Empty(t, prompt.answering.Questions[0].Options)
+
+	for _, key := range []tea.KeyMsg{
+		{Type: tea.KeyRunes, Runes: []rune{'j'}},
+		{Type: tea.KeyDown},
+		{Type: tea.KeyRunes, Runes: []rune{'k'}},
+		{Type: tea.KeyUp},
+		{Type: tea.KeyEnter},
+	} {
+		p, cmd := prompt.Update(key)
+		prompt = p
+		assert.Nil(t, cmd, "%s must commit nothing on a zero-option deliberate gate", key.String())
+	}
+	_ = prompt.View()
+	assert.Equal(t, "zero-rows", prompt.ActiveAnsweringRequest(), "the gate stays open")
+}
+
+// TestCursorKeysMoveTheSelectionOnAGateWithOptions cover the k/up and j/down
+// arms for a gate with option rows: the cursor wraps and never divides by zero.
+func TestCursorKeysMoveTheSelectionOnAGateWithOptions(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "rows-cursor",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Proceed?",
+			Options: []string{"Yes", "No"},
+		}},
+	})
+	_ = prompt.View()
+	require.Len(t, prompt.answering.Questions[0].Options, 3) // two wire + Chat
+
+	p, _ := prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	prompt = p
+	assert.Equal(t, 2, prompt.answering.Questions[0].Selected, "k wraps to the last option")
+	p, _ = prompt.Update(tea.KeyMsg{Type: tea.KeyUp})
+	prompt = p
+	assert.Equal(t, 1, prompt.answering.Questions[0].Selected, "up moves back one")
+	p, _ = prompt.Update(tea.KeyMsg{Type: tea.KeyDown})
+	prompt = p
+	assert.Equal(t, 2, prompt.answering.Questions[0].Selected, "down moves forward one")
+}
+
+// TestUnspecifiedKindAnswersByItsOwnOptions asserts an unlabelled gate fails
+// closed: it is a deliberate gate and answers y -> Options[0],
+// n -> Options[1], never an invented wire constant.
+func TestUnspecifiedKindAnswersByOwnOptions(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "unlabelled-answer",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindUnspecified,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve?",
+			Summary: "Unlabelled question",
+			Options: []string{"Option A", "Option B"},
+		}},
+	})
+	_ = prompt.View()
+
+	view := stripANSI(prompt.View())
+	assert.Contains(t, view, "y Option A, n Option B",
+		"an unlabelled deliberate gate must name its own options in the hint")
+
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	require.Nil(t, cmd)
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	msg, ok := cmd().(AnsweredMsg)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Option A"}, msg.Answers, "y maps to the gate's own Options[0]")
+
+	prompt = NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "unlabelled-answer",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindUnspecified,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve?",
+			Summary: "Unlabelled question",
+			Options: []string{"Option A", "Option B"},
+		}},
+	})
+	_ = prompt.View()
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	require.Nil(t, cmd)
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	msg, ok = cmd().(AnsweredMsg)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Option B"}, msg.Answers, "n maps to the gate's own Options[1]")
+}
+
+// TestDeliberateChoiceDoesNotLeakAcrossQuestions guards the invariant that a
+// bare Enter never answers a deliberate gate: the pending y/n is a choice for
+// ONE question and must be spent when that question is committed. On a gate
+// with two questions, a fresh y/n is required for the second.
+func TestDeliberateChoiceDoesNotLeakAcrossQuestions(t *testing.T) {
+	for _, key := range []rune{'y', 'n'} {
+		prompt := NewPromptComponent(80, 10)
+		prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+			RequestID:  "multi-question",
+			MinisterID: "chancellor",
+			Kind:       storage.ZhengmingKindUnspecified,
+			Questions: storage.ZhengmingQuestions{
+				{Text: "First?", Summary: "First?", Options: []string{"A1", "B1"}},
+				{Text: "Second?", Summary: "Second?", Options: []string{"A2", "B2"}},
+			},
+		})
+		_ = prompt.View()
+
+		var p = prompt
+		_, cmd := p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
+		require.Nil(t, cmd)
+		p, cmd = p.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		require.Nil(t, cmd, "%q: the first question is answered; the gate is not finished", key)
+
+		// The second question has had no y/n: a bare Enter must not answer it.
+		p, cmd = p.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		if cmd != nil {
+			if ans, ok := cmd().(AnsweredMsg); ok {
+				t.Fatalf("%q chosen for the first question leaked: a bare Enter on the second answered the gate with %v", key, ans.Answers)
+			}
+		}
+	}
+}
+
+// TestDeliberatePendingChoiceIsVisibleBeforeEnter asserts the Ruler can see
+// which choice Enter would commit before committing it (R2), for both y and n.
+func TestDeliberatePendingChoiceIsVisibleBeforeEnter(t *testing.T) {
+	for _, tc := range []struct {
+		key  rune
+		want []string
+	}{
+		{'y', []string{"y chosen", "approve the intent"}},
+		{'n', []string{"n chosen", "cancel the edict"}},
+	} {
+		t.Run(string(tc.key), func(t *testing.T) {
+			prompt := NewPromptComponent(80, 10)
+			prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+				RequestID:  "visible-choice",
+				MinisterID: "chancellor",
+				Kind:       storage.ZhengmingKindIntentApproval,
+				Questions: storage.ZhengmingQuestions{{
+					Text:    "Approve intent?",
+					Summary: "Approve intent for edict 7: short",
+					Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+				}},
+			})
+			_ = prompt.View()
+
+			var p = prompt
+			_, cmd := p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.key}})
+			require.Nil(t, cmd, "%q only records the pending choice", tc.key)
+			view := stripANSI(p.View())
+			for _, want := range tc.want {
+				assert.Contains(t, view, want,
+					"the pending %q choice must be visible before Enter", tc.key)
+			}
+		})
+	}
+}
+
+// TestYiKeyDoesNotAnswerAnOrdinaryGate asserts y and n are inert on an ordinary
+// gate: only a deliberate gate maps them, and an ordinary gate must not be
+// hijacked by a stray letter.
+func TestYiKeyDoesNotAnswerAnOrdinaryGate(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+		RequestID:  "ordinary-yn",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Proceed?",
+			Summary: "Proceed?",
+			Options: []string{"Yes", "No"},
+		}},
+	})
+	_ = prompt.View()
+
+	var p = prompt
+	for _, key := range []rune{'y', 'n'} {
+		_, cmd := p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
+		require.Nil(t, cmd, "%q must not answer an ordinary gate", key)
+	}
+	_, cmd := p.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	msg, ok := cmd().(AnsweredMsg)
+	require.True(t, ok, "a bare Enter still answers an ordinary gate")
+	assert.Equal(t, []string{"Yes"}, msg.Answers)
+}
+
+// TestCtrlCOnOrdinaryGateIsNotADismissal asserts ctrl+c on an ordinary gate
+// does not dismiss it, at either layer: the TUI key path and the prompt arm
+// both keep ctrl+c's existing meaning for a non-deliberate gate.
+func TestCtrlCOnOrdinaryGateIsNotADismissal(t *testing.T) {
+	msg := court.ZhengmingPendingMsg{
+		RequestID:  "ordinary-ctrlc",
+		MinisterID: "secretary",
+		Kind:       storage.ZhengmingKindClarification,
+		Questions:  storage.ZhengmingQuestions{{Text: "Proceed?", Summary: "Proceed?", Options: []string{"Yes", "No"}}},
+	}
+
+	t.Run("tui key path", func(t *testing.T) {
+		model := newTestModel(t)
+		model.tabs.DismissWelcome()
+		nm, _ := model.handleCustomMessages(msg)
+		m := nm.(TUIModel)
+		_ = m.prompt().View()
+
+		_, cmd := pressKey(t, &m, tea.KeyMsg{Type: tea.KeyCtrlC})
+		if cmd != nil {
+			_, dismissed := cmd().(AnsweringCancelMsg)
+			assert.False(t, dismissed, "ctrl+c must not dismiss an ordinary gate")
+		}
+		assert.Equal(t, "ordinary-ctrlc", m.prompt().ActiveAnsweringRequest(),
+			"the ordinary gate stays open on ctrl+c")
+	})
+
+	t.Run("prompt arm", func(t *testing.T) {
+		prompt := NewPromptComponent(80, 10)
+		prompt.HandleZhengmingPending(msg)
+		_ = prompt.View()
+
+		_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		assert.Nil(t, cmd, "ctrl+c must not dismiss an ordinary gate at the prompt")
+		assert.Equal(t, "ordinary-ctrlc", prompt.ActiveAnsweringRequest(),
+			"the ordinary gate stays open")
+	})
+}
+
+// TestCtrlNRotatesRenderedConsentGate asserts gate rotation stays reachable
+// while a consent gate is up (requirement 5): the deliberate guard covers only
+// y, n and enter, so ctrl+n reaches the prompt and rotates.
+func TestCtrlNRotatesRenderedConsentGate(t *testing.T) {
+	prompt := NewPromptComponent(80, 10)
+	for _, id := range []string{"gate-a", "gate-b"} {
+		prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+			RequestID:  id,
+			MinisterID: "chancellor",
+			Kind:       storage.ZhengmingKindIntentApproval,
+			Questions: storage.ZhengmingQuestions{{
+				Text:    "Approve intent?",
+				Summary: "Approve intent for edict 7: short",
+				Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+			}},
+		})
+	}
+	_ = prompt.View()
+	require.Equal(t, "gate-a", prompt.ActiveAnsweringRequest())
+
+	var p PromptComponent = prompt
+	p, cmd := p.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	require.Nil(t, cmd, "ctrl+n only rotates; it never answers")
+	assert.Equal(t, "gate-b", p.ActiveAnsweringRequest(),
+		"ctrl+n must rotate to the next consent gate")
 }
 
 // TestNonConsentGateStillAnswersWithEnter guards against over-reach: an ordinary
@@ -1328,7 +1642,7 @@ func TestUnrenderedOrdinaryGateIsNotAnswerable(t *testing.T) {
 // TestUnspecifiedKindIsTreatedAsConsent is the acceptance test for BLOCKING 1
 // (e1138): "absent" must never read as "ordinary" at the render point. A gate
 // whose kind is the empty/unspecified value — a legacy row, or a client on a
-// daemon that predates the kind field — renders as a consent gate, so a bare
+// daemon that predates the kind field — is a deliberate gate, so a bare
 // Enter cannot answer it.
 func TestUnspecifiedKindIsTreatedAsConsent(t *testing.T) {
 	prompt := NewPromptComponent(80, 10)
@@ -1343,52 +1657,46 @@ func TestUnspecifiedKindIsTreatedAsConsent(t *testing.T) {
 		}},
 	})
 	require.NotNil(t, prompt.answering)
-	assert.True(t, prompt.answering.Consent,
-		"an unlabelled gate must be treated as consent-requiring, not ordinary")
+	assert.True(t, prompt.answering.deliberate(),
+		"an unlabelled gate must be answered deliberately, not by a bare Enter")
 
 	_ = prompt.View() // render it
 	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	assert.Nil(t, cmd, "a bare Enter must not answer an unlabelled gate")
+	assert.Nil(t, cmd, "a bare Enter commits nothing on an unlabelled gate")
 }
 
-// TestCtrlYOnOrdinaryGateIsInert pins the TRUE contract of ctrl+y on a
-// non-consent gate (e1138) — and corrects the claim its code comment makes.
-//
-// The comment at the `case "ctrl+y":` arm says ctrl+y "is not swallowed —
-// fall through so it behaves as an unbound key rather than disappearing". That
-// is not what the code does: `break` leaves the switch, and the only statement
-// after it is `return p, nil`, so updateAnswering still returns with no command
-// exactly as the previous `return p, nil` did. `break` and `return p, nil` are
-// behaviourally identical here, which is why no test distinguishes them.
-//
-// The real invariant worth holding is the one a future author could break by
-// "fixing" the fall-through: an ordinary gate must not be answered by ctrl+y.
-// Pinned so the mode, the gate and the "no answer" outcome are all asserted.
-func TestCtrlYOnOrdinaryGateIsInert(t *testing.T) {
+// TestUnlabelledGateWithoutOptionsSaysItCannotBeConfirmed asserts a deliberate
+// gate with no y/n mapping (an unlabelled gate carrying fewer than two options)
+// does not advertise y/n as if they worked: y and n are inert, so the hint
+// must say so rather than print empty substitutions.
+func TestUnlabelledGateWithoutOptionsSaysItCannotBeConfirmed(t *testing.T) {
 	prompt := NewPromptComponent(80, 10)
 	prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
-		RequestID:  "ordinary-ctrl-y",
-		MinisterID: "secretary",
-		Kind:       storage.ZhengmingKindClarification,
+		RequestID:  "no-mapping-gate",
+		MinisterID: "chancellor",
 		Questions: storage.ZhengmingQuestions{{
-			Text:    "Proceed?",
-			Summary: "Proceed?",
-			Options: []string{"Yes", "No"},
+			Text:    "Approve intent?",
+			Summary: "Unlabelled question",
+			Options: []string{"OnlyChoice"},
 		}},
 	})
-	_ = prompt.View() // render so the gate is answerable at all
+	require.True(t, prompt.answering.deliberate(), "it still fails closed")
 
-	modeBefore := prompt.ViCurrentMode
-	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
-	require.Nil(t, cmd, "ctrl+y must not answer an ordinary gate")
-	assert.Equal(t, "ordinary-ctrl-y", prompt.ActiveAnsweringRequest(),
-		"the ordinary gate must remain armed after ctrl+y")
-	assert.Equal(t, modeBefore, prompt.ViCurrentMode,
-		"ctrl+y must not change the prompt mode")
+	view := stripANSI(prompt.View())
+	assert.Contains(t, view, "cannot be confirmed by y/n",
+		"the hint must say y/n do not confirm a gate with no mapping")
+	assert.NotContains(t, view, "y , n", "the hint must not print empty substitutions")
+
+	_, cmd := prompt.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	assert.Nil(t, cmd, "y is inert without a mapping")
+	_, cmd = prompt.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Nil(t, cmd, "a bare Enter still commits nothing on a gate with no mapping")
 }
 
-// TestAnsweringPromptConsentGateShowsDocument asserts an intent-approval gate
-// renders the document, not the summary, and that an absent kind fails closed.
+// TestAnsweringPromptConsentGateShowsDocument asserts a deliberate gate shows
+// the document it asks the Ruler to consent to and never replaces it with the
+// wire Summary — the hint keeps the gate legible, the document is the thing
+// consented to (R5, e1146).
 func TestAnsweringPromptConsentGateShowsDocument(t *testing.T) {
 	intent := "# Edict intent\n\nThe full body of the document."
 	summary := "Approve intent for edict 7: tiny summary"
@@ -1409,10 +1717,65 @@ func TestAnsweringPromptConsentGateShowsDocument(t *testing.T) {
 		})
 		view := stripANSI(prompt.View())
 		if strings.Contains(view, "tiny summary") {
-			t.Errorf("kind %q: the prompt must not replace the document with its summary", kind)
+			t.Errorf("kind %q: the wire summary must not appear on a consent gate", kind)
 		}
 		if !strings.Contains(view, "The full body of the document.") {
-			t.Errorf("kind %q: the prompt must show the document", kind)
+			t.Errorf("kind %q: the prompt must show the document in full", kind)
+		}
+	}
+}
+
+// TestDeliberateHintIsWrappedToTheWidthItIsPricedAt pins the sizing invariant
+// the surrounding code states (R5, e1146): the deliberate hint is priced
+// wrapped to contentWidth in answeringDocumentBudget and
+// CalculateDesiredHeight, so it must be rendered wrapped to contentWidth too —
+// the box must not be sized for one line count and drawn as another. Every
+// other line in the box fits inside contentWidth; the hint must as well.
+func TestDeliberateHintIsWrappedToTheWidthItIsPricedAt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind storage.ZhengmingKind
+		opts []string
+		keys []rune
+	}{
+		{"consent", storage.ZhengmingKindIntentApproval, []string{"Approve intent", "Cancel edict"}, nil},
+		{"consent-y-chosen", storage.ZhengmingKindIntentApproval, []string{"Approve intent", "Cancel edict"}, []rune{'y'}},
+		{"consent-n-chosen", storage.ZhengmingKindIntentApproval, []string{"Approve intent", "Cancel edict"}, []rune{'n'}},
+		{"unmapped", storage.ZhengmingKindUnspecified, []string{"Only"}, nil},
+	} {
+		for _, width := range []int{65, 76, 80, 96, 97, 98, 99, 100, 110} {
+			prompt := NewPromptComponent(width, 40)
+			prompt.SetScreenHeight(80)
+			prompt.HandleZhengmingPending(court.ZhengmingPendingMsg{
+				RequestID:  "wrapped-hint",
+				MinisterID: "chancellor",
+				Kind:       tc.kind,
+				Questions: storage.ZhengmingQuestions{{
+					Text:    "Approve intent?",
+					Summary: "Approve intent for edict 7: short",
+					Options: tc.opts,
+				}},
+			})
+			var p PromptComponent = prompt
+			_ = p.View() // the gate answers keys only once rendered
+			for _, k := range tc.keys {
+				p, _ = p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{k}})
+			}
+			view := stripANSI(p.View())
+			lines := strings.Split(view, "\n")
+			if len(lines) < 2 {
+				t.Fatalf("%s width %d: expected a bordered box", tc.name, width)
+			}
+			contentWidth := width - 2
+			for i, line := range lines[1 : len(lines)-1] {
+				inner := strings.TrimPrefix(line, "│")
+				inner = strings.TrimSuffix(inner, "│")
+				inner = strings.TrimRight(inner, " ")
+				if got := len([]rune(inner)); got > contentWidth {
+					t.Errorf("%s width %d: content line %d is %d runes, over contentWidth %d: %q",
+						tc.name, width, i, got, contentWidth, inner)
+				}
+			}
 		}
 	}
 }

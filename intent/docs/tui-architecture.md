@@ -348,6 +348,7 @@ type (
     acceptCompletionMsg   struct{}                   // Accept selected completion
     navigateHistoryMsg    struct{ direction int }    // Navigate history
     yesNoResponseMsg      struct{ answer bool }     // true for yes, false for no
+    AnsweredMsg           struct{ RequestID string; Answers []string } // a gate's deliberate answer, identified by request
     inputResponseMsg      struct{ text string }     // Response from free text input
     apiKeyPromptMsg       struct{ provider string } // Request API key input
     apiKeySavedMsg        struct{ provider string } // API key saved to keyring
@@ -513,7 +514,7 @@ The prompt dynamically adjusts its height based on content:
 - **Minimum (2 lines)**: Empty prompt, single-line content, or scroll mode
 - **Expanded (`ExpandedHeight`, default 10)**: When content spans multiple lines (including wrapped text)
 - **Maximum (50% of screen)**: Hard cap to ensure content area remains usable
-- **Answering mode**: Sized to fit title + question + options (including "Chat" which is part of Options)
+- **Answering mode**: Sized to fit title + question + options (including the client-side "Chat" row on gates that carry options; a deliberate-answer gate renders no option rows)
 
 ### Height Calculation Logic
 

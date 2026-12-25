@@ -1024,16 +1024,39 @@ func (s *headlessSink) autoAnswerZhengming(msg court.ZhengmingPendingMsg) {
 	}()
 }
 
-// interactiveAnswerZhengming prints each question as a numbered menu to
-// stdout, reads the user's selection from stdin, and submits the answers
-// via HandleZhengmingResponse. Invalid input re-prompts the same question.
+// interactiveAnswerZhengming prints each question and reads the user's answer
+// from stdin, then submits the answers via HandleZhengmingResponse. A
+// deliberate-answer gate asks the same yes/no question the TUI does; any other
+// gate keeps its numbered menu. Invalid input re-prompts the same question.
+//
+// If the input ends before an answer is given (EOF, or a deliberate gate with
+// no y/n mapping), that is a dismissal, never an answer: the request is
+// retired through Court.DismissZhengming and nothing is submitted.
 func (s *headlessSink) interactiveAnswerZhengming(msg court.ZhengmingPendingMsg) {
 	if s.court == nil {
 		return
 	}
 	answers := make([]string, len(msg.Questions))
 	for i, q := range msg.Questions {
-		answers[i] = s.promptQuestion(q)
+		var (
+			answer string
+			ok     bool
+		)
+		if msg.Kind.IsDeliberateAnswer() {
+			answer, ok = s.promptDeliberateQuestion(msg.Kind, q)
+		} else {
+			answer, ok = s.promptQuestion(q)
+		}
+		if !ok {
+			slog.Info("headless: interactive zhengming dismissed", "request_id", msg.RequestID)
+			go func() {
+				if err := s.court.DismissZhengming(msg.RequestID, "headless: input ended without an answer"); err != nil {
+					slog.Error("headless: failed to dismiss zhengming", "error", err)
+				}
+			}()
+			return
+		}
+		answers[i] = answer
 	}
 	answer := strings.Join(answers, "; ")
 	slog.Info("headless: interactive zhengming answered", "request_id", msg.RequestID, "answer", answer)
@@ -1044,9 +1067,51 @@ func (s *headlessSink) interactiveAnswerZhengming(msg court.ZhengmingPendingMsg)
 	}()
 }
 
+// promptDeliberateQuestion asks a deliberate-answer gate the same yes/no
+// question the TUI does — no numbered option menu, only a deliberate y or n
+// accepted. A bare newline re-prompts: it never answers the gate. It returns
+// ok=false when no answer can be read — EOF, or a gate with no y/n mapping —
+// which the caller records as a dismissal.
+func (s *headlessSink) promptDeliberateQuestion(kind storage.ZhengmingKind, q storage.ZhengmingQuestion) (answer string, ok bool) {
+	label := q.Text
+	if q.Summary != "" {
+		label = q.Summary
+	}
+	yes, no, yesLabel, noLabel := storage.DeliberateAnswerMapping(kind, q.Options)
+	fmt.Fprintf(s.stdout, "\n%s\n", label)
+	if yes == "" || no == "" {
+		// No y/n mapping exists: y and n are inert, so only ending input
+		// remains — and that is a dismissal, not an answer.
+		fmt.Fprintf(s.stdout, "this gate cannot be confirmed by y/n — end input (EOF) to dismiss\n")
+		return "", false
+	}
+	for {
+		fmt.Fprintf(s.stdout, "%s — type y or n and press Enter (EOF dismisses)\n> ",
+			storage.DeliberateChoiceHint(yesLabel, noLabel, ""))
+
+		var input string
+		_, err := fmt.Fscanln(s.stdin, &input)
+		if err != nil {
+			// EOF: no answer can be read; an empty line re-prompts instead.
+			if err == io.EOF {
+				return "", false
+			}
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(input)) {
+		case "y":
+			return yes, true
+		case "n":
+			return no, true
+		}
+		fmt.Fprintf(s.stdout, "Invalid answer. Please enter y or n.\n")
+	}
+}
+
 // promptQuestion prints a numbered menu for a single question and reads
-// the user's selection from stdin, re-prompting on invalid input.
-func (s *headlessSink) promptQuestion(q storage.ZhengmingQuestion) string {
+// the user's selection from stdin, re-prompting on invalid input. It returns
+// ok=false on end of input (EOF): that is a dismissal, never an answer.
+func (s *headlessSink) promptQuestion(q storage.ZhengmingQuestion) (answer string, ok bool) {
 	label := q.Text
 	if q.Summary != "" {
 		label = q.Summary
@@ -1062,14 +1127,19 @@ func (s *headlessSink) promptQuestion(q storage.ZhengmingQuestion) string {
 		fmt.Fprint(s.stdout, "\n> ")
 
 		var input string
-		fmt.Fscanln(s.stdin, &input)
+		if _, err := fmt.Fscanln(s.stdin, &input); err != nil {
+			if err == io.EOF {
+				return "", false
+			}
+			continue
+		}
 
 		n, err := strconv.Atoi(input)
 		if err != nil || n < 1 || n > len(q.Options) {
 			fmt.Fprintf(s.stdout, "Invalid selection. Please enter a number 1-%d.\n", len(q.Options))
 			continue
 		}
-		return q.Options[n-1]
+		return q.Options[n-1], true
 	}
 }
 

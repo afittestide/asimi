@@ -967,6 +967,15 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, handledCmd
 	}
 
+	// On a rendered consent gate ctrl+c is a dismissal — the edict is left
+	// untouched and nothing is answered — and is exempt from the double-press
+	// quit for that gate only.
+	if keyStr == "ctrl+c" && m.prompt().RenderedDeliberateAnswer() {
+		var cmd tea.Cmd
+		*m.prompt(), cmd = m.prompt().Update(msg)
+		return m, cmd
+	}
+
 	if keyStr == "ctrl+c" {
 		return m.handleCtrlC()
 	}
@@ -1048,15 +1057,30 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// Route ESC to a rendered answering gate before any vi-mode handling. The
-	// PromptComponent binds esc to AnsweringCancelMsg, but the TUI otherwise
-	// consumes "esc" for vi-mode transitions before any key reaches the prompt —
-	// so the consent hint's "or esc to cancel" would be false, and a Ruler
-	// pressing esc would merely toggle vi mode while the gate stayed armed
-	// (e1138). While a gate is on screen, esc belongs to the gate.
+	// PromptComponent binds esc to AnsweringCancelMsg (a dismissal, never an
+	// answer), but the TUI otherwise consumes "esc" for vi-mode transitions
+	// before any key reaches the prompt — so Esc would merely toggle vi mode
+	// while the gate stayed armed (e1138). While a gate is on screen, esc
+	// belongs to the gate.
 	if keyStr == "esc" && m.prompt().ActiveAnsweringRequest() != "" {
 		var cmd tea.Cmd
 		*m.prompt(), cmd = m.prompt().Update(msg)
 		return m, cmd
+	}
+
+	// The deliberate keys of a rendered consent gate reach the dialog before
+	// vi-mode handling: handleViNormalMode intercepts Enter and drops y/n into
+	// its textarea arm, so a gate on screen in normal mode would silently
+	// refuse them. The event does not change m.Mode. Every other key still
+	// reaches its usual handler, so the dialog stays operable. A visible
+	// completion popup keeps the whole key set — including enter.
+	if m.prompt().RenderedDeliberateAnswer() && !m.showCompletionDialog {
+		switch keyStr {
+		case "y", "Y", "n", "N", "enter":
+			var cmd tea.Cmd
+			*m.prompt(), cmd = m.prompt().Update(msg)
+			return m, cmd
+		}
 	}
 
 	// Handle escape key for vi mode transitions BEFORE other escape handling
@@ -1683,9 +1707,21 @@ func (m TUIModel) handleCompletionDialog(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.completions.SelectPrev()
 		return m, nil
 	default:
-		// Any other key press updates the completion list
+		// Any other key press updates the completion list. The deliberate keys
+		// of a rendered gate belong to the popup, not the gate, while the
+		// popup is visible (requirement 7, e21): they reach the prompt's
+		// textarea exactly as they do for any other question.
 		var cmd tea.Cmd
-		*m.prompt(), cmd = m.prompt().Update(msg)
+		switch msg.String() {
+		case "y", "Y", "n", "N":
+			if m.prompt().RenderedDeliberateAnswer() {
+				m.prompt().TextArea, cmd = m.prompt().TextArea.Update(msg)
+				break
+			}
+			*m.prompt(), cmd = m.prompt().Update(msg)
+		default:
+			*m.prompt(), cmd = m.prompt().Update(msg)
+		}
 		if m.completionMode == "file" {
 			files, err := utils.GetFileTree(".")
 			if err == nil {
@@ -3586,7 +3622,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if _, ok := parseEdictActionRequestID(msg.RequestID); ok {
 			return m, reloadEdictsListCmd(&m)
 		}
-		go m.handleAnsweringComplete(AnsweredMsg{RequestID: msg.RequestID, Answers: []string{tools.AnswerChat}})
+		// A dismissal is never an answer: the request is retired through
+		// Court.DismissZhengming with a reason, never submitted as Chat.
+		go m.dismissZhengming(msg.RequestID)
 		return m, nil
 
 	case AnsweringChatMsg:
@@ -5270,6 +5308,17 @@ func (m *TUIModel) handleAnsweringComplete(msg AnsweredMsg) {
 		"court_type", fmt.Sprintf("%T", m.court))
 	if err := m.court.HandleZhengmingResponse(context.Background(), msg.RequestID, answer); err != nil {
 		slog.Error("failed to handle zhengming response", "error", err)
+	}
+}
+
+// dismissZhengming retires a gate the Ruler dismissed (Esc / ctrl+c) without
+// answering it. Runs in a goroutine from the Update loop.
+func (m *TUIModel) dismissZhengming(requestID string) {
+	if m.court == nil {
+		return
+	}
+	if err := m.court.DismissZhengming(requestID, "court: dismissed by ruler"); err != nil {
+		slog.Error("failed to dismiss zhengming", "request_id", requestID, "error", err)
 	}
 }
 

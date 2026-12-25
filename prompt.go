@@ -92,13 +92,10 @@ type AnsweringState struct {
 	Questions []AnsweringQuestion
 	Answers   []string // collected answers
 	Current   int      // index of current question being answered
-	// Consent marks a Ruler consent gate (an intent approval). Such a gate is
-	// answered only by an explicit confirmation key (ctrl+y), never by a bare
-	// Enter: consent cannot be given by accident (R2, e1138).
-	Consent bool
-	// ConsentHint is set when the Ruler pressed a key a consent gate refuses
-	// (a bare Enter) so the prompt can say what deliberate consent looks like.
-	ConsentHint bool
+	// deliberateChoice is the y or n the Ruler has chosen but not yet
+	// committed with Enter. It is shown in the hint so the pending choice is
+	// visible before it is committed.
+	deliberateChoice string
 	// NotARequest marks a local answering state that is not a Court
 	// zhengming request (the edict action menu): it is a UI affordance, not a
 	// decision awaiting the Ruler's answer. Such states are shown but never
@@ -124,15 +121,25 @@ type AnsweringState struct {
 //
 // Both HandleZhengmingPending and the tab-suppression probe use it, so the probe
 // prices exactly the state the renderer draws. Building a partial synthetic
-// state (no "Chat" option, no Consent bit) is off by the lines those two cost
-// and produces a probe that disagrees with the dialog it predicts (e1146).
+// state (no "Chat" option, no Kind) is off by the lines those
+// two cost and produces a probe that disagrees with the dialog it predicts
+// (e1146).
 func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
+	deliberate := msg.Kind.IsDeliberateAnswer()
 	aq := make([]AnsweringQuestion, len(msg.Questions))
 	for i, q := range msg.Questions {
 		aq[i] = AnsweringQuestion{
 			Text:    q.Text,
 			Summary: q.Summary,
-			Options: append(q.Options, "Chat"),
+		}
+		if deliberate {
+			// A deliberate gate renders no option rows; its y/n values and
+			// hint labels come from the one shared mapping.
+			aq[i].YesAnswer, aq[i].NoAnswer, aq[i].YesLabel, aq[i].NoLabel = storage.DeliberateAnswerMapping(msg.Kind, q.Options)
+		} else {
+			// A non-deliberate gate keeps its own rows plus the client-side
+			// Chat row.
+			aq[i].Options = append(q.Options, "Chat")
 		}
 	}
 	return &AnsweringState{
@@ -140,14 +147,16 @@ func answeringStateFromPending(msg court.ZhengmingPendingMsg) *AnsweringState {
 		Title:     fmt.Sprintf("Zhengming: %s asks", msg.MinisterID),
 		Questions: aq,
 		Answers:   make([]string, len(aq)),
-		// Fail closed on an absent kind (R6, e1138): "absent" must never read as
-		// "ordinary". A gate whose class could not be established — a legacy row,
-		// or a client on a daemon that predates the kind field — is treated as
-		// consent-requiring, so it can never be answered by an accidental keypress.
-		// This mirrors IsAutoAnswerable's failure to close on the empty kind.
-		Consent: msg.Kind.IsRulerConsent() || msg.Kind == storage.ZhengmingKindUnspecified,
-		Kind:    msg.Kind,
+		Kind:      msg.Kind,
 	}
+}
+
+// deliberate reports whether the state is a gate that must be answered
+// deliberately: a Court request (not a local affordance) whose kind answers
+// deliberately. Kind is the single source of truth; the NotARequest exclusion
+// keeps the edict action menu — which carries no kind — an ordinary menu.
+func (a *AnsweringState) deliberate() bool {
+	return a != nil && !a.NotARequest && a.Kind.IsDeliberateAnswer()
 }
 
 // AnsweringQuestion holds a single question with selectable options
@@ -156,6 +165,15 @@ type AnsweringQuestion struct {
 	Summary  string   // Short display text; Text is used if empty
 	Options  []string // 2-4 options from LLM; "Other..." appended automatically
 	Selected int      // cursor position (includes "Other..." entry)
+	// YesAnswer and NoAnswer are what a deliberate y or n answer commits,
+	// bound to the gate's kind (or, for an unlabelled gate, to its own
+	// options) and never to an option index. YesLabel and NoLabel are the
+	// hint labels naming those choices; they travel with the state because a
+	// deliberate gate's Options is empty.
+	YesAnswer string
+	NoAnswer  string
+	YesLabel  string
+	NoLabel   string
 }
 
 // answeringQuestionDisplay returns the text the answering dialog shows for q.
@@ -209,13 +227,13 @@ func answeringDocumentBudget(a *AnsweringState, q *AnsweringQuestion, contentWid
 	if optionWidth <= 0 {
 		optionWidth = 1
 	}
-	// title + blank, then the options, then the consent hint.
+	// title + blank, then the options, then the deliberate-answer hint.
 	h := a.renderMax - 2
 	for _, opt := range q.Options {
 		h -= countVisualLines(wordwrap.String(opt, optionWidth))
 	}
-	if a.Consent {
-		h--
+	if a.deliberate() {
+		h -= countVisualLines(wordwrap.String(deliberateHint(a, q), contentWidth))
 	}
 	if h < 1 {
 		h = 1
@@ -237,7 +255,7 @@ func answeringDocumentBudget(a *AnsweringState, q *AnsweringQuestion, contentWid
 //
 // It prices answeringStateFromPending — the same constructor
 // HandleZhengmingPending uses — so the probe cannot disagree with the renderer
-// by omitting the "Chat" option or the Consent hint (both cost lines).
+// by omitting the "Chat" option or the deliberate-answer hint (both cost lines).
 //
 // When the dialog's geometry is not established (no MaxHeight yet) the answer is
 // false: unknown is not evidence that the document fits, so the tab keeps the
@@ -456,9 +474,9 @@ func (p *PromptComponent) CalculateDesiredHeight() int {
 			h += countVisualLines(wordwrap.String(opt, optionWidth))
 		}
 
-		// The consent hint line, when the gate is a consent gate.
-		if p.answering.Consent {
-			h++
+		// The deliberate-answer hint, when the gate requires it.
+		if p.answering.deliberate() {
+			h += countVisualLines(wordwrap.String(deliberateHint(p.answering, &q), contentWidth))
 		}
 
 		if p.MaxHeight > 0 && h > p.MaxHeight {
@@ -700,6 +718,15 @@ func (p *PromptComponent) ActiveAnsweringRequest() string {
 		return ""
 	}
 	return p.answering.RequestID
+}
+
+// RenderedDeliberateAnswer reports whether the prompt is showing a gate that
+// must be answered deliberately and that has actually been drawn. Only such a
+// gate takes y, n, Enter and ctrl+c ahead of the TUI's own handlers.
+func (p *PromptComponent) RenderedDeliberateAnswer() bool {
+	return p.answering != nil &&
+		p.answering.RequestID == p.renderedAnsweringRequest &&
+		p.answering.deliberate()
 }
 
 // OpenAnsweringRequests returns the IDs of every state this prompt holds — the
@@ -1351,19 +1378,27 @@ func (p PromptComponent) viewAnswering() string {
 		}
 	}
 
-	// A consent gate names the deliberate key that gives consent, so the Ruler
-	// is never guessing which keystroke counts. Once a bare Enter has been
-	// refused, say so in the same line.
-	if a.Consent {
+	// A gate that must be answered deliberately names what y, n, Enter and
+	// Esc do, so the pending choice is visible before it is committed.
+	if a.deliberate() {
 		b.WriteByte('\n')
-		hint := "⚖ Consent gate: press ctrl+y to confirm — Enter does not answer"
-		if a.ConsentHint {
-			hint = "⚖ Enter refused: press ctrl+y to confirm your consent, or esc to cancel"
-		}
-		b.WriteString(lipgloss.NewStyle().Bold(true).Render(hint))
+		b.WriteString(lipgloss.NewStyle().Bold(true).Render(wordwrap.String(deliberateHint(a, &q), contentWidth)))
 	}
 
 	return p.Style.Render(b.String())
+}
+
+// deliberateHint names what the deliberate keys do and which choice Enter
+// would commit, so the pending choice is legible before it is committed. The
+// choice wording is shared with headless; the dismissal key is the TUI's own
+// (client-contract.md §5.3).
+func deliberateHint(a *AnsweringState, q *AnsweringQuestion) string {
+	if q.YesAnswer == "" || q.NoAnswer == "" {
+		// No y/n mapping exists (an unlabelled gate with fewer than two
+		// options): y and n are inert, so the hint names only dismissal.
+		return "⚖ this gate cannot be confirmed by y/n — Esc/ctrl+c dismisses"
+	}
+	return "⚖ " + storage.DeliberateChoiceHint(q.YesLabel, q.NoLabel, a.deliberateChoice) + " — Enter commits, Esc/ctrl+c dismisses"
 }
 
 // updateAnswering handles key input in answering mode
@@ -1374,35 +1409,55 @@ func (p PromptComponent) updateAnswering(keyMsg tea.KeyMsg) (PromptComponent, te
 	}
 	q := &a.Questions[a.Current]
 
-	// Option selection mode
+	// Option selection mode. A deliberate gate renders no option rows, so the
+	// cursor keys are a no-op when there is nothing to select.
 	totalOptions := len(q.Options)
 	switch keyMsg.String() {
 	case "j", "down":
-		q.Selected = (q.Selected + 1) % totalOptions
+		if totalOptions > 0 {
+			q.Selected = (q.Selected + 1) % totalOptions
+		}
 	case "k", "up":
-		q.Selected = (q.Selected - 1 + totalOptions) % totalOptions
+		if totalOptions > 0 {
+			q.Selected = (q.Selected - 1 + totalOptions) % totalOptions
+		}
+	case "y", "Y":
+		// A deliberate y or n is a pending choice until Enter commits it, so
+		// the choice is visible before it becomes an answer.
+		if !a.deliberate() || q.YesAnswer == "" {
+			return p, nil
+		}
+		a.deliberateChoice = "y"
+		return p, nil
+	case "n", "N":
+		if !a.deliberate() || q.NoAnswer == "" {
+			return p, nil
+		}
+		a.deliberateChoice = "n"
+		return p, nil
 	case "enter":
-		// A consent gate is answered only by an explicit confirmation key. A
-		// bare Enter is the most incidental key on the keyboard and once became
-		// a Ruler seal meant for something else (e1138). Refuse it and say what
-		// is required, so the refusal is legible rather than a dead key.
-		if a.Consent {
-			a.ConsentHint = true
-			slog.Info("refused bare enter on consent gate", "request_id", a.RequestID, "selected", q.Selected)
+		if a.deliberate() {
+			// A pending y/n commits the chosen answer; with nothing chosen
+			// Enter is a legible refusal — it commits nothing.
+			if a.deliberateChoice == "y" {
+				return p.advanceAnswer(q.YesAnswer)
+			}
+			if a.deliberateChoice == "n" {
+				return p.advanceAnswer(q.NoAnswer)
+			}
 			return p, nil
 		}
 		slog.Info("User hit enter in answering", "selected", q.Selected, "len", len(q.Options))
 		return p.commitAnswer(a, q)
-	case "ctrl+y":
-		// Deliberate consent: only a key the Ruler cannot press by accident.
-		// On a non-consent gate, ctrl+y is not swallowed — fall through so it
-		// behaves as an unbound key rather than disappearing (e1138).
-		if !a.Consent {
-			break
-		}
-		slog.Info("consent gate confirmed explicitly", "request_id", a.RequestID, "selected", q.Selected)
-		return p.commitAnswer(a, q)
 	case "esc":
+		return p, func() tea.Msg { return AnsweringCancelMsg{RequestID: a.RequestID} }
+	case "ctrl+c":
+		// ctrl+c dismisses a deliberately answered gate and nowhere else; the
+		// TUI routes it here only for a rendered one, exempt from the
+		// double-press quit.
+		if !a.deliberate() {
+			return p, nil
+		}
 		return p, func() tea.Msg { return AnsweringCancelMsg{RequestID: a.RequestID} }
 	case "ctrl+n":
 		// Switch to the next open gate (see RotateAnswering).
@@ -1432,6 +1487,9 @@ func (p PromptComponent) advanceAnswer(answer string) (PromptComponent, tea.Cmd)
 	a := p.answering
 	a.Answers[a.Current] = answer
 	a.Current++
+	// The pending y/n is spent by the question it answered: a bare Enter on a
+	// later question must not inherit the previous question's choice (R2, e1138).
+	a.deliberateChoice = ""
 
 	if a.Current >= len(a.Questions) {
 		answers := make([]string, len(a.Answers))

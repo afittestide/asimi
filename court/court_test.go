@@ -3221,8 +3221,9 @@ func TestRitualStepShellSystemEdictUsesRoot(t *testing.T) {
 }
 
 // TestCourt_CancelZhengmingDispatch verifies that CancelZhengmingDispatch
-// removes a pending wait, causing a blocked WaitForZhengming to return
-// without receiving an answer.
+// releases a blocked WaitForZhengming at once: the waiter returns
+// ErrZhengmingDismissed, not a generic context error, and a later answer finds
+// no waiter.
 func TestCourt_CancelZhengmingDispatch(t *testing.T) {
 	db := setupMinisterTestDB(t)
 	cfg := config.DefaultCourtConfig()
@@ -3240,26 +3241,23 @@ func TestCourt_CancelZhengmingDispatch(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	// Cancel the dispatch — the goroutine should NOT return yet because
-	// the channel is deleted but the select is still waiting on ctx.Done().
-	// Only DeliverZhengmingAnswer or ctx cancel unblocks it.
+	// Cancel the dispatch: the waiter is released with a dismissal.
 	s.CancelZhengmingDispatch("cancel-test")
 
-	// DeliverZhengmingAnswer should now return false (no waiter)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrZhengmingDismissed,
+			"a released waiter must be told it was dismissed, not left to hang")
+	case <-time.After(time.Second):
+		t.Fatal("WaitForZhengming should have returned on CancelZhengmingDispatch")
+	}
+
+	// DeliverZhengmingAnswer should now return false (no waiter).
 	delivered := s.DeliverZhengmingAnswer(ZhengmingAnswer{
 		RequestID: "cancel-test",
 		Answer:    "too late",
 	})
 	assert.False(t, delivered, "should return false after CancelZhengmingDispatch")
-
-	// Cancel context to unblock the goroutine
-	cancel()
-	select {
-	case err := <-done:
-		require.Error(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("WaitForZhengming should have returned after cancel")
-	}
 }
 
 // TestCourt_TianLedgerToolWiresOutputLimit guards the court-level config
@@ -5875,6 +5873,43 @@ func TestCourt_DismissZhengming_RecordsDisposition(t *testing.T) {
 	status, err = s.GetSealService().GetEdictStatus(edict.Key())
 	require.NoError(t, err)
 	assert.NotEqual(t, storage.EdictBlocked, status, "a retired prompt no longer blocks ascent")
+}
+
+// TestCourt_DismissZhengming_ReleasesParkedWaiter pins the observable the
+// clients rely on: a deliberate gate dismissed through the sanctioned path
+// must release the ritual parked on it at once, and the waiter must be told
+// it was a dismissal rather than left to hang until restart or a generic
+// context error (edict 24). The disposition write and the release travel
+// together — the row says dismissed and the parked wait ends.
+func TestCourt_DismissZhengming_ReleasesParkedWaiter(t *testing.T) {
+	s, db := newDisposalTestCourt(t)
+	_, reqID := insertPendingAbortPrompt(t, db, "exec-dismissed")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.WaitForZhengming(ctx, reqID)
+		done <- err
+	}()
+	// Let the waiter register before the dismissal.
+	time.Sleep(50 * time.Millisecond)
+
+	require.NoError(t, s.DismissZhengming(reqID, "court: dismissed by ruler"))
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrZhengmingDismissed,
+			"a parked waiter must be released with a dismissal, not a context error")
+	case <-time.After(time.Second):
+		t.Fatal("WaitForZhengming must return when its request is dismissed")
+	}
+
+	var got storage.Zhengming
+	require.NoError(t, db.First(&got, "request_id = ?", reqID).Error)
+	assert.Equal(t, storage.ZhengmingDismissed, got.Status)
+	assert.Equal(t, "court: dismissed by ruler", got.DispositionReason)
+	assert.Empty(t, got.Answer, "a dismissal is never recorded as an answer")
 }
 
 // TestCourt_DismissZhengming_DefaultReasonAndErrors covers the reason default
