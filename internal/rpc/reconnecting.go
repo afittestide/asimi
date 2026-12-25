@@ -761,6 +761,30 @@ func (rc *ReconnectingClient) ResumeRitual(channelID string) bool {
 	return client.ResumeRitual(channelID)
 }
 
+func (rc *ReconnectingClient) UnpauseRitual(channelID string) bool {
+	client := rc.getClient()
+	if client == nil {
+		return false
+	}
+	return client.UnpauseRitual(channelID)
+}
+
+func (rc *ReconnectingClient) ParkRitual(channelID string) bool {
+	client := rc.getClient()
+	if client == nil {
+		return false
+	}
+	return client.ParkRitual(channelID)
+}
+
+func (rc *ReconnectingClient) ContinueEdict(key storage.EdictKey) court.ContinueResult {
+	client := rc.getClient()
+	if client == nil {
+		return court.ContinueResult{}
+	}
+	return client.ContinueEdict(key)
+}
+
 func (rc *ReconnectingClient) GetSessionExport(tabTarget string) (*court.SessionExport, error) {
 	client := rc.getClient()
 	if client == nil {

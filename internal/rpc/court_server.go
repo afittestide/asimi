@@ -375,6 +375,30 @@ func RegisterCourtHandlers(c *Conn, impl courtapi.Client) {
 		return wire.Encode(ResumeRitualResult{Resumed: impl.ResumeRitual(p.ChannelID)})
 	})
 
+	c.Handle(MethodUnpauseRitual, func(ctx context.Context, params []byte) ([]byte, error) {
+		var p ResumeRitualParams
+		if err := wire.Decode(params, &p); err != nil {
+			return nil, wire.NewError(wire.CodeDecodeFailed, err.Error())
+		}
+		return wire.Encode(ResumeRitualResult{Resumed: impl.UnpauseRitual(p.ChannelID)})
+	})
+
+	c.Handle(MethodParkRitual, func(ctx context.Context, params []byte) ([]byte, error) {
+		var p ParkRitualParams
+		if err := wire.Decode(params, &p); err != nil {
+			return nil, wire.NewError(wire.CodeDecodeFailed, err.Error())
+		}
+		return wire.Encode(ParkRitualResult{Parked: impl.ParkRitual(p.ChannelID)})
+	})
+
+	c.Handle(MethodContinueEdict, func(ctx context.Context, params []byte) ([]byte, error) {
+		var p ContinueEdictParams
+		if err := wire.Decode(params, &p); err != nil {
+			return nil, wire.NewError(wire.CodeDecodeFailed, err.Error())
+		}
+		return wire.Encode(ContinueEdictResult{Result: impl.ContinueEdict(p.Key)})
+	})
+
 	c.Handle(MethodGetSessionExport, func(ctx context.Context, params []byte) ([]byte, error) {
 		var p GetSessionExportParams
 		if err := wire.Decode(params, &p); err != nil {

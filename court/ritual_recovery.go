@@ -3,11 +3,13 @@ package court
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/afittestide/asimi/storage"
+	"gorm.io/gorm"
 )
 
 // findFirstIncompleteStep returns the 0-based index of the first incomplete step,
@@ -292,6 +294,39 @@ func (rg *RitualGuard) hasPendingAbortPrompt(exec *RitualExecution) bool {
 	return err == nil && count > 0
 }
 
+// bootRecoveryCandidates returns the executions the boot recovery prompt asks
+// the Ruler about. RitualStateParked is deliberately absent: a park is the
+// Ruler's deliberate act, re-enters only through :continue, and must never be
+// destroyed by answering "Pass". This is the single owner of the boot scrub's
+// candidate query, shared by the guard's boot prompt and the exported
+// BootRecoveryCandidates seam the BDD suite calls (so the test exercises the
+// production query instead of re-implementing it).
+func bootRecoveryCandidates(db *gorm.DB, username, project string, logger *slog.Logger) []RitualExecution {
+	if db == nil {
+		return nil
+	}
+	var abortedExecs []RitualExecution
+	err := db.Where("edict_id != 0 AND username = ? AND project = ? AND state IN (?, ?, ?, ?, ?)",
+		username, project, RitualStateAborted, RitualStateStopped, RitualStateFailed, RitualStateRecovering, RitualStateDismissed).
+		Order("updated_at DESC").
+		Limit(5).
+		Find(&abortedExecs).Error
+	if err != nil {
+		if logger != nil {
+			logger.Warn("failed to query aborted rituals", "error", err)
+		}
+		return nil
+	}
+	return abortedExecs
+}
+
+// BootRecoveryCandidates exposes the boot scrub's candidate query so callers
+// outside the package (the BDD suite) can assert that a parked execution is
+// not a boot recovery candidate without re-implementing the query.
+func BootRecoveryCandidates(db *gorm.DB, username, project string) []RitualExecution {
+	return bootRecoveryCandidates(db, username, project, nil)
+}
+
 // promptForAbortedRituals scans for aborted/stopped/failed ritual executions
 // and prompts the user (via zhengming) to recover, mark as completed, or pass.
 // It runs at startup and sets recoveryComplete when done.
@@ -326,17 +361,7 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 	}
 
 	// Query aborted/stopped/failed rituals, excluding edict_id=0
-	var abortedExecs []RitualExecution
-	err := rg.db.Where("edict_id != 0 AND username = ? AND project = ? AND state IN (?, ?, ?, ?, ?)",
-		rg.Username(), rg.Project(), RitualStateAborted, RitualStateStopped, RitualStateFailed, RitualStateRecovering, RitualStateDismissed).
-		Order("updated_at DESC").
-		Limit(5).
-		Find(&abortedExecs).Error
-	if err != nil {
-		rg.logger.Warn("failed to query aborted rituals", "error", err)
-		return
-	}
-
+	abortedExecs := bootRecoveryCandidates(rg.db, rg.Username(), rg.Project(), rg.logger)
 	if len(abortedExecs) == 0 {
 		rg.logger.Debug("no aborted rituals found")
 		return
@@ -424,27 +449,7 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 		}
 
 		// Build zhengming question
-		var options []string
-		if incompleteStep >= 0 {
-			options = []string{
-				fmt.Sprintf("Recover from step %d", incompleteStep),
-				"Mark as completed",
-				"Pass",
-			}
-		} else {
-			options = []string{
-				"Mark as completed",
-				"Pass",
-			}
-		}
-
-		questions := storage.ZhengmingQuestions{
-			{
-				Text: fmt.Sprintf("Ritual %q (e%d: %s) was aborted at step %d. What should we do? [exec:%s]",
-					exec.RitualName, exec.EdictID, description, incompleteStep, exec.ID),
-				Options: options,
-			},
-		}
+		questions := abortRecoveryQuestions(&exec, description, incompleteStep)
 
 		key := storage.EdictKey{ID: exec.EdictID, Username: exec.Username, Project: exec.Project}
 		requestID, err := rg.requestZhengming(ctx, key, questions, storage.ZhengmingKindClarification, storage.PriorityUrgent, "secretary")
@@ -459,47 +464,85 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 			continue
 		}
 
-		switch {
-		case strings.HasPrefix(answer, "Recover from step "):
-			stepStr := strings.TrimPrefix(answer, "Recover from step ")
-			stepIdx, err := strconv.Atoi(stepStr)
-			if err != nil {
-				rg.logger.Warn("invalid recovery step in answer", "answer", answer, "error", err)
-				continue
-			}
-			exec.State = RitualStateRecovering
-			exec.CurrentStep = stepIdx
-			rg.db.Save(&exec)
-			rg.logger.Info("set ritual to recovering",
-				"execution_id", exec.ID,
-				"from_step", stepIdx)
+		rg.applyAbortRecoveryAnswer(&exec, answer)
+	}
+}
 
-			// Re-trigger the ritual so recoverFromPreviousExec picks up the
-			// "recovering" state and resumes execution.
-			inputs := map[string]string{}
-			if rawInputs, ok := exec.Data["inputs"]; ok {
-				if m, ok := rawInputs.(map[string]interface{}); ok {
-					for k, v := range m {
-						inputs[k] = fmt.Sprintf("%v", v)
-					}
+// abortRecoveryQuestions builds the Ruler's recovery question for an aborted
+// execution: Recover from step N / Mark as completed / Pass. It is the single
+// owner of the question's wording and options, shared by the boot prompt and
+// the in-session gate :continue raises, so both dedup against the same
+// [exec:<id>] marker and mean the same thing.
+func abortRecoveryQuestions(exec *RitualExecution, description string, incompleteStep int) storage.ZhengmingQuestions {
+	var options []string
+	if incompleteStep >= 0 {
+		options = []string{
+			fmt.Sprintf("Recover from step %d", incompleteStep),
+			"Mark as completed",
+			"Pass",
+		}
+	} else {
+		options = []string{
+			"Mark as completed",
+			"Pass",
+		}
+	}
+	return storage.ZhengmingQuestions{
+		{
+			Text: fmt.Sprintf("Ritual %q (e%d: %s) was aborted at step %d. What should we do? [exec:%s]",
+				exec.RitualName, exec.EdictID, description, incompleteStep, exec.ID),
+			Options: options,
+		},
+	}
+}
+
+// applyAbortRecoveryAnswer applies the Ruler's answer to an aborted execution:
+// Recover from step N marks it recovering (and re-triggers the ritual),
+// Mark as completed completes it, Pass dismisses it. It is the single owner of
+// the mapping from answer to execution state, shared by the boot prompt and
+// the in-session recovery gate :continue raises — an answer to a recovery gate
+// lands on the execution regardless of who raised the prompt.
+func (rg *RitualGuard) applyAbortRecoveryAnswer(exec *RitualExecution, answer string) {
+	switch {
+	case strings.HasPrefix(answer, "Recover from step "):
+		stepStr := strings.TrimPrefix(answer, "Recover from step ")
+		stepIdx, err := strconv.Atoi(stepStr)
+		if err != nil {
+			rg.logger.Warn("invalid recovery step in answer", "answer", answer, "error", err)
+			return
+		}
+		exec.State = RitualStateRecovering
+		exec.CurrentStep = stepIdx
+		rg.db.Save(exec)
+		rg.logger.Info("set ritual to recovering",
+			"execution_id", exec.ID,
+			"from_step", stepIdx)
+
+		// Re-trigger the ritual so recoverFromPreviousExec picks up the
+		// "recovering" state and resumes execution.
+		inputs := map[string]string{}
+		if rawInputs, ok := exec.Data["inputs"]; ok {
+			if m, ok := rawInputs.(map[string]interface{}); ok {
+				for k, v := range m {
+					inputs[k] = fmt.Sprintf("%v", v)
 				}
 			}
-			rg.startRitual(exec.RitualName, exec.EdictKey(), inputs)
-
-		case answer == "Mark as completed":
-			exec.State = RitualStateCompleted
-			rg.db.Save(&exec)
-			rg.logger.Info("marked aborted ritual as completed",
-				"execution_id", exec.ID)
-
-		case answer == "Pass":
-			exec.State = RitualStateDismissed
-			rg.db.Save(&exec)
-			rg.logger.Info("user dismissed aborted ritual",
-				"execution_id", exec.ID)
-
-		default:
-			rg.logger.Warn("unknown zhengming answer for aborted ritual", "answer", answer)
 		}
+		rg.startRitual(exec.RitualName, exec.EdictKey(), inputs)
+
+	case answer == "Mark as completed":
+		exec.State = RitualStateCompleted
+		rg.db.Save(exec)
+		rg.logger.Info("marked aborted ritual as completed",
+			"execution_id", exec.ID)
+
+	case answer == "Pass":
+		exec.State = RitualStateDismissed
+		rg.db.Save(exec)
+		rg.logger.Info("user dismissed aborted ritual",
+			"execution_id", exec.ID)
+
+	default:
+		rg.logger.Warn("unknown zhengming answer for aborted ritual", "answer", answer)
 	}
 }

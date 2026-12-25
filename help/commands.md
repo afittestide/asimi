@@ -6,7 +6,7 @@ COMMAND-LINE mode, then type the command and press Enter.
   :new              - Start a new conversation
   :resume           - Resume a previous session
   :edicts            - Manage edicts (read, enact, seal, resume, cancel)
-  :continue         - Resume a paused ritual on the current tab
+  :continue         - Resume the edict's interrupted work, or surface what the Ruler is waited on for
   :abort            - Abort a paused ritual on the current tab
   :quit / :q       - Close current tab (quit app if last tab)
   :qa / :quitall    - Quit the application (all tabs)

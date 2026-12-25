@@ -349,6 +349,36 @@ func (c *CourtClient) ResumeRitual(channelID string) bool {
 	return r.Resumed
 }
 
+func (c *CourtClient) UnpauseRitual(channelID string) bool {
+	raw, err := c.conn.Call(context.Background(), MethodUnpauseRitual, ResumeRitualParams{ChannelID: channelID})
+	if err != nil {
+		return false
+	}
+	var r ResumeRitualResult
+	_ = wire.Decode(raw, &r)
+	return r.Resumed
+}
+
+func (c *CourtClient) ParkRitual(channelID string) bool {
+	raw, err := c.conn.Call(context.Background(), MethodParkRitual, ParkRitualParams{ChannelID: channelID})
+	if err != nil {
+		return false
+	}
+	var r ParkRitualResult
+	_ = wire.Decode(raw, &r)
+	return r.Parked
+}
+
+func (c *CourtClient) ContinueEdict(key storage.EdictKey) court.ContinueResult {
+	raw, err := c.conn.Call(context.Background(), MethodContinueEdict, ContinueEdictParams{Key: key})
+	if err != nil {
+		return court.ContinueResult{}
+	}
+	var r ContinueEdictResult
+	_ = wire.Decode(raw, &r)
+	return r.Result
+}
+
 func (c *CourtClient) SetContext(ctx context.Context, params types.SetContextParams) error {
 	return c.callVoid(ctx, MethodSetContext, params)
 }
