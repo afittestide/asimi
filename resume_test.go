@@ -325,7 +325,7 @@ func TestHandleSessionSelected_NonActiveDestinationWithHistoryOpensNewTab(t *tes
 
 	assert.Equal(t, "forge-2", model.tabs.ActiveTab().Target)
 	assert.Equal(t, "old forge history", model.tabs.TabByTarget("forge").Content.Chat.Messages[0].Content)
-	assert.Equal(t, "secretary work", secretary.Content.Chat.Messages[0].Content,
+	assert.Equal(t, "secretary work", model.tabs.TabByTarget("secretary").Content.Chat.Messages[0].Content,
 		"resume must not clear the unrelated active tab")
 	assert.Equal(t, "resumed answer", model.tabs.ActiveTab().Content.Chat.Messages[0].Content)
 	require.Equal(t, []string{"forge-2"}, mock.restoreMinisterSessionChannels)
@@ -348,15 +348,16 @@ func TestHandleSessionSelected_StreamingDestinationOpensNewTab(t *testing.T) {
 
 	assert.Len(t, model.tabs.tabs, before+1, "a streaming destination must not be reused")
 	assert.Equal(t, "forge-2", model.tabs.ActiveTab().Target)
-	assert.True(t, forge.Streaming, "the streaming tab must be left alone")
+	assert.True(t, model.tabs.TabByTarget("forge").Streaming, "the streaming tab must be left alone")
 	require.Equal(t, []string{"forge-2"}, mock.restoreMinisterSessionChannels)
 }
 
 func TestHandleSessionSelected_NoSameTypeTabCreatesTab(t *testing.T) {
 	model := newTestModel(t)
-	mock := &mockCourtClient{}
+	mock := &mockCourtClient{restoreMinisterSessionErr: fmt.Errorf("minister not found: unknownminister")}
 	model.court = mock
 	model.tabs.DismissWelcome()
+	model.commandLine.ClearToasts()
 	before := len(model.tabs.tabs)
 
 	session := testSession("resume-unknown-minister", "Hard nut", time.Now(), "resumed answer")
@@ -368,6 +369,12 @@ func TestHandleSessionSelected_NoSameTypeTabCreatesTab(t *testing.T) {
 	assert.Equal(t, "unknownminister", string(model.tabs.ActiveTab().Type))
 	require.Equal(t, []string{"unknownminister"}, mock.restoreMinisterSessions)
 	require.Equal(t, []string{"unknownminister"}, mock.restoreMinisterSessionChannels)
+
+	// The transcript is shown but the court has no history, so say so.
+	toasts := model.commandLine.ActiveToasts()
+	require.NotEmpty(t, toasts)
+	assert.Equal(t, "error", toasts[0].Type)
+	assert.Contains(t, toasts[0].Message, "minister not found: unknownminister")
 }
 
 func TestHandleSessionSelected_ActiveEmptyTabOfTypeIsPreferred(t *testing.T) {

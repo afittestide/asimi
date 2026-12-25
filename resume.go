@@ -269,16 +269,6 @@ func formatRelativeTime(t time.Time) string {
 	return t.Format("Jan 2, 2006")
 }
 
-// tabHasHistory reports whether the tab holds anything beyond its greeting.
-func tabHasHistory(t *Tab) bool {
-	for _, message := range t.Content.Chat.Messages {
-		if message.Type != MessageTypeGreeting {
-			return true
-		}
-	}
-	return false
-}
-
 // handleSessionSelected processes a resumed session and updates the TUI model.
 // The full chat rebuild is split into small batches via resumeRebuildBatchMsg
 // ticks so the UI remains responsive while the history assembles. The
@@ -304,29 +294,10 @@ func (m *TUIModel) handleSessionSelected(session *court.Session) tea.Cmd {
 		// session's type, preferring the active one, before opening a new tab.
 		m.currentEdictKey = storage.EdictKey{}
 		if session.TabType != "" {
-			active := m.tabs.ActiveTab().Target
-			reuse := -1
-			for i := range m.tabs.tabs {
-				t := &m.tabs.tabs[i]
-				if t.Type != TabType(tabType) || t.Streaming || tabHasHistory(t) {
-					continue
-				}
-				if t.Target == active {
-					reuse = i
-					break
-				}
-				if reuse < 0 {
-					reuse = i
-				}
-			}
-			if reuse >= 0 {
-				m.tabs.SwitchToTarget(m.tabs.tabs[reuse].Target)
+			if i, ok := m.tabs.ReusableTab(TabType(tabType)); ok {
+				m.tabs.SwitchTo(i)
 			} else {
-				label := ministers.LookupByID(m.tabs.defs, tabType).Label()
-				if label == "" {
-					label = tabType
-				}
-				m.tabs.Add(label, TabType(tabType), m.tabs.UniqueTarget(tabType))
+				m.tabs.OpenMinisterTab(tabType)
 			}
 		}
 	} else {
@@ -343,15 +314,23 @@ func (m *TUIModel) handleSessionSelected(session *court.Session) tea.Cmd {
 	// This must happen before the first rebuild tick so the final batch can
 	// submit the pending prompt in the same order as before.
 	if m.court != nil {
-		// Only qualify the channel with the tab's target when that tab is of
-		// the session's type; otherwise (e.g. an empty TabType resolved to
-		// secretary while a forge tab is active) keep the bare minister id so
-		// the history is not filed under an unrelated channel.
+		// An edict restore always uses the edict tab's channel. A normal resume
+		// qualifies the channel only when the active tab is of the session's
+		// type; otherwise (e.g. an empty TabType resolved to secretary while a
+		// forge tab is active) it keeps the bare minister id so the history is
+		// not filed under an unrelated channel.
 		tab := m.tabs.ActiveTab()
-		if tab.Type == TabType(tabType) {
-			m.court.RestoreMinisterSession(tabType, session.GetMessages(), tab.Target)
+		var err error
+		if m.creatingTab != "" || tab.Type == TabType(tabType) {
+			err = m.court.RestoreMinisterSession(tabType, session.GetMessages(), tab.Target)
 		} else {
-			m.court.RestoreMinisterSession(tabType, session.GetMessages())
+			err = m.court.RestoreMinisterSession(tabType, session.GetMessages())
+		}
+		if err != nil {
+			// The transcript is still shown, but the next prompt will not
+			// have this history; say so rather than failing silently.
+			slog.Warn("failed to restore minister session", "tab_type", tabType, "error", err)
+			m.commandLine.AddToast(fmt.Sprintf("Could not restore %s session: %v", tabType, err), "error", 5*time.Second)
 		}
 	}
 
