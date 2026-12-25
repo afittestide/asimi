@@ -343,8 +343,16 @@ func (m *TUIModel) handleSessionSelected(session *court.Session) tea.Cmd {
 	// This must happen before the first rebuild tick so the final batch can
 	// submit the pending prompt in the same order as before.
 	if m.court != nil {
+		// Only qualify the channel with the tab's target when that tab is of
+		// the session's type; otherwise (e.g. an empty TabType resolved to
+		// secretary while a forge tab is active) keep the bare minister id so
+		// the history is not filed under an unrelated channel.
 		tab := m.tabs.ActiveTab()
-		m.court.RestoreMinisterSession(tabType, session.GetMessages(), tab.Target)
+		if tab.Type == TabType(tabType) {
+			m.court.RestoreMinisterSession(tabType, session.GetMessages(), tab.Target)
+		} else {
+			m.court.RestoreMinisterSession(tabType, session.GetMessages())
+		}
 	}
 
 	// Reset in-session prompt history state to prevent rollback issues

@@ -6358,6 +6358,8 @@ func TestHandleSessionSelected_SwitchesToSessionTab(t *testing.T) {
 
 func TestHandleSessionSelected_EmptyTabTypeStaysOnCurrentTab(t *testing.T) {
 	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
 	model.tabs.DismissWelcome()
 
 	// Start on a non-secretary tab so a switch to the default would be visible
@@ -6375,6 +6377,11 @@ func TestHandleSessionSelected_EmptyTabTypeStaysOnCurrentTab(t *testing.T) {
 	assert.Equal(t, "forge", string(model.tabs.ActiveTab().Type),
 		"empty TabType should not cause a tab switch")
 	assert.Len(t, model.tabs.tabs, before, "empty TabType should not open a tab")
+
+	// The history is filed under the resolved secretary type with no channel,
+	// never under the active forge tab's target.
+	assert.Equal(t, []string{"secretary"}, mock.restoreMinisterSessions)
+	assert.Equal(t, []string{""}, mock.restoreMinisterSessionChannels)
 }
 
 func TestHandleSessionSelected_NilSessionIsNoOp(t *testing.T) {
