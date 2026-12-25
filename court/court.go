@@ -173,6 +173,13 @@ type Court struct {
 	lingIgniteMu sync.Mutex
 	lingIgniting map[uint]*sync.Mutex
 
+	// lingCancelMu guards lingCancels, the per-edict cancel funcs of the
+	// edict's current ling ignition run. A park cancels the whole edict's
+	// ling work through this, not just the ritual goroutine.
+	lingCancelMu  sync.Mutex
+	lingCancels   map[uint]lingCancel
+	lingCancelSeq uint64
+
 	// lingCommitMu guards lingCommitting, the per-edict mutexes that serialize
 	// the commit step of an edict's concurrent lings so they never collide on
 	// the shared worktree's .git/index (e923, ruler ruling R4).
@@ -306,6 +313,7 @@ func NewCourt(db *gorm.DB, cfg *config.CourtConfig, runner runners.Runner, logge
 		edictRunnerLastUsed: make(map[uint]time.Time),
 		lingIgniting:        make(map[uint]*sync.Mutex),
 		lingCommitting:      make(map[uint]*sync.Mutex),
+		lingCancels:         make(map[uint]lingCancel),
 	}
 	if cfg != nil {
 		s.runnerFlatlineTimeout = cfg.RunnerFlatlineTimeout
@@ -444,6 +452,23 @@ func NewCourt(db *gorm.DB, cfg *config.CourtConfig, runner runners.Runner, logge
 					s.logger.Info("persisted intent-approval zhengming received revision feedback without live waiter",
 						"edict_id", req.EdictID, "request_id", requestID, "feedback", answer)
 					return
+				}
+			}
+		}
+
+		// 1c. Abort-recovery gate with no live waiter (the boot prompt's
+		// goroutine is gone after a restart, or a prompt raised in-session was
+		// abandoned). Its answer applies the Ruler's decision to the execution
+		// and goes nowhere else — never the Secretary's resume work order.
+		if requestID != "" {
+			var req storage.Zhengming
+			if err := s.db.First(&req, "request_id = ?", requestID).Error; err == nil {
+				if execID := promptExecID(&req); execID != "" {
+					var exec RitualExecution
+					if err := s.db.First(&exec, "id = ?", execID).Error; err == nil {
+						s.ritualGuard.applyAbortRecoveryAnswer(&exec, answer)
+						return
+					}
 				}
 			}
 		}
@@ -2042,8 +2067,67 @@ func (s *Court) PauseRitual(channelID string) bool {
 	return runner.PauseRitual(channelID)
 }
 
-// ResumeRitual resumes a paused ritual on channelID.
+// ParkRitual parks the edict's whole work on channelID: the ritual goroutine
+// keeps its step, the execution persists in the parked state (so the park
+// survives a daemon restart), and the edict's lings are parked too. It is the
+// single CTRL-C / Esc gesture on a ritual tab, distinct from :abort.
+//
+// A repeated park gesture is a no-op, never an abort: it returns true when the
+// work is parked (freshly or already) and false when the edict has no live
+// work to park.
+func (s *Court) ParkRitual(channelID string) bool {
+	if s == nil {
+		return false
+	}
+	edictID, ok := edictIDFromChannel(channelID)
+	if !ok || edictID == 0 {
+		return false
+	}
+
+	// Park the execution and lings first, then pause the goroutine — the
+	// persisted state must already say "parked" when the goroutine unwinds.
+	persisted := s.parkEdictWork(edictID)
+
+	// Only ask the runner to pause when there IS a live ritual goroutine on
+	// the channel: PauseRitual refuses a channel with no live goroutine, and
+	// we must not treat a refusal as "nothing to park" when the persisted
+	// park just succeeded (already-parked case).
+	paused := false
+	if runner := s.GetRitualRunner(); runner != nil && runner.hasLiveRitual(channelID) {
+		if runner.PauseRitual(channelID) {
+			paused = true
+		} else if runner.pauseChannel(channelID) != nil {
+			// Already paused: the gesture is being repeated. Never an abort;
+			// the work stays parked and the tab stays in chat mode.
+			paused = true
+		}
+	}
+	return persisted || paused
+}
+
+// ResumeRitual resumes a paused ritual on channelID as :continue does:
+// the goroutine continues in place, the edict's persisted park is lifted and
+// its parked lings are re-offered, since :continue is the re-offer.
 func (s *Court) ResumeRitual(channelID string) bool {
+	execID := ""
+	if runner := s.GetRitualRunner(); runner != nil {
+		execID = runner.liveRitualID(channelID)
+	}
+	if !s.UnpauseRitual(channelID) {
+		return false
+	}
+	if edictID, ok := edictIDFromChannel(channelID); ok {
+		key := s.EdictKey(edictID)
+		s.unparkExecution(execID)
+		s.ReofferParkedLings(key)
+	}
+	return true
+}
+
+// UnpauseRitual resumes the paused ritual goroutine on channelID without
+// re-offering lings or lifting a persisted park. It is the abort paths' resume
+// (:abort, tab close): the goroutine is unblocked only so it can unwind.
+func (s *Court) UnpauseRitual(channelID string) bool {
 	if s == nil {
 		return false
 	}

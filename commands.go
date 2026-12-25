@@ -85,7 +85,7 @@ func NewCommandRegistry() CommandRegistry {
 	registry.RegisterCommand("tabnew", "Open a new tab (usage: :tabnew [<minister>|ritual <run_id>])", handleTabNewCommand)
 	registry.RegisterCommand("tabclose", "Close the current tab", handleTabCloseCommand)
 	registry.RegisterCommand("edicts", "Manage edicts: read, enact, seal, resume, or cancel (usage: :edict [id] [enact|seal|resume|cancel])", handleEdictCommand)
-	registry.RegisterCommand("continue", "Resume a paused ritual on the current tab", handleContinueCommand)
+	registry.RegisterCommand("continue", "Resume the edict's interrupted work, or surface what the Ruler is waited on for", handleContinueCommand)
 	registry.RegisterCommand("abort", "Abort a paused ritual on the current tab", handleAbortCommand)
 	registry.RegisterCommand("gates", "List the Ruler requests awaiting an answer", handleGatesCommand)
 	registry.RegisterCommand("switch", "Switch to a branch or edict worktree (usage: :switch <main|e123|branch>)", handleSwitchCommand)
@@ -971,15 +971,18 @@ func abortRitualOnClose(model *TUIModel) {
 		return
 	}
 	if tab.ChatMode {
-		model.court.ResumeRitual(tab.Target)
+		model.court.UnpauseRitual(tab.Target)
 		model.tabs.SetTabChatMode(tab.Target, false)
 	}
 	// CancelTab aborts the ritual goroutine; Close cancels the tab context.
 	model.court.CancelTab(tab.Target)
 }
 
-// handleContinueCommand resumes a paused ritual or enacts a fresh swift-strike
-// for an active (non-sealed, non-cancelled) edict.
+// handleContinueCommand resumes the edict's own in-flight work, or surfaces
+// what the Ruler is being waited on for. See Court.ContinueEdict for the rules
+// (first match wins): a live ritual, a pending Ruler gate or awaited seal, an
+// interrupted execution of the edict's own ritual, or — nothing else matched —
+// a fresh swift-strike.
 func handleContinueCommand(model *TUIModel, args []string) tea.Cmd {
 	tab := model.tabs.ActiveTab()
 	if tab.Type != "ritual" || !isRitualChannel(tab.Target) {
@@ -991,21 +994,18 @@ func handleContinueCommand(model *TUIModel, args []string) tea.Cmd {
 		return nil
 	}
 
-	// If paused, resume the ritual
-	if tab.ChatMode {
-		if model.court.ResumeRitual(tab.Target) {
-			model.tabs.SetTabChatMode(tab.Target, false)
-			chat := model.tabs.ChatByTab(tab.Target)
-			chat.AddMessage(fmt.Sprintf("%s▶ Ritual resuming...", systemPrefix))
-		} else {
-			model.commandLine.AddToast("No paused ritual found on this tab", "warning", 3*time.Second)
-		}
+	var edictID uint
+	if tab.EdictID != 0 {
+		edictID = tab.EdictID
+	} else if id, ok := parseRitualChannelEdictID(tab.Target); ok {
+		edictID = id
+	}
+	if edictID == 0 {
+		model.commandLine.AddToast(":continue only works on a ritual tab", "warning", 3*time.Second)
 		return nil
 	}
 
-	// Not paused — extract edict ID and enact a fresh ritual
-	edictID := uint64(tab.EdictID)
-	edict, err := model.court.GetEdict(uint(edictID))
+	edict, err := model.court.GetEdict(edictID)
 	if err != nil {
 		model.commandLine.AddToast(fmt.Sprintf("Edict %d not found", edictID), "error", 3*time.Second)
 		return nil
@@ -1016,7 +1016,7 @@ func handleContinueCommand(model *TUIModel, args []string) tea.Cmd {
 	}
 
 	// Check for Ruler seal (edict is sealed)
-	key := model.court.EdictKey(uint(edictID))
+	key := model.court.EdictKey(edictID)
 	seals, err := model.court.GetEdictSeals(key)
 	if err != nil {
 		slog.Warn("failed to check edict seals", "edict_id", edictID, "error", err)
@@ -1028,7 +1028,54 @@ func handleContinueCommand(model *TUIModel, args []string) tea.Cmd {
 		}
 	}
 
-	return enactRitualForEdict(model, uint(edictID), "swift-strike")
+	// Rule 1 (paused): resume the parked goroutine in place — no new
+	// enactment, no name change.
+	if tab.ChatMode {
+		if model.court.ResumeRitual(tab.Target) {
+			model.tabs.SetTabChatMode(tab.Target, false)
+			chat := model.tabs.ChatByTab(tab.Target)
+			chat.AddMessage(fmt.Sprintf("%s▶ Ritual resuming...", systemPrefix))
+			return nil
+		}
+		// ChatMode is a tab flag that does not survive a restart; if no
+		// goroutine is actually paused, fall through to the Court's rules.
+		model.tabs.SetTabChatMode(tab.Target, false)
+	}
+
+	result := model.court.ContinueEdict(key)
+	if result.Message != "" {
+		chat := model.tabs.ChatByTab(tab.Target)
+		chat.AddMessage(fmt.Sprintf("%s%s", systemPrefix, result.Message))
+	}
+	switch result.Status {
+	case court.ContinueEnactFresh:
+		ritualName := result.RitualName
+		if ritualName == "" {
+			ritualName = "swift-strike"
+		}
+		return enactRitualForEdict(model, edictID, ritualName)
+	case court.ContinueResumedPaused:
+		model.tabs.SetTabChatMode(tab.Target, false)
+		return nil
+	default:
+		// live ritual, pending gate, awaited seal, resumed execution, or a
+		// recovery gate raised — the Court has said what it found and enacted
+		// nothing further.
+		return nil
+	}
+}
+
+// parseRitualChannelEdictID parses the edict ID out of a per-edict ritual
+// channel ("e123").
+func parseRitualChannelEdictID(channelID string) (uint, bool) {
+	if len(channelID) < 2 || channelID[0] != 'e' {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(channelID[1:], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return uint(id), true
 }
 
 // handleAbortCommand aborts a paused ritual on the current tab.
@@ -1045,7 +1092,7 @@ func handleAbortCommand(model *TUIModel, args []string) tea.Cmd {
 	// Resume the ritual goroutine (unblocks it) then cancel the tab context
 	// to abort the ritual entirely — same as CTRL-C.
 	if tab.ChatMode {
-		model.court.ResumeRitual(tab.Target)
+		model.court.UnpauseRitual(tab.Target)
 		model.tabs.SetTabChatMode(tab.Target, false)
 	}
 	model.stopStreamingTab(tab.Target)

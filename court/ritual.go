@@ -120,6 +120,12 @@ const (
 	RitualStateAborted    RitualState = "aborted"
 	RitualStateRecovering RitualState = "recovering" // user approved recovery, skip zhengming prompt
 	RitualStateDismissed  RitualState = "dismissed"  // user chose "Pass" at recovery prompt
+	// RitualStateParked is the deliberate park: the Ruler pressed CTRL-C/Esc
+	// on the ritual tab. It is distinct from stopped (a ritual parked waiting
+	// for zhengming), from aborted (a ruler interrupt), and from failed. A
+	// parked execution is never re-asked at boot; only :continue resumes it,
+	// at its first incomplete step. See Court.ParkRitual.
+	RitualStateParked RitualState = "parked"
 )
 
 // OnFailureAction defines what happens when a step fails
@@ -785,6 +791,11 @@ type RitualRunner struct {
 	pauseMu     sync.Mutex
 	pauseChans  map[string]chan struct{}           // keyed by channelID ("e633")
 	stepCancels map[string]context.CancelCauseFunc // keyed by channelID — cancels the active step's context with a cause
+	// liveRituals maps channelID to the execution ID of the ritual goroutine
+	// currently running on it (Run entered, not yet returned). A pause channel
+	// may only be created for a channel in this map: a pause channel without a
+	// live goroutine is a phantom no :continue could ever unblock.
+	liveRituals map[string]string
 }
 
 // NewRitualRunner creates a new ritual runner
@@ -1217,6 +1228,14 @@ func (r *RitualRunner) Run(ctx context.Context, exec *RitualExecution) error {
 			return err
 		}
 	}
+
+	// Mark this channel as having a live ritual goroutine for the whole of
+	// Run: PauseRitual refuses to create a pause channel for a channel with no
+	// goroutine (a phantom pause channel would fool :continue into reporting a
+	// resume that never happens), and waitIfPaused/clearPause are meaningful
+	// only while a goroutine is live.
+	r.setLiveRitual(exec.ChannelID(), exec.ID)
+	defer r.clearLiveRitual(exec.ChannelID(), exec.ID)
 
 	exec.State = RitualStateRunning
 	r.saveExecution(exec)
@@ -3055,13 +3074,55 @@ func (r *RitualRunner) expandTemplate(text string, exec *RitualExecution) string
 	return strings.TrimSpace(buf.String())
 }
 
+// setLiveRitual records that a ritual goroutine is running on channelID.
+func (r *RitualRunner) setLiveRitual(channelID, executionID string) {
+	r.pauseMu.Lock()
+	defer r.pauseMu.Unlock()
+	if r.liveRituals == nil {
+		r.liveRituals = make(map[string]string)
+	}
+	r.liveRituals[channelID] = executionID
+}
+
+// clearLiveRitual removes the live-ritual record for channelID when it is
+// still the given execution's (a newer run owns the entry otherwise).
+func (r *RitualRunner) clearLiveRitual(channelID, executionID string) {
+	r.pauseMu.Lock()
+	defer r.pauseMu.Unlock()
+	if r.liveRituals[channelID] == executionID {
+		delete(r.liveRituals, channelID)
+	}
+}
+
+// hasLiveRitual reports whether a ritual goroutine is running on channelID.
+func (r *RitualRunner) hasLiveRitual(channelID string) bool {
+	r.pauseMu.Lock()
+	defer r.pauseMu.Unlock()
+	_, ok := r.liveRituals[channelID]
+	return ok
+}
+
+// liveRitualID returns the execution ID of the ritual goroutine running on
+// channelID, or "" when none is live.
+func (r *RitualRunner) liveRitualID(channelID string) string {
+	r.pauseMu.Lock()
+	defer r.pauseMu.Unlock()
+	return r.liveRituals[channelID]
+}
+
 // PauseRitual signals the ritual running on channelID to pause.
 // It cancels the active step's context (stopping the LLM stream) and
 // creates a pause channel that the ritual goroutine will block on.
-// Returns false if already paused.
+//
+// Returns false if already paused, or if no ritual goroutine is live on the
+// channel: a pause channel without a goroutine is a phantom — nothing would
+// ever unblock it, and :continue would report a resume that never happens.
 func (r *RitualRunner) PauseRitual(channelID string) bool {
 	r.pauseMu.Lock()
 	defer r.pauseMu.Unlock()
+	if _, live := r.liveRituals[channelID]; !live {
+		return false // no live ritual goroutine on this channel
+	}
 	if r.pauseChans == nil {
 		r.pauseChans = make(map[string]chan struct{})
 	}

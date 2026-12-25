@@ -1605,25 +1605,16 @@ func (m TUIModel) handleCtrlC() (tea.Model, tea.Cmd) {
 		// This cancels only the step's LLM stream, keeping the ritual alive
 		// for :continue / :abort.
 		if activeTab.Type == "ritual" && isRitualChannel(activeTab.Target) && m.court != nil {
-			if m.court.PauseRitual(activeTab.Target) {
-				m.tabs.SetTabChatMode(activeTab.Target, true)
-				chat := m.tabs.ChatByTab(activeTab.Target)
-				ministerID := activeTab.CurrentMinister
-				if ministerID == "" {
-					ministerID = "chancellor"
-				}
-				chat.AddMessage(fmt.Sprintf("%s💬 Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
-					systemPrefix, ministerID))
-			} else {
-				// PauseRitual returned false — already paused.
-				// Fall back to stopStreamingTab to abort the ritual.
-				slog.Info("ctrl_c_ritual_not_paused_no_active_step", "tab", activeTab.Target)
-				m.stopStreamingTab(activeTab.Target)
-			}
+			m.pauseRitualTab(activeTab)
 		} else {
 			slog.Info("ctrl_c_during_streaming", "cancelling_active_tab", activeTab.Target)
 			m.stopStreamingTab(activeTab.Target)
 		}
+	} else if activeTab.Type == "ritual" && isRitualChannel(activeTab.Target) && m.court != nil && !activeTab.ChatMode {
+		// Between steps: Streaming is cleared, but the edict still has live
+		// work. Single CTRL-C is the park gesture there too — park the whole
+		// edict (ritual and lings), never abort.
+		m.pauseRitualTab(activeTab)
 	}
 
 	m.commandLine.AddToast(
@@ -1634,31 +1625,49 @@ func (m TUIModel) handleCtrlC() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// pauseRitualTab performs the park gesture on a ritual tab: it parks the
+// edict's whole work (Court.ParkRitual persists the park and parks the lings)
+// and marks the tab as chatting with the minister. A repeated park gesture is
+// a no-op, never an abort: when the tab is already parked nothing happens.
+func (m TUIModel) pauseRitualTab(tab *Tab) {
+	if tab == nil || m.court == nil {
+		return
+	}
+	if tab.ChatMode {
+		return // already parked — repeating the gesture is a no-op
+	}
+	if !m.court.ParkRitual(tab.Target) {
+		// Nothing live to park; leave the tab alone rather than falling
+		// through to an abort (a park is never an abort).
+		return
+	}
+	m.tabs.SetTabChatMode(tab.Target, true)
+	chat := m.tabs.ChatByTab(tab.Target)
+	ministerID := tab.CurrentMinister
+	if ministerID == "" {
+		ministerID = "secretary"
+	}
+	chat.AddMessage(fmt.Sprintf("%s💬 Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
+		systemPrefix, ministerID))
+}
+
 // handleEscape handles the escape key and the first ctrl-c
 func (m TUIModel) handleEscape() (tea.Model, tea.Cmd) {
 	activeTab := m.tabs.ActiveTab()
 	if activeTab.Streaming {
 		// On a ritual tab, pause instead of killing the ritual goroutine.
 		if activeTab.Type == "ritual" && isRitualChannel(activeTab.Target) && m.court != nil {
-			if m.court.PauseRitual(activeTab.Target) {
-				m.tabs.SetTabChatMode(activeTab.Target, true)
-				chat := m.tabs.ChatByTab(activeTab.Target)
-				ministerID := activeTab.CurrentMinister
-				if ministerID == "" {
-					ministerID = "chancellor"
-				}
-				chat.AddMessage(fmt.Sprintf("%s💬 Now chatting with %s — use `:continue` to resume the ritual or `:abort` to cancel",
-					systemPrefix, ministerID))
-			} else {
-				// PauseRitual returned false — already paused.
-				// Fall back to stopStreamingTab to abort the ritual.
-				slog.Info("escape_ritual_not_paused_no_active_step", "tab", activeTab.Target)
-				m.stopStreamingTab(activeTab.Target)
-			}
+			m.pauseRitualTab(activeTab)
 		} else {
 			slog.Info("escape_during_streaming", "cancelling_active_tab", activeTab.Target)
 			m.stopStreamingTab(activeTab.Target)
 		}
+		return m, nil
+	}
+	if activeTab.Type == "ritual" && isRitualChannel(activeTab.Target) && m.court != nil && !activeTab.ChatMode {
+		// Between steps: the edict still has live work, so Esc parks it the
+		// same way it does mid-stream. A repeated press is a no-op.
+		m.pauseRitualTab(activeTab)
 		return m, nil
 	}
 

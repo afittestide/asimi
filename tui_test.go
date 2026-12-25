@@ -2933,11 +2933,12 @@ func TestEscapeDuringStreaming_StopsWaiting(t *testing.T) {
 }
 
 // TestCtrlCOnRitualTab_PausesNotKills verifies that CTRL-C on a ritual tab
-// calls PauseRitual (not stopStreamingTab), sets ChatMode, and shows the
-// pause announcement in the chat.
+// TestCtrlCOnRitualTab_PausesNotKills verifies that CTRL-C on a ritual tab
+// parks the edict's work (Court.ParkRitual, not stopStreamingTab), sets
+// ChatMode, and shows the park announcement in the chat.
 func TestCtrlCOnRitualTab_PausesNotKills(t *testing.T) {
 	mock := &mockCourtClient{
-		pauseRitualFn: func(channelID string) bool { return true },
+		parkRitualFn: func(channelID string) bool { return true },
 	}
 	model := newTestModel(t)
 	model.court = mock
@@ -2956,9 +2957,9 @@ func TestCtrlCOnRitualTab_PausesNotKills(t *testing.T) {
 	updatedModel := newModel.(TUIModel)
 	require.Nil(t, cmd, "CTRL-C on ritual tab should not return a command")
 
-	// PauseRitual should have been called
-	require.Len(t, mock.pausedChannels, 1)
-	assert.Equal(t, "e681", mock.pausedChannels[0])
+	// ParkRitual should have been called
+	require.Len(t, mock.parkedChannels, 1)
+	assert.Equal(t, "e681", mock.parkedChannels[0])
 
 	// ChatMode should be set
 	tab = updatedModel.tabs.TabByTarget("e681")
@@ -2976,37 +2977,36 @@ func TestCtrlCOnRitualTab_PausesNotKills(t *testing.T) {
 	assert.True(t, found, "Chat should contain the pause announcement")
 }
 
-// TestCtrlCOnRitualTab_NotPaused_FallsBack verifies that when PauseRitual
-// returns false (already paused), CTRL-C falls back to stopStreamingTab.
+// TestCtrlCOnRitualTab_NotPaused_FallsBack verifies that repeating the park
+// gesture on already-parked work is a no-op, never an abort: the tab stays in
+// chat mode and streaming is not torn down by stopStreamingTab.
 func TestCtrlCOnRitualTab_NotPaused_FallsBack(t *testing.T) {
 	mock := &mockCourtClient{
-		pauseRitualFn: func(channelID string) bool { return false },
+		parkRitualFn: func(channelID string) bool { return false },
 	}
 	model := newTestModel(t)
 	model.court = mock
 	model.tabs.DismissWelcome()
 
-	// Add a ritual tab with streaming active
+	// Add a ritual tab already parked (ChatMode true), mid-stream
 	model.tabs.Add("Ritual:e681", "ritual", "e681")
 	tab := model.tabs.TabByTarget("e681")
 	require.NotNil(t, tab)
 	tab.CurrentMinister = "forge"
 	tab.Streaming = true
+	tab.ChatMode = true
 	model.tabs.SwitchTo(len(model.tabs.tabs) - 1)
 
 	// Press CTRL-C
 	newModel, _ := model.handleCtrlC()
 	updatedModel := newModel.(TUIModel)
 
-	// PauseRitual should have been called
-	require.Len(t, mock.pausedChannels, 1)
+	// The repeated gesture never reaches the Court and never aborts.
+	assert.Empty(t, mock.parkedChannels, "repeated park must not re-park")
+	assert.Empty(t, mock.cancelledChannels, "repeated park must never abort")
 
-	// Streaming should be stopped (fallback to stopStreamingTab)
 	tab = updatedModel.tabs.TabByTarget("e681")
-	assert.False(t, tab.Streaming, "Streaming should be stopped when PauseRitual returns false")
-
-	// ChatMode should NOT be set
-	assert.False(t, tab.ChatMode, "ChatMode should not be set when pause fails")
+	assert.True(t, tab.ChatMode, "ChatMode stays set on repeated park")
 }
 
 // TestCtrlCOnNonRitualTab_StillStopsStreaming verifies that non-ritual tabs
@@ -3033,11 +3033,11 @@ func TestCtrlCOnNonRitualTab_StillStopsStreaming(t *testing.T) {
 }
 
 // TestEscapeOnRitualTab_PausesNotKills verifies that ESC on a ritual tab
-// calls PauseRitual (not stopStreamingTab), sets ChatMode, and shows the
-// pause announcement.
+// parks the edict's work (Court.ParkRitual, not stopStreamingTab), sets
+// ChatMode, and shows the park announcement.
 func TestEscapeOnRitualTab_PausesNotKills(t *testing.T) {
 	mock := &mockCourtClient{
-		pauseRitualFn: func(channelID string) bool { return true },
+		parkRitualFn: func(channelID string) bool { return true },
 	}
 	model := newTestModel(t)
 	model.court = mock
@@ -3056,9 +3056,9 @@ func TestEscapeOnRitualTab_PausesNotKills(t *testing.T) {
 	updatedModel := newModel.(TUIModel)
 	require.Nil(t, cmd, "ESC on ritual tab should not return a command")
 
-	// PauseRitual should have been called
-	require.Len(t, mock.pausedChannels, 1)
-	assert.Equal(t, "e681", mock.pausedChannels[0])
+	// ParkRitual should have been called
+	require.Len(t, mock.parkedChannels, 1)
+	assert.Equal(t, "e681", mock.parkedChannels[0])
 
 	// ChatMode should be set
 	tab = updatedModel.tabs.TabByTarget("e681")
@@ -3076,37 +3076,35 @@ func TestEscapeOnRitualTab_PausesNotKills(t *testing.T) {
 	assert.True(t, found, "Chat should contain the pause announcement")
 }
 
-// TestEscapeOnRitualTab_NotPaused_FallsBack verifies that when PauseRitual
-// returns false (already paused), ESC falls back to stopStreamingTab.
+// TestEscapeOnRitualTab_NotPaused_FallsBack verifies that repeating the park
+// gesture on already-parked work is a no-op, never an abort.
 func TestEscapeOnRitualTab_NotPaused_FallsBack(t *testing.T) {
 	mock := &mockCourtClient{
-		pauseRitualFn: func(channelID string) bool { return false },
+		parkRitualFn: func(channelID string) bool { return false },
 	}
 	model := newTestModel(t)
 	model.court = mock
 	model.tabs.DismissWelcome()
 
-	// Add a ritual tab with streaming active
+	// Add a ritual tab already parked (ChatMode true), mid-stream
 	model.tabs.Add("Ritual:e681", "ritual", "e681")
 	tab := model.tabs.TabByTarget("e681")
 	require.NotNil(t, tab)
 	tab.CurrentMinister = "forge"
 	tab.Streaming = true
+	tab.ChatMode = true
 	model.tabs.SwitchTo(len(model.tabs.tabs) - 1)
 
 	// Press ESC
 	newModel, _ := model.handleEscape()
 	updatedModel := newModel.(TUIModel)
 
-	// PauseRitual should have been called
-	require.Len(t, mock.pausedChannels, 1)
+	// The repeated gesture never reaches the Court and never aborts.
+	assert.Empty(t, mock.parkedChannels, "repeated park must not re-park")
+	assert.Empty(t, mock.cancelledChannels, "repeated park must never abort")
 
-	// Streaming should be stopped (fallback)
 	tab = updatedModel.tabs.TabByTarget("e681")
-	assert.False(t, tab.Streaming, "Streaming should be stopped when PauseRitual returns false")
-
-	// ChatMode should NOT be set
-	assert.False(t, tab.ChatMode, "ChatMode should not be set when pause fails")
+	assert.True(t, tab.ChatMode, "ChatMode stays set on repeated park")
 }
 
 // TestCtrlCOnRitualTab_NoCourt_StillStopsStreaming verifies that CTRL-C on a
@@ -3949,8 +3947,11 @@ type mockCourtClient struct {
 	grantRulerSealCalls  map[uint]bool
 	grantIntentSealCalls map[uint]string
 	pauseRitualFn        func(string) bool
+	parkRitualFn         func(string) bool
 	resumeRitualFn       func(string) bool
+	continueEdictFn      func(storage.EdictKey) court.ContinueResult
 	pausedChannels       []string
+	parkedChannels       []string
 	resumedChannels      []string
 	cancelledChannels    []string
 
@@ -4114,12 +4115,31 @@ func (m *mockCourtClient) PauseRitual(channelID string) bool {
 	return true
 }
 
+func (m *mockCourtClient) ParkRitual(channelID string) bool {
+	m.parkedChannels = append(m.parkedChannels, channelID)
+	if m.parkRitualFn != nil {
+		return m.parkRitualFn(channelID)
+	}
+	return true
+}
+
+func (m *mockCourtClient) ContinueEdict(key storage.EdictKey) court.ContinueResult {
+	if m.continueEdictFn != nil {
+		return m.continueEdictFn(key)
+	}
+	return court.ContinueResult{Status: court.ContinueEnactFresh, RitualName: "swift-strike"}
+}
+
 func (m *mockCourtClient) ResumeRitual(channelID string) bool {
 	m.resumedChannels = append(m.resumedChannels, channelID)
 	if m.resumeRitualFn != nil {
 		return m.resumeRitualFn(channelID)
 	}
 	return true
+}
+
+func (m *mockCourtClient) UnpauseRitual(channelID string) bool {
+	return m.ResumeRitual(channelID)
 }
 
 func (m *mockCourtClient) CancelTab(channelID string) {
@@ -13464,4 +13484,234 @@ func TestStreamDoneMsg_IsPureBookkeeping(t *testing.T) {
 		"StreamDoneMsg must not render anything")
 	assert.NotContains(t, buf.String(), "StreamDoneMsg",
 		"StreamDoneMsg is a sentinel, not a dropped addressed event")
+}
+
+// TestParkGesture_BetweenSteps verifies that the park gesture works when the
+// edict has live work but no step is mid-stream (Streaming is cleared between
+// steps): both CTRL-C and Esc must park the edict's work, never fall through to
+// an abort or a bare "Press CTRL-C again" toast.
+func TestParkGesture_BetweenSteps(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		press func(*TUIModel) (tea.Model, tea.Cmd)
+	}{
+		{"ctrl-c", func(m *TUIModel) (tea.Model, tea.Cmd) { return m.handleCtrlC() }},
+		{"esc", func(m *TUIModel) (tea.Model, tea.Cmd) { return m.handleEscape() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockCourtClient{
+				parkRitualFn: func(channelID string) bool { return true },
+			}
+			model := newTestModel(t)
+			model.court = mock
+			model.tabs.DismissWelcome()
+
+			model.tabs.Add("Ritual:e681", "ritual", "e681")
+			tab := model.tabs.TabByTarget("e681")
+			require.NotNil(t, tab)
+			tab.CurrentMinister = "forge"
+			tab.Streaming = false // between steps
+			model.tabs.SwitchTo(len(model.tabs.tabs) - 1)
+
+			newModel, _ := tc.press(model)
+			updated := newModel.(TUIModel)
+
+			require.Len(t, mock.parkedChannels, 1, "the park gesture must reach Court.ParkRitual between steps")
+			assert.Equal(t, "e681", mock.parkedChannels[0])
+			assert.Empty(t, mock.cancelledChannels, "a park between steps must never abort")
+			tab = updated.tabs.TabByTarget("e681")
+			assert.True(t, tab.ChatMode, "the tab enters chat mode on park")
+		})
+	}
+}
+
+// TestParkGesture_NothingToPark_DoesNotAbort verifies that when Court.ParkRitual
+// reports there is nothing live to park, the gesture leaves the tab alone — a
+// park is never an abort, so the tab must not be torn down by stopStreamingTab.
+func TestParkGesture_NothingToPark_DoesNotAbort(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		press func(*TUIModel) (tea.Model, tea.Cmd)
+	}{
+		{"ctrl-c", func(m *TUIModel) (tea.Model, tea.Cmd) { return m.handleCtrlC() }},
+		{"esc", func(m *TUIModel) (tea.Model, tea.Cmd) { return m.handleEscape() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockCourtClient{
+				parkRitualFn: func(channelID string) bool { return false },
+			}
+			model := newTestModel(t)
+			model.court = mock
+			model.tabs.DismissWelcome()
+
+			model.tabs.Add("Ritual:e681", "ritual", "e681")
+			tab := model.tabs.TabByTarget("e681")
+			require.NotNil(t, tab)
+			tab.Streaming = true
+			model.tabs.SwitchTo(len(model.tabs.tabs) - 1)
+
+			newModel, _ := tc.press(model)
+			updated := newModel.(TUIModel)
+
+			assert.Empty(t, mock.cancelledChannels, "nothing parked must not become an abort")
+			tab = updated.tabs.TabByTarget("e681")
+			assert.False(t, tab.ChatMode, "a tab that was not parked does not enter chat mode")
+		})
+	}
+}
+
+// TestHandleContinueCommand_ChatModeFlagWithoutGoroutineFallsThrough pins the
+// restart case: ChatMode is an in-memory tab flag that does not survive a
+// restart, so a tab still flagged chat-mode with no paused goroutine must fall
+// through to the Court's rules rather than warn "No paused ritual found".
+func TestHandleContinueCommand_ChatModeFlagWithoutGoroutineFallsThrough(t *testing.T) {
+	mock := &mockCourtClient{
+		resumeRitualFn: func(channelID string) bool { return false },
+		getEdictFn: func(edictID uint) (*storage.Edict, error) {
+			return &storage.Edict{ID: edictID, Intent: "Test"}, nil
+		},
+		sealsFn: func() ([]storage.Seal, error) { return nil, nil },
+		continueEdictFn: func(key storage.EdictKey) court.ContinueResult {
+			return court.ContinueResult{Status: court.ContinueEnactFresh, RitualName: "castle-siege"}
+		},
+	}
+	model := newTestModel(t)
+	model.court = mock
+	model.tabs.DismissWelcome()
+
+	model.tabs.Add("Ritual:e647", "ritual", "e647")
+	tab := model.tabs.TabByTarget("e647")
+	tab.EdictID = 647
+	tab.ChatMode = true // stale flag, no goroutine paused
+	model.tabs.SwitchTo(len(model.tabs.tabs) - 1)
+
+	cmd := handleContinueCommand(model, []string{})
+	require.NotNil(t, cmd, "a stale chat-mode flag must fall through to the Court's rules, not stop at a warning")
+
+	tab = model.tabs.TabByTarget("e647")
+	assert.False(t, tab.ChatMode, "the stale chat-mode flag is cleared when falling through")
+
+	msg := cmd()
+	require.Nil(t, msg)
+	require.Len(t, mock.publishedEvents, 1)
+	assert.Equal(t, storage.EventRitualEnacted, mock.publishedEvents[0].eventType)
+	assert.Equal(t, "castle-siege", mock.publishedEvents[0].payload["ritual_name"],
+		"the fresh enactment must use the ritual the Court named, not a hardcoded swift-strike")
+}
+
+// TestHandleContinueCommand_NonEnactingStatusesPrintMessageAndEnactNothing
+// verifies that every non-enacting Court answer (live ritual, pending gate,
+// awaited seal, resumed execution, recovery gate) lands its message in the tab
+// chat and enacts nothing.
+func TestHandleContinueCommand_NonEnactingStatusesPrintMessageAndEnactNothing(t *testing.T) {
+	for _, status := range []court.ContinueStatus{
+		court.ContinueLiveRitual,
+		court.ContinueAwaitingRuler,
+		court.ContinueResumedExecution,
+		court.ContinueRecoveryGate,
+	} {
+		t.Run(string(status), func(t *testing.T) {
+			mock := &mockCourtClient{
+				getEdictFn: func(edictID uint) (*storage.Edict, error) {
+					return &storage.Edict{ID: edictID, Intent: "Test"}, nil
+				},
+				sealsFn: func() ([]storage.Seal, error) { return nil, nil },
+				continueEdictFn: func(key storage.EdictKey) court.ContinueResult {
+					return court.ContinueResult{Status: status, RitualName: "castle-siege", Message: "named fact for " + string(status)}
+				},
+			}
+			model := newTestModel(t)
+			model.court = mock
+			model.tabs.DismissWelcome()
+
+			model.tabs.Add("Ritual:e647", "ritual", "e647")
+			tab := model.tabs.TabByTarget("e647")
+			tab.EdictID = 647
+			model.tabs.SwitchTo(len(model.tabs.tabs) - 1)
+
+			cmd := handleContinueCommand(model, []string{})
+			assert.Nil(t, cmd, "%s must enact nothing", status)
+			assert.Empty(t, mock.publishedEvents, "%s must publish no ritual event", status)
+
+			chat := model.tabs.ChatByTab("e647")
+			found := false
+			for _, m := range chat.Messages {
+				if strings.Contains(m.Content, "named fact for "+string(status)) {
+					found = true
+					break
+				}
+			}
+			assert.True(t, found, "%s must name what the Ruler is being waited on for", status)
+		})
+	}
+}
+
+// TestHandleContinueCommand_ResumedPausedFromCourtClearsChatMode verifies the
+// rule-1 path where the tab flag was lost (ChatMode false) but a paused ritual
+// goroutine is still alive: the Court reports ContinueResumedPaused, the chat
+// line is printed from the Court's message, nothing is enacted, and the tab is
+// put back out of chat mode.
+func TestHandleContinueCommand_ResumedPausedFromCourtClearsChatMode(t *testing.T) {
+	mock := &mockCourtClient{
+		getEdictFn: func(edictID uint) (*storage.Edict, error) {
+			return &storage.Edict{ID: edictID, Intent: "Test"}, nil
+		},
+		sealsFn: func() ([]storage.Seal, error) { return nil, nil },
+		continueEdictFn: func(key storage.EdictKey) court.ContinueResult {
+			return court.ContinueResult{
+				Status:     court.ContinueResumedPaused,
+				RitualName: "castle-siege",
+				Message:    "▶ Ritual castle-siege resuming...",
+			}
+		},
+	}
+	model := newTestModel(t)
+	model.court = mock
+	model.tabs.DismissWelcome()
+
+	model.tabs.Add("Ritual:e647", "ritual", "e647")
+	tab := model.tabs.TabByTarget("e647")
+	tab.EdictID = 647
+	tab.ChatMode = false
+	model.tabs.SwitchTo(len(model.tabs.tabs) - 1)
+
+	cmd := handleContinueCommand(model, []string{})
+	assert.Nil(t, cmd, "a resumed paused ritual enacts nothing")
+	assert.Empty(t, mock.publishedEvents, "a resumed paused ritual publishes no enactment")
+
+	tab = model.tabs.TabByTarget("e647")
+	assert.False(t, tab.ChatMode, "the tab leaves chat mode when the ritual resumes")
+
+	chat := model.tabs.ChatByTab("e647")
+	found := false
+	for _, m := range chat.Messages {
+		if strings.Contains(m.Content, "Ritual castle-siege resuming") {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "the resume must name the ritual that is resuming")
+}
+
+// TestParseRitualChannelEdictID pins the channel parser :continue uses as its
+// fallback when a tab carries no EdictID: a per-edict ritual channel "e<digits>"
+// yields the edict id, and anything else is refused rather than guessed.
+func TestParseRitualChannelEdictID(t *testing.T) {
+	for _, tc := range []struct {
+		channel string
+		want    uint
+		ok      bool
+	}{
+		{"e647", 647, true},
+		{"e1", 1, true},
+		{"e", 0, false},
+		{"", 0, false},
+		{"chancellor", 0, false},
+		{"x647", 0, false},
+		{"eNaN", 0, false},
+	} {
+		got, ok := parseRitualChannelEdictID(tc.channel)
+		assert.Equal(t, tc.ok, ok, "parse %q ok", tc.channel)
+		assert.Equal(t, tc.want, got, "parse %q id", tc.channel)
+	}
 }
