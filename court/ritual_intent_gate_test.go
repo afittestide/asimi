@@ -497,9 +497,9 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	assert.NotContains(t, act, "a chancellor finding",
 		"the Ruler's text is not a finding to address")
 
-	// --- kind: the altitude of the draft, never a ritual -------------------
+	// --- kind: the edict's altitude; anything but castle renders strike -----
 	strikeInstruction := "Write the complete draft intent for edict"
-	siegeWording := "Describe the castle"
+	castleWording := "Describe the castle"
 	draftsAt := func(kind string, includeKind bool, data storage.JSON, stepStates []RitualStepState) string {
 		d := storage.JSON{
 			"edict": map[string]interface{}{"intent": ""},
@@ -535,20 +535,20 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 		rendered := draftsAt(tc.kind, tc.includeKind, nil, nil)
 		assert.Contains(t, rendered, strikeInstruction, tc.name+" must render the strike instruction")
 		assert.Contains(t, rendered, "using replace_edict", tc.name+" must render the strike instruction")
-		assert.NotContains(t, rendered, siegeWording, tc.name+" must not render siege wording")
+		assert.NotContains(t, rendered, castleWording, tc.name+" must not render castle wording")
 		assert.NotContains(t, rendered, "{{", tc.name+" render must not be a raw template on error")
 	}
 	assert.Equal(t, draftsAt("", false, nil, nil), draftsAt("strike", true, nil, nil),
 		"absent kind and kind=strike must render identically")
 
-	// kind=siege renders the high-level wording only.
-	siege := draftsAt("siege", true, nil, nil)
-	assert.Contains(t, siege, siegeWording, "kind=siege must render the high-level wording")
-	assert.NotContains(t, siege, strikeInstruction, "kind=siege must not render the strike instruction")
-	assert.NotContains(t, siege, "{{", "kind=siege render must not be a raw template on error")
+	// kind=castle renders the high-level wording only.
+	castle := draftsAt("castle", true, nil, nil)
+	assert.Contains(t, castle, castleWording, "kind=castle must render the high-level wording")
+	assert.NotContains(t, castle, strikeInstruction, "kind=castle must not render the strike instruction")
+	assert.NotContains(t, castle, "{{", "kind=castle render must not be a raw template on error")
 
 	// Revision pass: both kinds replace the revision instruction text, keep findings and draft.
-	for _, kind := range []string{"strike", "siege"} {
+	for _, kind := range []string{"strike", "castle"} {
 		rendered := draftsAt(kind, true, storage.JSON{
 			"edict": map[string]interface{}{"intent": "The current draft."},
 			"error": "a chancellor finding",
@@ -560,7 +560,7 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	}
 
 	// Populated, unrevised draft renders empty for every kind.
-	for _, kind := range []string{"strike", "siege", "bogus"} {
+	for _, kind := range []string{"strike", "castle", "bogus"} {
 		rendered := draftsAt(kind, true, storage.JSON{
 			"edict": map[string]interface{}{"intent": "A populated, unrevised draft."},
 		}, nil)
@@ -568,7 +568,7 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	}
 
 	// Ruler-edit branch renders the Ruler's text verbatim for both kinds.
-	for _, kind := range []string{"strike", "siege"} {
+	for _, kind := range []string{"strike", "castle"} {
 		rendered := draftsAt(kind, true, storage.JSON{
 			"edict":        map[string]interface{}{"intent": "The Ruler's own words."},
 			"ruler_edited": true,
@@ -591,11 +591,11 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	assert.Contains(t, text, `delete(exec.Data, "error")`)
 }
 
-// TestReviewingActSiegeCompletenessBar asserts the one-line review bar added
-// for a siege draft — completeness means the castle is stated, not the plan —
+// TestReviewingActCastleCompletenessBar asserts the one-line review bar added
+// for a castle draft — completeness means the castle is stated, not the plan —
 // and that the rest of the reviewing act (bar, seals, loop back to drafting)
 // is untouched for strike, absent, and unknown kinds.
-func TestReviewingActSiegeCompletenessBar(t *testing.T) {
+func TestReviewingActCastleCompletenessBar(t *testing.T) {
 	builtins, err := LoadEmbeddedRituals()
 	require.NoError(t, err)
 	var drafting *RitualDef
@@ -629,7 +629,7 @@ func TestReviewingActSiegeCompletenessBar(t *testing.T) {
 		return runner.expandTemplate(reviewing.Act, e)
 	}
 
-	siegeBar := "completeness means the castle is stated"
+	castleBar := "completeness means the castle is stated"
 	for _, tc := range []struct {
 		name        string
 		kind        string
@@ -644,18 +644,18 @@ func TestReviewingActSiegeCompletenessBar(t *testing.T) {
 			tc.name+" must keep the existing review bar")
 		assert.Contains(t, rendered, "Call record_precedent ONCE",
 			tc.name+" must keep the reviewing instructions")
-		assert.NotContains(t, rendered, siegeBar, tc.name+" must not render the siege review bar")
+		assert.NotContains(t, rendered, castleBar, tc.name+" must not render the castle review bar")
 		assert.NotContains(t, rendered, "{{", tc.name+" render must not be a raw template on error")
 	}
 
-	siege := reviewAt("siege", true)
-	assert.Contains(t, siege, siegeBar, "kind=siege must state that completeness means the castle, not the plan")
-	assert.Contains(t, siege, "Check for clarity, completeness, scope and alignment",
-		"kind=siege must keep the existing review bar alongside the siege line")
-	assert.Contains(t, siege, "Do NOT call replace_edict or new_edict",
-		"kind=siege must keep the rest of the reviewing instructions")
-	assert.Contains(t, siege, "The draft.", "kind=siege must still hand over the draft")
-	assert.NotContains(t, siege, "{{", "kind=siege render must not be a raw template on error")
+	castle := reviewAt("castle", true)
+	assert.Contains(t, castle, castleBar, "kind=castle must state that completeness means the castle, not the plan")
+	assert.Contains(t, castle, "Check for clarity, completeness, scope and alignment",
+		"kind=castle must keep the existing review bar alongside the castle line")
+	assert.Contains(t, castle, "Do NOT call replace_edict or new_edict",
+		"kind=castle must keep the rest of the reviewing instructions")
+	assert.Contains(t, castle, "The draft.", "kind=castle must still hand over the draft")
+	assert.NotContains(t, castle, "{{", "kind=castle render must not be a raw template on error")
 
 	// The seals and the loop back to drafting are the same for both kinds.
 	assert.Equal(t, "drafting", drafting.Steps[0].Name)
@@ -692,7 +692,7 @@ func TestRulerEditedFlagIsClearedBySuccessfulStep(t *testing.T) {
 	require.NoError(t, db.Create(&storage.Edict{ID: key.ID, Username: key.Username, Project: key.Project, Intent: "x"}).Error)
 
 	ctx := context.Background()
-	exec, err := runner.Start(ctx, "drafting", key, nil, func(any) {})
+	exec, err := runner.Start(ctx, "drafting", key, map[string]string{"edict_id": fmt.Sprintf("%d", key.ID), "kind": "strike"}, func(any) {})
 	require.NoError(t, err)
 	exec.Data["ruler_edited"] = true
 	exec.Data["error"] = "a stale failure"
@@ -782,7 +782,7 @@ func revisionRun(t *testing.T, edited string, gateAnswers ...string) (*RitualExe
 	}
 
 	ctx := context.Background()
-	exec, err := runner.Start(ctx, "drafting", key, nil, notify)
+	exec, err := runner.Start(ctx, "drafting", key, map[string]string{"edict_id": fmt.Sprintf("%d", key.ID), "kind": "strike"}, notify)
 	require.NoError(t, err)
 	runner.updateDraftIntent = func(k storage.EdictKey, text string) error {
 		return db.Model(&storage.Edict{}).

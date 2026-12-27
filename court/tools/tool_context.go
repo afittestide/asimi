@@ -154,7 +154,7 @@ type EdictSealer interface {
 // EventEdictDrafted so the drafting ritual runs Chancellor review before the
 // Ruler is prompted. Implemented by the Court.
 type DraftCreator interface {
-	CreateDraftEdict(summary, issueRef, intent, sessionID string) (*storage.Edict, error)
+	CreateDraftEdict(summary, issueRef, intent, kind, sessionID string) (*storage.Edict, error)
 }
 
 // DraftUpdater updates a draft edict's intent (and optional summary/issue_ref)

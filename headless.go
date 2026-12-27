@@ -544,15 +544,15 @@ func (s *headlessSink) handle(msg any) {
 	}
 }
 
-// handleEvent processes EventNotificationMsg, auto-enacting swift-strike
-// when an edict is created (mirrors TUI handsoff behavior).
+// handleEvent processes EventNotificationMsg, auto-enacting the edict's
+// kind-selected ritual when an edict is created (mirrors TUI handsoff behavior).
 func (s *headlessSink) handleEvent(msg court.EventNotificationMsg) {
 	switch msg.EventType {
 	case storage.EventRitualEnacted:
 		// Track rituals enacted by the secretary (via enact_ritual tool).
 		// This prevents StreamDoneMsg from finishing early while the
 		// ritual goroutine is still running. The sink's own auto-enact
-		// path (EventEdictCreated → enactSwiftStrike) already adds to
+		// path (EventEdictCreated → enactRitual) already adds to
 		// enactedSet before publishing this event, so we only add here
 		// if not already present.
 		edictID := msg.EdictKey.ID
@@ -581,7 +581,8 @@ func (s *headlessSink) handleEvent(msg court.EventNotificationMsg) {
 		}
 		fmt.Printf("\n[edict %d created] %s\n", edictID, intent)
 		if s.handsoff {
-			s.enactSwiftStrike(edictID)
+			kind, _ := msg.Payload["kind"].(string)
+			s.enactRitual(edictID, ritualForEdict(&storage.Edict{Kind: storage.EdictKind(kind)}))
 		}
 
 	case storage.EventRitualCompleted:
@@ -1073,21 +1074,22 @@ func (s *headlessSink) promptQuestion(q storage.ZhengmingQuestion) string {
 	}
 }
 
-// enactSwiftStrike publishes EventRitualEnacted to trigger the swift-strike
-// ritual for the given edict, mirroring the TUI's enactRitualForEdict.
-func (s *headlessSink) enactSwiftStrike(edictID uint) {
+// enactRitual publishes EventRitualEnacted to trigger the named ritual for the
+// given edict, mirroring the TUI's enactRitualForEdict. The ritual name comes
+// from ritualForEdict (the same resolver the TUI uses), never a literal here.
+func (s *headlessSink) enactRitual(edictID uint, ritualName string) {
 	if s.court == nil {
 		return
 	}
 	key := s.court.EdictKey(edictID)
 	payload := storage.JSON{
-		"ritual_name": "swift-strike",
+		"ritual_name": ritualName,
 		"edict_id":    edictID,
 		"inputs": map[string]interface{}{
 			"edict_id": fmt.Sprintf("%d", edictID),
 		},
 	}
-	fmt.Printf("[enacting swift-strike for edict %d]\n", edictID)
+	fmt.Printf("[enacting %s for edict %d]\n", ritualName, edictID)
 	s.court.PublishEvent(key, storage.EventRitualEnacted, payload)
 }
 

@@ -1169,6 +1169,48 @@ func TestBackfillZhengmingKind_CoercesSentinel(t *testing.T) {
 	}
 }
 
+// TestBackfillEdictKind_BackfillsEmptyAndIsIdempotent verifies legacy edict
+// rows written before the kind column existed are backfilled to strike, that a
+// castle row is left alone, and that a second run changes nothing.
+func TestBackfillEdictKind_BackfillsEmptyAndIsIdempotent(t *testing.T) {
+	db := setupCourtSchemaTestDB(t)
+	if err := db.Exec(`INSERT INTO edicts (id, username, project, intent, summary, kind) VALUES
+		(1, 'ruler', 'proj', 'legacy', 's', ''),
+		(2, 'ruler', 'proj', 'legacy null', 's', NULL),
+		(3, 'ruler', 'proj', 'castle', 's', 'castle')`).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := PostGormMigrate(db, "ruler"); err != nil {
+		t.Fatalf("PostGormMigrate: %v", err)
+	}
+	for _, id := range []uint{1, 2} {
+		var got Edict
+		if err := db.First(&got, "id = ?", id).Error; err != nil {
+			t.Fatalf("read edict %d: %v", id, err)
+		}
+		if got.Kind != EdictKindStrike {
+			t.Errorf("edict %d kind = %q, want strike", id, got.Kind)
+		}
+	}
+	var castle Edict
+	if err := db.First(&castle, "id = ?", 3).Error; err != nil {
+		t.Fatalf("read castle edict: %v", err)
+	}
+	if castle.Kind != EdictKindCastle {
+		t.Errorf("castle edict kind = %q, want castle (the backfill must not disturb a set kind)", castle.Kind)
+	}
+
+	// Idempotent: a second run leaves every row unchanged.
+	if err := backfillEdictKind(db); err != nil {
+		t.Fatalf("second backfill: %v", err)
+	}
+	var again Edict
+	db.First(&again, "id = ?", 1)
+	if again.Kind != EdictKindStrike {
+		t.Errorf("idempotency: edict 1 kind drifted to %q", again.Kind)
+	}
+}
+
 // TestJudgeVerdict_NullEdictIDTolerated covers case 5: a NULL edict_id is
 // readable, and such a row can neither block nor unblock a gate.
 func TestJudgeVerdict_NullEdictIDTolerated(t *testing.T) {

@@ -8494,7 +8494,7 @@ func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
 		return next, nil
 	})
 
-	edict, err := s.CreateDraftEdict("My draft summary", "org/repo#12", "Draft intent body", "sess-1")
+	edict, err := s.CreateDraftEdict("My draft summary", "org/repo#12", "Draft intent body", "strike", "sess-1")
 	require.NoError(t, err)
 	assert.Equal(t, uint(501), edict.ID)
 	assert.Equal(t, "My draft summary", edict.Summary)
@@ -8514,6 +8514,8 @@ func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
 	assert.Equal(t, storage.EventEdictDrafted, events[0].EventType)
 	assert.Equal(t, "My draft summary", events[0].Payload["summary"])
 	assert.Equal(t, "Draft intent body", events[0].Payload["intent"])
+	assert.Equal(t, "strike", events[0].Payload["kind"],
+		"edict_drafted must echo the edict's kind so the drafting ritual receives it")
 
 	// Earth sealing must be refused on a draft edict.
 	assert.Error(t, s.GrantRulerSeal(edict.ID, "notes"))
@@ -8541,7 +8543,7 @@ func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
 	s.SetEdictIDAllocator(func() (uint, error) {
 		return 0, fmt.Errorf("allocator unavailable")
 	})
-	_, err = s.CreateDraftEdict("Should fail", "", "body", "sess-err")
+	_, err = s.CreateDraftEdict("Should fail", "", "body", "strike", "sess-err")
 	require.Error(t, err)
 	var count int64
 	require.NoError(t, db.Model(&storage.Edict{}).Where("summary = ?", "Should fail").Count(&count).Error)
@@ -8550,7 +8552,7 @@ func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
 	// Passing nil restores the default local MAX(id)+1 allocator, and title-first
 	// drafts (empty intent) persist empty intent and publish EventEdictDrafted.
 	s.SetEdictIDAllocator(nil)
-	titleOnly, err := s.CreateDraftEdict("Title-first summary", "", "", "sess-2")
+	titleOnly, err := s.CreateDraftEdict("Title-first summary", "", "", "strike", "sess-2")
 	require.NoError(t, err)
 	assert.Equal(t, uint(502), titleOnly.ID)
 	assert.Equal(t, "", titleOnly.Intent)
@@ -8574,7 +8576,7 @@ func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
 	sB := NewCourt(db, &config.CourtConfig{Project: "projB"}, nil, slog.Default())
 	sB.username = "ruler"
 
-	draftA, err := sA.CreateDraftEdict("Summary A", "", "Intent A", "sess-a")
+	draftA, err := sA.CreateDraftEdict("Summary A", "", "Intent A", "strike", "sess-a")
 	require.NoError(t, err)
 	assert.Equal(t, uint(777), draftA.ID)
 
@@ -8596,6 +8598,78 @@ func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
 	err = sA.UpdateDraftEdict(777, "Bypass attempt", "", "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "status is")
+}
+
+// TestEdictKind_CreationStrictReadTolerant pins the two halves of the kind
+// contract: creation refuses a missing or unknown kind, while reading a stored
+// row treats an absent or unrecognized kind as strike.
+func TestEdictKind_CreationStrictReadTolerant(t *testing.T) {
+	db := setupCourtTestDB(t)
+	s := NewCourt(db, &config.CourtConfig{Project: "proj"}, nil, slog.Default())
+	s.username = "ruler"
+
+	for _, bad := range []string{"", "siege", "CASTLE", "bogus"} {
+		if _, err := s.CreateDraftEdict("s", "", "body", bad, ""); err == nil {
+			t.Errorf("CreateDraftEdict with kind %q must error", bad)
+		}
+	}
+	var count int64
+	require.NoError(t, db.Model(&storage.Edict{}).Where("summary = ?", "s").Count(&count).Error)
+	assert.Equal(t, int64(0), count, "no edict may be written for an invalid kind")
+
+	// A castle edict is stored and persisted with its kind.
+	castle, err := s.CreateDraftEdict("Castle", "", "what and why", "castle", "")
+	require.NoError(t, err)
+	var reloaded storage.Edict
+	require.NoError(t, db.First(&reloaded, "id = ?", castle.ID).Error)
+	assert.Equal(t, storage.EdictKindCastle, reloaded.Kind)
+	assert.Equal(t, storage.EdictKindCastle, reloaded.EffectiveKind())
+
+	// Reading is tolerant: absent and unknown kinds read as strike.
+	for _, e := range []storage.Edict{
+		{},
+		{Kind: ""},
+		{Kind: "bogus"},
+		{Kind: "siege"},
+	} {
+		assert.Equal(t, storage.EdictKindStrike, e.EffectiveKind(), "kind %q must read as strike", e.Kind)
+	}
+	assert.Equal(t, storage.EdictKindCastle, storage.Edict{Kind: storage.EdictKindCastle}.EffectiveKind())
+
+	// replace_edict never rewrites a kind: only intent, summary and issue_ref move.
+	require.NoError(t, s.UpdateDraftEdict(castle.ID, "revised what", "new summary", "org/x#1"))
+	require.NoError(t, db.First(&reloaded, "id = ?", castle.ID).Error)
+	assert.Equal(t, storage.EdictKindCastle, reloaded.Kind, "replace must not rewrite a kind")
+	assert.Equal(t, "revised what", reloaded.Intent)
+}
+
+// TestCreateEdict_ApprovalPathCarriesStrike asserts the approval paths that
+// write an edict without asking for a kind still leave a kind recorded: strike.
+func TestCreateEdict_ApprovalPathCarriesStrike(t *testing.T) {
+	db := setupCourtTestDB(t)
+	s := NewCourt(db, &config.CourtConfig{Project: "proj"}, nil, slog.Default())
+	s.username = "ruler"
+
+	created, err := s.CreateEdict("org/x#2", "Approved suggestion", "")
+	require.NoError(t, err)
+	assert.Equal(t, storage.EdictKindStrike, created.Kind)
+
+	silent, err := s.CreateEdictSilent("", "Project init", "")
+	require.NoError(t, err)
+	assert.Equal(t, storage.EdictKindStrike, silent.Kind)
+
+	for _, id := range []uint{created.ID, silent.ID} {
+		var row storage.Edict
+		require.NoError(t, db.First(&row, "id = ?", id).Error)
+		assert.Equal(t, storage.EdictKindStrike, row.Kind, "edict %d created by an approval path must carry strike", id)
+	}
+
+	// EventEdictCreated echoes the created edict's kind so the prompt has it
+	// without a synchronous read.
+	var events []storage.TianEvent
+	require.NoError(t, db.Where("edict_id = ? AND event_type = ?", created.ID, storage.EventEdictCreated).Find(&events).Error)
+	require.Len(t, events, 1)
+	assert.Equal(t, "strike", events[0].Payload["kind"])
 }
 
 func TestPersistedIntentApprovalZhengming_PostRestartFallback(t *testing.T) {
@@ -8628,14 +8702,14 @@ func TestPersistedIntentApprovalZhengming_PostRestartFallback(t *testing.T) {
 	go s.ritualGuard.Run(ctx)
 
 	// Create four draft edicts to exercise Approve, Cancel, AlreadyCancelled, and Chat/Freeform.
-	eApprove, err := s.CreateDraftEdict("Approve me", "", "Intent A", "")
+	eApprove, err := s.CreateDraftEdict("Approve me", "", "Intent A", "strike", "")
 	require.NoError(t, err)
-	eCancel, err := s.CreateDraftEdict("Cancel me", "", "Intent B", "")
+	eCancel, err := s.CreateDraftEdict("Cancel me", "", "Intent B", "strike", "")
 	require.NoError(t, err)
-	eAlreadyCancelled, err := s.CreateDraftEdict("Already cancelled", "", "Intent D", "")
+	eAlreadyCancelled, err := s.CreateDraftEdict("Already cancelled", "", "Intent D", "strike", "")
 	require.NoError(t, err)
 	require.NoError(t, s.CancelEdict(eAlreadyCancelled.ID))
-	eFeedback, err := s.CreateDraftEdict("Feedback me", "", "Intent C", "")
+	eFeedback, err := s.CreateDraftEdict("Feedback me", "", "Intent C", "strike", "")
 	require.NoError(t, err)
 
 	makeReq := func(reqID string, edictID uint) storage.Zhengming {

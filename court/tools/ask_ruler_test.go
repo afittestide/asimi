@@ -139,20 +139,22 @@ type mockDraftCreator struct {
 	summary   string
 	issueRef  string
 	intent    string
+	kind      string
 	sessionID string
 	called    int
 }
 
-func (m *mockDraftCreator) CreateDraftEdict(summary, issueRef, intent, sessionID string) (*storage.Edict, error) {
+func (m *mockDraftCreator) CreateDraftEdict(summary, issueRef, intent, kind, sessionID string) (*storage.Edict, error) {
 	m.called++
 	m.summary = summary
 	m.issueRef = issueRef
 	m.intent = intent
+	m.kind = kind
 	m.sessionID = sessionID
 	if m.nextID == 0 {
 		m.nextID = 42
 	}
-	return &storage.Edict{ID: m.nextID, Summary: summary, IssueRef: issueRef, Intent: intent, SessionID: sessionID}, nil
+	return &storage.Edict{ID: m.nextID, Summary: summary, IssueRef: issueRef, Intent: intent, Kind: storage.EdictKind(kind), SessionID: sessionID}, nil
 }
 
 type mockDraftUpdater struct {
@@ -188,6 +190,7 @@ func TestNewEdictTool_CreatesDraftEdict(t *testing.T) {
 	input := `{
 		"suggestion": "Create a new edict for something",
 		"summary": "new edict",
+		"kind": "strike",
 		"evidence": "court/court.go:10",
 		"issue_ref": "afittestide/asimi-cli#168"
 	}`
@@ -219,6 +222,57 @@ func TestNewEdictTool_CreatesDraftEdict(t *testing.T) {
 	if !strings.Contains(drafts.intent, "court/court.go:10") {
 		t.Errorf("expected evidence in intent, got:\n%s", drafts.intent)
 	}
+	if drafts.kind != "strike" {
+		t.Errorf("expected kind 'strike' passed to CreateDraftEdict, got %q", drafts.kind)
+	}
+}
+
+// TestNewEdictTool_KindIsRequiredAndStrict asserts creation is strict: a
+// caller that supplies no kind, or a value that is neither strike nor castle,
+// gets an error rather than a quiet strike.
+func TestNewEdictTool_KindIsRequiredAndStrict(t *testing.T) {
+	schema := (NewEdictTool{}).ParameterSchema()
+	required, _ := schema["required"].([]string)
+	if !containsString(required, "kind") {
+		t.Fatalf("new_edict schema must list kind as required, got %v", required)
+	}
+	kindProp, _ := schema["properties"].(map[string]any)["kind"].(map[string]any)
+	enum, _ := kindProp["enum"].([]string)
+	if len(enum) != 2 || !containsString(enum, "strike") || !containsString(enum, "castle") {
+		t.Fatalf("new_edict kind enum must be [strike castle], got %v", enum)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"missing kind", `{"suggestion":"Do it","summary":"s"}`},
+		{"empty kind", `{"suggestion":"Do it","summary":"s","kind":""}`},
+		{"unknown kind", `{"suggestion":"Do it","summary":"s","kind":"siege"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drafts := &mockDraftCreator{nextID: 9}
+			tool := NewEdictTool{
+				Ctx:    ToolContext{MinisterID: "secretary"},
+				Drafts: drafts,
+			}
+			if _, err := tool.Call(context.Background(), tc.input); err == nil {
+				t.Fatalf("expected an error for %s, got nil", tc.name)
+			}
+			if drafts.called != 0 {
+				t.Fatalf("no draft may be created for %s, got %d calls", tc.name, drafts.called)
+			}
+		})
+	}
+}
+
+func containsString(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestReplaceEdictTool_PassesEdictIDInKey(t *testing.T) {
@@ -359,7 +413,7 @@ func TestNewEdictTool_NilDraftCreatorReturnsError(t *testing.T) {
 	tool := NewEdictTool{
 		Ctx: ToolContext{Username: "sageuser", Project: "myproject", MinisterID: "secretary"},
 	}
-	_, err := tool.Call(context.Background(), `{"suggestion":"Draft body","summary":"summary"}`)
+	_, err := tool.Call(context.Background(), `{"suggestion":"Draft body","summary":"summary","kind":"strike"}`)
 	if err == nil {
 		t.Fatal("expected error when DraftCreator is nil")
 	}
@@ -650,6 +704,7 @@ func TestNewEdictOpensNoEditor(t *testing.T) {
 			input, _ := json.Marshal(map[string]any{
 				"suggestion":       suggestion,
 				"summary":          "short",
+				"kind":             "strike",
 				"review_in_editor": true, // a stale caller must be ignored, not honoured
 			})
 			out, err := tool.Call(context.Background(), string(input))

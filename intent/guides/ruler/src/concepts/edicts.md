@@ -14,6 +14,7 @@ seal.
 | **Intent** | What you want done — the *what* and *why* |
 | **Summary** | A one-line title for the docket |
 | **Issue reference** | Optional link to a GitHub issue (`owner/repo#N`) |
+| **Kind** | The altitude of the intent: `strike` (detailed) or `castle` (only the why and what; the how is left to the minister of War). Chosen when the edict is created and stored — unlike status, it is fixed at creation and decides which ritual implements the edict (`swift-strike` or `castle-siege`) |
 | **Session** | The conversation the edict was born in |
 | **Status** | Where it stands: `draft`, `intent-approved`, `active`, `blocked`, `sealed`, or `cancelled` |
 

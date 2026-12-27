@@ -248,7 +248,7 @@ func TestDeliverPendingZhengming_IntentApprovalRoutesToRitualChannel(t *testing.
 	s := NewCourt(db, &config.CourtConfig{Project: "test-project"}, nil, slog.Default())
 	s.username = "test-user"
 
-	edict, err := s.CreateDraftEdict("Draft summary", "", "Full draft intent", "sess-orig")
+	edict, err := s.CreateDraftEdict("Draft summary", "", "Full draft intent", "strike", "sess-orig")
 	require.NoError(t, err)
 
 	req := storage.Zhengming{

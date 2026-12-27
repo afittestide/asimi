@@ -1007,3 +1007,49 @@ func TestHandleSwitchCommand_SetContextFailureYieldsErrorToast(t *testing.T) {
 	assert.Contains(t, toast.message, "Switch failed")
 	assert.Equal(t, "error", toast.msgType)
 }
+
+// TestHandleEdictCommand_EnactChoosesRitualByKind verifies `:edict <id> enact`
+// enacts the ritual the edict's kind selects, through the shared resolver:
+// strike → swift-strike, castle → castle-siege, absent → strike.
+func TestHandleEdictCommand_EnactChoosesRitualByKind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind storage.EdictKind
+		want string
+	}{
+		{"strike edict enacts swift-strike", storage.EdictKindStrike, "swift-strike"},
+		{"castle edict enacts castle-siege", storage.EdictKindCastle, "castle-siege"},
+		{"absent kind reads as strike", "", "swift-strike"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockCourtClient{
+				getEdictFn: func(id uint) (*storage.Edict, error) {
+					return &storage.Edict{ID: id, Intent: "Do it", Kind: tc.kind}, nil
+				},
+			}
+			model := newTestModel(t)
+			model.court = mock
+
+			cmd := handleEdictCommand(model, []string{"42", "enact"})
+			require.NotNil(t, cmd)
+			require.Nil(t, cmd(), "enactRitualForEdict returns nil — the ritual manager handles notifications")
+			require.Len(t, mock.publishedEvents, 1)
+			assert.Equal(t, storage.EventRitualEnacted, mock.publishedEvents[0].eventType)
+			assert.Equal(t, tc.want, mock.publishedEvents[0].payload["ritual_name"])
+		})
+	}
+
+	// A missing edict is reported and no event is published.
+	mock := &mockCourtClient{
+		getEdictFn: func(uint) (*storage.Edict, error) { return nil, fmt.Errorf("not found") },
+	}
+	model := newTestModel(t)
+	model.court = mock
+	cmd := handleEdictCommand(model, []string{"9", "enact"})
+	require.NotNil(t, cmd)
+	msg := cmd()
+	ctxMsg, ok := msg.(showContextMsg)
+	require.True(t, ok, "expected showContextMsg for a missing edict, got %T", msg)
+	assert.Contains(t, ctxMsg.content, "Edict not found: 9")
+	assert.Empty(t, mock.publishedEvents)
+}

@@ -1,6 +1,6 @@
 # This file contains the builtin rituals (aka workflows) used by the Court
 - name: drafting
-  description: "Review and refine a draft edict intent through the Chancellor before Ruler approval. Draft at kind: strike (default) for a detailed intent, or kind: siege for a castle-only intent that leaves the plan to the minister of War"
+  description: "Review and refine a draft edict intent through the Chancellor before Ruler approval. There are two kinds of edict: `strike`, where the intent is detailed, and `castle`, where the intent is only the why and what, with the how left to the minister of War. Choose the kind when the edict is created."
   triggers:
     - event: edict_drafted
   inputs:
@@ -9,8 +9,7 @@
       required: true
     kind:
       type: string
-      required: false
-      default: strike
+      required: true
   max_retries: 3
   steps:
     - name: drafting
@@ -27,8 +26,8 @@
         ## The Ruler's text (preserve verbatim)
         {{ .edict.intent }}
         {{- else if not .edict.intent }}
-        {{- if eq (printf "%v" .kind) "siege" }}
-        Write a high-level draft intent for edict {{ .edict_id }}{{ if .edict.summary }} ({{ .edict.summary }}){{ end }} using replace_edict (edict_id {{ .edict_id }}). Describe the castle: what we want to add and why. Leave the details to the minister of War, who plans the siege and writes the lings. Do not include implementation steps or file-level detail.
+        {{- if eq (printf "%v" .kind) "castle" }}
+        Write a high-level draft intent for edict {{ .edict_id }}{{ if .edict.summary }} ({{ .edict.summary }}){{ end }} using replace_edict (edict_id {{ .edict_id }}). Describe the castle: what we want to add and why. Leave the details to the minister of War, who plans the work and writes the lings. Do not include implementation steps or file-level detail.
         {{- else }}
         Write the complete draft intent for edict {{ .edict_id }}{{ if .edict.summary }} ({{ .edict.summary }}){{ end }} using replace_edict (edict_id {{ .edict_id }}).
         {{- end }}
@@ -39,7 +38,7 @@
         {{- end }}
         {{- else if and .error .step_results.reviewing }}
         Revisions were requested for the draft intent of edict {{ .edict_id }}.
-        {{- if eq (printf "%v" .kind) "siege" }}
+        {{- if eq (printf "%v" .kind) "castle" }}
         Revise the high-level draft using replace_edict (edict_id {{ .edict_id }}) to address every finding. Keep it high-level: describe the castle (what and why) and leave implementation steps and file-level detail to the minister of War.
         {{- else }}
         Revise the full draft using replace_edict (edict_id {{ .edict_id }}) to address every finding:
@@ -58,8 +57,8 @@
         Review the draft intent for edict {{ .edict_id }}.
         Don't get too techincal - leave the details to the forge. 
         Check for clarity, completeness, scope and alignment.
-        {{- if eq (printf "%v" .kind) "siege" }}
-        This is a siege (castle-only) draft: completeness means the castle is stated — what and why — not the plan, which is left to the minister of War.
+        {{- if eq (printf "%v" .kind) "castle" }}
+        This is a castle draft: completeness means the castle is stated — what and why — not the plan, which is left to the minister of War.
         {{- end }}
         Call record_precedent ONCE with edict_id {{ .edict_id }}
         Do NOT call replace_edict or new_edict — the Secretary handles revisions.
@@ -673,3 +672,4 @@
 
         ## PR Details
         {{ .pr_details }}
+

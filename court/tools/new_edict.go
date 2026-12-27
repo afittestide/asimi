@@ -39,6 +39,7 @@ func (t NewEdictTool) Call(ctx context.Context, input string) (string, error) {
 		Priority   string `json:"priority"`
 		Evidence   string `json:"evidence"`
 		IssueRef   string `json:"issue_ref"`
+		Kind       string `json:"kind"`
 	}
 	if err := json.Unmarshal([]byte(input), &params); err != nil {
 		return "", fmt.Errorf("invalid input: %w", err)
@@ -49,6 +50,11 @@ func (t NewEdictTool) Call(ctx context.Context, input string) (string, error) {
 	if params.Summary == "" {
 		return "", fmt.Errorf("summary is required")
 	}
+	// Creation is strict: a caller that supplies no kind, or a value that is
+	// neither strike nor castle, gets an error rather than a quiet strike.
+	if _, err := storage.ParseEdictKind(params.Kind); err != nil {
+		return "", err
+	}
 	if t.Drafts == nil {
 		return "", fmt.Errorf("draft creator not configured")
 	}
@@ -58,7 +64,7 @@ func (t NewEdictTool) Call(ctx context.Context, input string) (string, error) {
 		return "", err
 	}
 
-	edict, err := t.Drafts.CreateDraftEdict(params.Summary, params.IssueRef, intent, SessionIDFromContext(ctx))
+	edict, err := t.Drafts.CreateDraftEdict(params.Summary, params.IssueRef, intent, params.Kind, SessionIDFromContext(ctx))
 	if err != nil {
 		return "", fmt.Errorf("failed to create draft edict: %w", err)
 	}
@@ -95,8 +101,13 @@ func (t NewEdictTool) ParameterSchema() map[string]any {
 				"type":        "string",
 				"description": "Optional. Canonical reference of the issue motivating this edict, e.g. 'afittestide/asimi-cli#168' or its GitHub URL. Stored verbatim on the created edict.",
 			},
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"strike", "castle"},
+				"description": "Required. There are two kinds of edict: `strike`, where the intent is detailed, and `castle`, where the intent is only the why and what, with the how left to the minister of War.",
+			},
 		},
-		"required": []string{"suggestion", "summary"},
+		"required": []string{"suggestion", "summary", "kind"},
 	}
 }
 

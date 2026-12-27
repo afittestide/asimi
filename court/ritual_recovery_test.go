@@ -12,6 +12,7 @@ import (
 
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/storage"
+	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -2345,6 +2346,95 @@ func TestPromptForAbortedRituals_RecoverRetriggersRitual(t *testing.T) {
 	if execAfter.State != RitualStateCompleted {
 		t.Errorf("expected state %s after recovery, got %s (ritual may not have been re-triggered)",
 			RitualStateCompleted, execAfter.State)
+	}
+}
+
+// TestPromptForAbortedRituals_DraftingRecoverySuppliesKind verifies that a
+// drafting execution saved before kind became required (inputs = {edict_id}
+// only) is re-triggered with a kind from the edict's own row, so boot-time
+// recovery continues the work instead of dying on "required input kind not
+// provided". A castle edict supplies castle; an absent kind reads as strike.
+func TestPromptForAbortedRituals_DraftingRecoverySuppliesKind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind storage.EdictKind
+		want string
+	}{
+		{"legacy drafting execution on a strike edict", "", "strike"},
+		{"legacy drafting execution on a castle edict", storage.EdictKindCastle, "castle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRecoveryTestDB(t)
+
+			edict := storage.Edict{Intent: "Draft", Username: "testuser", Project: "testproject", Kind: tc.kind}
+			if err := db.Create(&edict).Error; err != nil {
+				t.Fatalf("failed to create edict: %v", err)
+			}
+
+			abortedExecID := "aborted-drafting-kind"
+			abortedExec := &RitualExecution{
+				ID: abortedExecID, RitualName: draftingRitual, EdictID: edict.ID,
+				Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
+				Data: storage.JSON{"inputs": map[string]interface{}{"edict_id": fmt.Sprintf("%d", edict.ID)}},
+			}
+			if err := db.Save(abortedExec).Error; err != nil {
+				t.Fatalf("failed to create aborted ritual: %v", err)
+			}
+			db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "drafting", Status: "pending"})
+
+			chancellor := newMockZhengmingMinister(
+				func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
+					return "req-drafting-kind", nil
+				},
+				func(ctx context.Context, requestID string) (string, error) {
+					return "Recover from step 0", nil
+				},
+			)
+
+			// The drafting ritual requires kind; without it Start rejects the
+			// re-trigger, so the row never reaches recovering's completion.
+			builtins, err := LoadEmbeddedRituals()
+			if err != nil {
+				t.Fatalf("load builtins: %v", err)
+			}
+			base := NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil)
+			rg := NewRitualGuard(RitualGuardOpts{
+				Base: base,
+				GetMinister: func(id string) Minister {
+					if id == "secretary" {
+						return chancellor
+					}
+					return nil
+				},
+				StreamingCtx:     func(string) context.Context { return context.Background() },
+				RequestZhengming: chancellor.RequestZhengming,
+				WaitForZhengming: chancellor.WaitForZhengming,
+			})
+			for _, r := range builtins {
+				rg.ritualRegistry.Register(r)
+			}
+			rg.SetNotify(func(msg interface{}) {})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			rg.promptForAbortedRituals(ctx)
+
+			// startRitual runs asynchronously; wait for the re-triggered row.
+			var reTriggered []RitualExecution
+			require.Eventually(t, func() bool {
+				if err := db.Where("edict_id = ? AND ritual_name = ? AND id <> ?", edict.ID, draftingRitual, abortedExecID).
+					Find(&reTriggered).Error; err != nil {
+					return false
+				}
+				return len(reTriggered) > 0
+			}, 2*time.Second, 10*time.Millisecond,
+				"expected a re-triggered drafting execution (the required kind must have been supplied)")
+
+			inputs, _ := reTriggered[0].Data["inputs"].(map[string]interface{})
+			if got := fmt.Sprintf("%v", inputs["kind"]); got != tc.want {
+				t.Errorf("re-triggered drafting input kind = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -95,7 +95,7 @@ Asimi ships a set of rituals. These are the ones you will meet first:
 
 | Ritual | For | Steps |
 |--------|-----|-------|
-| **drafting** | Draft edict intent review (`edict_drafted` trigger); optional `kind` input sets the altitude of the draft — `strike` (default) for a detailed intent, `siege` for a castle-only intent passed via `enact_ritual` with `inputs: {kind: siege}`; it does not select a ritual | drafting → reviewing |
+| **drafting** | Draft edict intent review (`edict_drafted` trigger); the required `kind` input states the edict's altitude — `strike` for a detailed intent, `castle` for a high-level intent that leaves the how to the minister of War. The kind is chosen when the edict is created and decides which ritual implements it (`strike` → `swift-strike`, `castle` → `castle-siege`) | drafting → reviewing |
 | **swift-strike** | Small, focused changes | forging → judging → reviewing |
 | **castle-siege** | Medium work needing a plan | strategizing → implementing (fork over lings) → judging → reviewing |
 | **merge-worktree** | Landing a sealed edict | landing |

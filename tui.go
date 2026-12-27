@@ -331,10 +331,14 @@ type editorResultMsg struct {
 	Err        error
 }
 
-// pendingRitualEnact tracks state when waiting for Ruler confirmation to enact swift-strike
+// pendingRitualEnact tracks state when waiting for Ruler confirmation to enact
+// a ritual. ritualName is the ritual the prompt named (resolved from the
+// edict's kind by ritualForEdict), so the confirm handler enacts exactly the
+// ritual the Ruler said yes to.
 type pendingRitualEnact struct {
-	edictID uint
-	intent  string
+	edictID    uint
+	intent     string
+	ritualName string
 }
 
 // pendingSealOverride tracks state when waiting for Ruler confirmation to seal without prerequisites
@@ -3354,6 +3358,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.commandLine.AddToast(text, "info", 3*time.Second)
 		case storage.EventEdictCreated:
 			intent, _ := msg.Payload["intent"].(string)
+			kind, _ := msg.Payload["kind"].(string)
 			id := msg.EdictKey.ID
 			if intent == "" {
 				intent = "New edict"
@@ -3366,9 +3371,10 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			text := fmt.Sprintf("%sEdict %d Created: %s", "📜 ", id, intent)
 			chat.AddToRawHistory("CONTEXT", text)
 			m.commandLine.AddToast(text, "info", 3*time.Second)
-			// Prompt the ruler to enact swift-strike
-			m.pendingRitualEnact = &pendingRitualEnact{edictID: id, intent: intent}
-			cmds = append(cmds, m.enterYesNoOrAuto(fmt.Sprintf("Enact swift-strike for edict %d?", id), true))
+			// Prompt the ruler to enact the ritual this edict's kind selects
+			ritualName := ritualForEdict(&storage.Edict{Kind: storage.EdictKind(kind)})
+			m.pendingRitualEnact = &pendingRitualEnact{edictID: id, intent: intent, ritualName: ritualName}
+			cmds = append(cmds, m.enterYesNoOrAuto(fmt.Sprintf("Enact %s for edict %d?", ritualName, id), true))
 		case storage.EventEdictSealed:
 			text := fmt.Sprintf("✅ Edict %d sealed and ascended to Heaven", msg.EdictKey.ID)
 			chat.AddToRawHistory("CONTEXT", text)
@@ -3756,6 +3762,12 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Check if this is a response to a ritual enactment request
 		if m.pendingRitualEnact != nil {
 			edictID := m.pendingRitualEnact.edictID
+			ritualName := m.pendingRitualEnact.ritualName
+			if ritualName == "" {
+				// A pending state carried from before the kind was resolved:
+				// an absent kind reads as strike.
+				ritualName = ritualForEdict(&storage.Edict{})
+			}
 			m.pendingRitualEnact = nil
 			if msg.answer {
 				// User confirmed - pre-create the ritual tab immediately
@@ -3768,7 +3780,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 					chat.AddMessage(fmt.Sprintf("%sPreparing ritual for edict %d…", ritualPrefix, edictID))
 					return nil
 				})
-				return m, enactRitualForEdict(&m, edictID, "swift-strike")
+				return m, enactRitualForEdict(&m, edictID, ritualName)
 			}
 			// No explicit "declined" message needed; the 📜 notification already shows
 			return m, nil
@@ -5558,13 +5570,19 @@ func dispatchEdictAction(m *TUIModel, edictID uint, answers []string) tea.Cmd {
 		// feedback rather than waiting for the daemon-side ritual manager
 		// to send the first RitualStepMsg back. The ritual channel ID
 		// follows the "e<N>" convention (see ritualChannelID).
+		edict, err := m.court.GetEdict(edictID)
+		if err != nil {
+			return func() tea.Msg {
+				return showToast(fmt.Sprintf("Edict not found: %d", edictID), "error", 3*time.Second)
+			}
+		}
 		channelID := fmt.Sprintf("e%d", edictID)
 		m.addTab(ritualTabLabel(channelID), "ritual", channelID, func(tab *Tab) tea.Cmd {
 			chat := m.tabs.ChatByTab(channelID)
 			chat.AddMessage(fmt.Sprintf("%sPreparing ritual for edict %d…", ritualPrefix, edictID))
 			return nil
 		})
-		return tea.Batch(enactRitualForEdict(m, edictID, "swift-strike"), reloadEdictsListCmd(m))
+		return tea.Batch(enactRitualForEdict(m, edictID, ritualForEdict(edict)), reloadEdictsListCmd(m))
 	case "Chat":
 		// Pre-create the edict tab and set restore flags so the session is
 		// restored on the edict tab ("e<id>") instead of the minister's

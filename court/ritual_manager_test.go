@@ -3522,7 +3522,7 @@ func TestEventEdictDraftedTriggersDraftingRitual(t *testing.T) {
 	rg.DispatchEvent(Event{
 		Type:     storage.EventEdictDrafted,
 		EdictKey: draft.Key(),
-		Payload:  map[string]interface{}{"id": draft.ID, "summary": draft.Summary, "intent": draft.Intent},
+		Payload:  map[string]interface{}{"id": draft.ID, "summary": draft.Summary, "intent": draft.Intent, "kind": "strike"},
 	})
 
 	require.Eventually(t, func() bool {

@@ -4220,7 +4220,7 @@ func TestPendingRitualEnact_YesPreCreatesTabAndReturnsAsyncCmd(t *testing.T) {
 	model.court = mock
 
 	// Simulate the state set by EventEdictCreated handler
-	model.pendingRitualEnact = &pendingRitualEnact{edictID: 42, intent: "Fix the bug"}
+	model.pendingRitualEnact = &pendingRitualEnact{edictID: 42, intent: "Fix the bug", ritualName: "swift-strike"}
 
 	// User answers "yes"
 	msg := yesNoResponseMsg{answer: true}
@@ -4423,6 +4423,64 @@ func TestEventEdictCreated_EntersYesNoMode(t *testing.T) {
 
 	// A command should be returned (mode change)
 	assert.NotNil(t, cmd)
+}
+
+// TestEventEdictCreated_CastlePromptNamesCastleSiege asserts the prompt names
+// the ritual the edict's kind will actually enact, and that the confirm
+// handler enacts exactly that ritual.
+func TestEventEdictCreated_CastlePromptNamesCastleSiege(t *testing.T) {
+	mock := &mockCourtClient{}
+	model := newTestModel(t)
+	model.court = mock
+
+	eventMsg := court.EventNotificationMsg{
+		ChannelID: "secretary",
+		EventType: storage.EventEdictCreated,
+		EdictKey:  storage.EdictKey{ID: 14, Username: "test", Project: "test"},
+		Payload: map[string]interface{}{
+			"intent": "Plan a castle",
+			"id":     uint(14),
+			"kind":   "castle",
+		},
+	}
+
+	newModel, _ := model.handleCustomMessages(eventMsg)
+	updated, ok := newModel.(TUIModel)
+	require.True(t, ok)
+
+	assert.True(t, updated.commandLine.IsInYesNoMode(), "expected yes/no mode")
+	assert.Contains(t, updated.commandLine.yesNoQuestion, "castle-siege",
+		"a castle edict's prompt must name castle-siege")
+	require.NotNil(t, updated.pendingRitualEnact)
+	assert.Equal(t, "castle-siege", updated.pendingRitualEnact.ritualName)
+
+	// Confirming enacts exactly the ritual the prompt named.
+	nextModel, cmd := updated.handleCustomMessages(yesNoResponseMsg{answer: true})
+	_, ok = nextModel.(TUIModel)
+	require.True(t, ok)
+	require.NotNil(t, cmd, "confirm must return the enact command")
+	_ = cmd()
+	require.Len(t, mock.publishedEvents, 1)
+	assert.Equal(t, "castle-siege", mock.publishedEvents[0].payload["ritual_name"])
+}
+
+// TestRitualForEdict pins the single resolver: strike → swift-strike, castle →
+// castle-siege, and an absent or unknown kind reads as strike.
+func TestRitualForEdict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind storage.EdictKind
+		want string
+	}{
+		{"strike", storage.EdictKindStrike, "swift-strike"},
+		{"castle", storage.EdictKindCastle, "castle-siege"},
+		{"absent", "", "swift-strike"},
+		{"unknown", "bogus", "swift-strike"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ritualForEdict(&storage.Edict{Kind: tc.kind}))
+		})
+	}
 }
 
 // TestRenderMainContent_WelcomeScreenShown verifies that the welcome screen
@@ -6254,6 +6312,37 @@ func TestDispatchEdictAction_Implement(t *testing.T) {
 		}
 	}
 	assert.True(t, foundReload, "expected edictsLoadedMsg for reload in Implement action")
+}
+
+func TestDispatchEdictAction_ImplementChoosesRitualByKind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind storage.EdictKind
+		want string
+	}{
+		{"strike edict runs swift-strike", storage.EdictKindStrike, "swift-strike"},
+		{"castle edict runs castle-siege", storage.EdictKindCastle, "castle-siege"},
+		{"absent kind reads as strike", "", "swift-strike"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockCourtClient{
+				getEdictFn: func(id uint) (*storage.Edict, error) {
+					return &storage.Edict{ID: id, Intent: "Do it", Kind: tc.kind}, nil
+				},
+			}
+			model := newTestModel(t)
+			model.court = mock
+
+			cmd := dispatchEdictAction(model, 42, []string{"Implement"})
+			require.NotNil(t, cmd)
+			for _, msg := range extractBatchMsgs(t, cmd) {
+				_ = msg
+			}
+			require.Len(t, mock.publishedEvents, 1)
+			assert.Equal(t, storage.EventRitualEnacted, mock.publishedEvents[0].eventType)
+			assert.Equal(t, tc.want, mock.publishedEvents[0].payload["ritual_name"])
+		})
+	}
 }
 
 func TestDispatchEdictAction_Implement_NoDuplicateTab(t *testing.T) {
