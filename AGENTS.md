@@ -41,6 +41,7 @@ Use `just <recipe>` to manage the project:
 - measure                        # Measure run_shell_command tool performance
 - nvim                           # Start neovim with the asimi plugin loaded (interactive dev session)
 - prune-branches                 # Remove edict worktrees whose branch has nothing left to land, and their asimi/* branches. A dirty worktree is skipped (the git shim forbids force flags, Li 礼), so resolve those by hand.
+- prune                          # Reclaim regenerable build output (via clean, plus asimi_linux and dist/), dead worktrees and asimi/* branches (via prune-branches), and the shared project Go cache (.gocache); host-only, never touches heaven/, intent/, agent transcripts or tracked files
 - run                            # Run with debug logging
 - serve-book *name               # Serve a guide book with live reload (mdbook serve), e.g. `just serve-book ruler`
 - stop-sandbox                   # Stop and remove this project's sandbox containers, including ones a live daemon still holds (unlike clean-sandbox, which only removes the image); run on the host
