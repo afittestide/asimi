@@ -1353,7 +1353,6 @@ func (s *Court) CreateEdict(issueRef, intent, sessionID string) (*storage.Edict,
 	s.PublishEvent(edict.Key(), storage.EventEdictCreated, storage.JSON{
 		"intent": intent,
 		"id":     edict.ID,
-		"kind":   string(edict.Kind),
 	})
 	return edict, nil
 }

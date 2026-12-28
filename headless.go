@@ -326,14 +326,13 @@ type headlessSink struct {
 	court              *court.Court
 	handsoff           bool
 	done               chan int
-	enactedSet         map[uint]bool   // tracks edicts we've already auto-enacted
-	pendingSuggestions int             // number of edict suggestions awaiting edict creation
-	pendingEnact       map[uint]string // edict ID -> ritual enacted after intent approval, awaiting completion
-	stdin              io.Reader       // for interactive zhengming prompts
-	stdout             io.Writer       // for interactive zhengming menus and ritual output
-	stderr             io.Writer       // for error output
-	streaming          bool            // true while the LLM is streaming (StreamStart→StreamComplete)
-	streamingEdictID   uint            // edict bound to the active stream, 0 when none (from StreamStartMsg)
+	enactedSet         map[uint]bool // tracks edicts we've already auto-enacted
+	pendingSuggestions int           // number of edict suggestions awaiting edict creation
+	stdin              io.Reader     // for interactive zhengming prompts
+	stdout             io.Writer     // for interactive zhengming menus and ritual output
+	stderr             io.Writer     // for error output
+	streaming          bool          // true while the LLM is streaming (StreamStart→StreamComplete)
+	streamingEdictID   uint          // edict bound to the active stream, 0 when none (from StreamStartMsg)
 
 	// sealCourt is the Court seam used by the handsoff seal pass. Nil for a
 	// bare sink with no court (nothing to seal).
@@ -365,7 +364,6 @@ func newHeadlessSink(c *court.Court) *headlessSink {
 		handsoff:       true, // default true for backward compat; overridden in runHeadlessMode
 		done:           make(chan int, 1),
 		enactedSet:     make(map[uint]bool),
-		pendingEnact:   make(map[uint]string),
 		handsoffSealed: make(map[uint]bool),
 		handsoffLanded: make(map[uint]bool),
 		handsoffFailed: make(map[uint]bool),
@@ -546,9 +544,8 @@ func (s *headlessSink) handle(msg any) {
 	}
 }
 
-// handleEvent processes EventNotificationMsg, auto-enacting the edict's
-// ritual when an edict is created, and when the Ruler approves an intent
-// (mirrors the TUI's prompts).
+// handleEvent processes EventNotificationMsg, auto-enacting swift-strike in
+// handsoff mode when an edict is created (mirrors TUI handsoff behavior).
 func (s *headlessSink) handleEvent(msg court.EventNotificationMsg) {
 	switch msg.EventType {
 	case storage.EventRitualEnacted:
@@ -587,27 +584,9 @@ func (s *headlessSink) handleEvent(msg court.EventNotificationMsg) {
 			s.enactRitual(edictID, "swift-strike")
 		}
 
-	case storage.EventSealGranted:
-		minister, _ := msg.Payload["minister_id"].(string)
-		realm, _ := msg.Payload["realm"].(string)
-		if minister != "ruler" || realm != "intent" || s.court == nil {
-			return
-		}
-		// The intent gate is the only approval path headless reaches: the
-		// interactive answer is deliberate, and handsoff refuses the gate.
-		edict, err := s.court.GetEdict(msg.EdictKey.ID)
-		if err != nil {
-			fmt.Fprintf(s.errOut(), "\n[edict %d not found: %v]\n", msg.EdictKey.ID, err)
-			return
-		}
-		ritualName := ritualForEdict(edict)
-		s.pendingEnact[edict.ID] = ritualName
-		s.enactRitual(edict.ID, ritualName)
-
 	case storage.EventRitualCompleted:
 		fmt.Fprintf(s.stdout, "\n[ritual completed for edict %d]\n", msg.EdictKey.ID)
-		ritualName, _ := msg.Payload["ritual"].(string)
-		if !s.enactPending(msg.EdictKey.ID, ritualName) && !s.eventMode {
+		if !s.eventMode {
 			s.onRitualCompleted()
 		}
 
@@ -685,7 +664,7 @@ func (s *headlessSink) handleRitualStep(msg court.RitualStepMsg) {
 		fmt.Fprintf(s.out(), "\n[ritual %s completed in %s]\n", msg.RitualName, msg.Message)
 		if s.eventMode {
 			s.onEventRitualDone(msg.RitualName, msg.EdictID, false)
-		} else if !s.enactPending(msg.EdictID, msg.RitualName) {
+		} else {
 			s.onRitualCompleted()
 		}
 	case "ritual_failed":
@@ -730,22 +709,6 @@ func (s *headlessSink) onEventRitualDone(ritualName string, edictID uint, failed
 	if done {
 		s.finish(exitCode)
 	}
-}
-
-// enactPending reports whether a completion for edictID's ritualName is the
-// one the run is waiting on: after intent approval the implementation ritual is
-// enacted, so the approval's dying steps must not end the run before it. It
-// consumes the wait when the enacted ritual itself completes.
-func (s *headlessSink) enactPending(edictID uint, ritualName string) bool {
-	want, ok := s.pendingEnact[edictID]
-	if !ok {
-		return false
-	}
-	if ritualName != want {
-		return true
-	}
-	delete(s.pendingEnact, edictID)
-	return false
 }
 
 // onRitualCompleted is the single funnel for "the initial ritual run
@@ -1111,7 +1074,10 @@ func (s *headlessSink) promptQuestion(q storage.ZhengmingQuestion) string {
 }
 
 // enactRitual publishes EventRitualEnacted to trigger the named ritual for the
-// given edict, mirroring the TUI's enactRitualForEdict.
+// given edict, mirroring the TUI's enactRitualForEdict. The caller names the
+// ritual: the handsoff auto-enact passes "swift-strike" because an edict
+// created through CreateEdict is always a strike edict, while the TUI's
+// ritualForEdict is the per-edict equivalent.
 func (s *headlessSink) enactRitual(edictID uint, ritualName string) {
 	if s.court == nil {
 		return

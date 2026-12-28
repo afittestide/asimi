@@ -4393,7 +4393,11 @@ func TestEventWorktreeMergeFailed_NeverReportsPlainSuccess(t *testing.T) {
 }
 
 func TestEventEdictCreated_EntersYesNoMode(t *testing.T) {
-	mock := &mockCourtClient{}
+	mock := &mockCourtClient{
+		getEdictFn: func(id uint) (*storage.Edict, error) {
+			return &storage.Edict{ID: id, Intent: "Add new feature", Kind: storage.EdictKindCastle}, nil
+		},
+	}
 	model := newTestModel(t)
 	model.court = mock
 
@@ -4412,9 +4416,10 @@ func TestEventEdictCreated_EntersYesNoMode(t *testing.T) {
 	updated, ok := newModel.(TUIModel)
 	require.True(t, ok)
 
-	// YESNO mode should be entered
+	// YESNO mode should be entered, and the prompt must name the ritual the
+	// confirm handler will enact for this edict's kind.
 	assert.True(t, updated.commandLine.IsInYesNoMode(), "expected command line to be in yes/no mode")
-	assert.Contains(t, updated.commandLine.yesNoQuestion, "swift-strike")
+	assert.Contains(t, updated.commandLine.yesNoQuestion, "castle-siege")
 	assert.Contains(t, updated.commandLine.yesNoQuestion, "13")
 
 	// pendingRitualEnact should be set

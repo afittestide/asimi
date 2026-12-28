@@ -3366,8 +3366,10 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			text := fmt.Sprintf("%sEdict %d Created: %s", "📜 ", id, intent)
 			chat.AddToRawHistory("CONTEXT", text)
 			m.commandLine.AddToast(text, "info", 3*time.Second)
-			// Approved suggestions are always strike edicts; a drafted edict
-			// is prompted when its intent is approved instead.
+			// A drafted edict is prompted when its intent is approved instead.
+			// The prompt asks ritualForEdict because the confirm handler
+			// enacts ritualForEdict(edict), so the prompt names the very
+			// ritual that will run.
 			if m.court == nil {
 				break
 			}
@@ -3376,7 +3378,7 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			m.pendingRitualEnact = &pendingRitualEnact{edict: edict}
-			cmds = append(cmds, m.enterYesNoOrAuto(fmt.Sprintf("Enact swift-strike for edict %d?", id), true))
+			cmds = append(cmds, m.enterYesNoOrAuto(fmt.Sprintf("Enact %s for edict %d?", ritualForEdict(edict), id), true))
 		case storage.EventEdictSealed:
 			text := fmt.Sprintf("✅ Edict %d sealed and ascended to Heaven", msg.EdictKey.ID)
 			chat.AddToRawHistory("CONTEXT", text)
