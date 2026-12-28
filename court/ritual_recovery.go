@@ -3,8 +3,6 @@ package court
 import (
 	"context"
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/afittestide/asimi/storage"
@@ -36,9 +34,10 @@ type recoveryResult struct {
 }
 
 // recoverFromPreviousExec checks for an aborted/paused ritual execution for the
-// given edict, confirms recovery via zhengming if needed, and applies recovery
-// state to the provided exec. Returns a recoveryResult when recovery was
-// applied, or an error if the user dismissed or zhengming failed.
+// given edict and applies recovery state to the provided exec. Returns a
+// recoveryResult when recovery was applied. An aborted/stopped/failed execution
+// starts fresh: the startup scan already reported it and the Ruler resumes by
+// re-enacting the ritual.
 func (r *RitualRunner) recoverFromPreviousExec(ctx context.Context, ritualName string, key storage.EdictKey, def *RitualDef, exec *RitualExecution) (recoveryResult, error) {
 	// Look up previous aborted/paused execution for this ritual
 	var previousExec *RitualExecution
@@ -103,57 +102,22 @@ func (r *RitualRunner) recoverFromPreviousExec(ctx context.Context, ritualName s
 		}
 	}
 
-	// For aborted/stopped/failed states: start fresh (user was already
-	// prompted at startup via promptForAbortedRituals, or this is a new
-	// invocation — the zhengming prompt now lives there, not here).
+	// For aborted/stopped/failed states: start fresh.
 	return recoveryResult{}, nil
 }
 
-// abortPromptMarker renders the marker embedded in an abort prompt so a pending
-// prompt for a given execution can be recognized and not duplicated.
-func abortPromptMarker(executionID string) string {
-	return fmt.Sprintf("[exec:%s]", executionID)
-}
-
-// abortPromptMarkerPattern extracts the execution ID from an abort prompt's
-// marker. It is the inverse of abortPromptMarker and deliberately matches only
-// the marker's shape, so a non-abort prompt (no marker) yields no match.
-var abortPromptMarkerPattern = regexp.MustCompile(`\[exec:([^\]]+)\]`)
-
-// abortPromptExecID returns the execution ID embedded in question's abort
-// marker, or "" when the question carries no marker (i.e. it is not an
-// abort-recovery prompt).
-func abortPromptExecID(question string) string {
-	m := abortPromptMarkerPattern.FindStringSubmatch(question)
-	if len(m) < 2 {
-		return ""
-	}
-	return m[1]
-}
-
-// promptExecID returns the execution ID an abort prompt refers to, scanning
-// every question for the marker. A prompt with no marker is not an
-// abort-recovery prompt and yields "".
-func promptExecID(req *storage.Zhengming) string {
-	for _, q := range req.Questions {
-		if id := abortPromptExecID(q.Text); id != "" {
-			return id
-		}
-	}
-	return ""
-}
-
-// supersedingCause reports whether a pending abort prompt for the execution
-// is superseded, returning a reason string that names the superseding cause.
-// The rule is the reverse of hasPendingAbortPrompt's dedup: the prompt is
-// retired when the work it described no longer stands as unfinished — either a
-// later execution of the same edict and ritual completed, or the edict holds a
-// live Ruler seal, or the edict was cancelled. A genuinely actionable prompt
-// (none of the above) is left pending.
+// supersedingCause reports whether a dead execution's abort no longer stands,
+// returning a reason string that names the superseding cause. It is the single
+// owner of that rule: a producer asks it before posting a notice line, so a
+// line is never posted for an already-dead question. The abort is superseded
+// when the work it described no longer stands as unfinished — either a later
+// execution of the same edict and ritual completed, or the edict holds a live
+// Ruler seal, or the edict was cancelled. A genuinely unresolved execution
+// (none of the above) is not superseded.
 //
 // exec may be nil: the edict-level causes (seal, cancellation) are decidable
-// from the edict alone, so a prompt whose referenced execution row has been
-// pruned is still retired when its edict has ascended.
+// from the edict alone, so an execution whose row has been pruned is still
+// superseded when its edict has ascended.
 func (rg *RitualGuard) supersedingCause(key storage.EdictKey, exec *RitualExecution) (string, bool) {
 	var edict storage.Edict
 	if err := rg.db.First(&edict, "id = ? AND username = ? AND project = ?",
@@ -177,9 +141,9 @@ func (rg *RitualGuard) supersedingCause(key storage.EdictKey, exec *RitualExecut
 	}
 
 	// A later execution of the same edict and ritual that reached completed
-	// supersedes the abort the prompt describes. Restricting to the same
-	// ritual name keeps a different ritual's completion from retiring a
-	// prompt that is still the edict's freshest word on this ritual.
+	// supersedes the abort. Restricting to the same ritual name keeps a
+	// different ritual's completion from silencing a notice that is still the
+	// edict's freshest word on this ritual.
 	var later RitualExecution
 	err := rg.db.Where("edict_id = ? AND username = ? AND project = ? AND ritual_name = ? AND state = ? AND id != ? AND created_at > ?",
 		exec.EdictID, exec.Username, exec.Project, exec.RitualName, RitualStateCompleted, exec.ID, exec.CreatedAt).
@@ -192,137 +156,24 @@ func (rg *RitualGuard) supersedingCause(key storage.EdictKey, exec *RitualExecut
 	return "", false
 }
 
-// retireSupersededAbortPrompts scans pending zhengming requests for
-// abort-recovery prompts (those carrying an [exec:<id>] marker) and retires
-// each whose execution's abort has been superseded. It is the single owner of
-// the supersede rule: boot, a completed ritual, and a granted Ruler seal all
-// call it, so a prompt raised and superseded within one session cannot
-// survive to the next boot. Retirement is idempotent — the update is guarded
-// on status='pending', so re-running retires nothing twice.
-func (rg *RitualGuard) retireSupersededAbortPrompts(ctx context.Context) {
+// reconcileAbortedRituals is the startup scan over dead ritual executions. It
+// writes the two deterministic facts the startup code holds and reports the
+// rest:
+//
+//  1. Auto-complete: an aborted/stopped/failed/recovering/dismissed execution
+//     whose edict is sealed or cancelled moves to completed. Its chain is
+//     over, so it is neither a task nor news.
+//  2. Report: every remaining execution (not sealed/cancelled, not superseded
+//     per supersedingCause, not a recorded dismissed/recovering decision) is
+//     posted to the notice sink as one line. A notice blocks nothing; it names
+//     the abnormal state for the secretary's next turn.
+//
+// It runs synchronously before the event loop: nothing in this scan can block
+// on a human answer.
+func (rg *RitualGuard) reconcileAbortedRituals(ctx context.Context) {
 	if rg.db == nil {
+		rg.logger.Debug("no db available, skipping aborted ritual reconciliation")
 		return
-	}
-
-	var pending []storage.Zhengming
-	if err := rg.db.Where("status = ? AND username = ? AND project = ?",
-		storage.ZhengmingPending, rg.Username(), rg.Project()).
-		Find(&pending).Error; err != nil {
-		rg.logger.Warn("failed to scan pending zhengming for superseded abort prompts", "error", err)
-		return
-	}
-
-	for i := range pending {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		req := &pending[i]
-		execID := promptExecID(req)
-		if execID == "" {
-			// Not an abort-recovery prompt — leave it alone.
-			continue
-		}
-
-		// Look up the execution the prompt refers to. A pruned row leaves
-		// exec nil; the edict-level causes (seal, cancellation) still apply.
-		// An edict with no superseding cause keeps its prompt pending.
-		var exec *RitualExecution
-		var found RitualExecution
-		if err := rg.db.First(&found, "id = ? AND username = ? AND project = ?",
-			execID, req.Username, req.Project).Error; err == nil {
-			exec = &found
-		}
-
-		reason, superseded := rg.supersedingCause(storage.EdictKey{ID: req.EdictID, Username: req.Username, Project: req.Project}, exec)
-		if !superseded {
-			continue
-		}
-
-		rg.retireZhengming(req, reason)
-	}
-}
-
-// retireZhengming writes a pending zhengming request's dismissal, recording
-// the reason in disposition_reason (never answer, which keeps meaning "the
-// Ruler replied") so the ledger explains itself, and announces it with a
-// zhengming_dismissed event. It is a no-op when the request is no longer
-// pending (idempotent) or the write fails; the in-process wait is left for
-// WaitForZhengming's own cleanup, which is keyed on request identity.
-func (rg *RitualGuard) retireZhengming(req *storage.Zhengming, reason string) {
-	wrote, err := storage.NewSealService(rg.db).DisposeZhengming(req.RequestID, storage.ZhengmingDismissed, reason)
-	if err != nil {
-		rg.logger.Warn("failed to retire superseded zhengming",
-			"request_id", req.RequestID, "error", err)
-		return
-	}
-	if !wrote {
-		// Already retired (or answered) — idempotent no-op.
-		return
-	}
-
-	rg.PublishEvent(storage.EdictKey{ID: req.EdictID, Username: req.Username, Project: req.Project}, storage.EventZhengmingDismissed, storage.JSON{
-		"request_id": req.RequestID,
-		"status":     string(storage.ZhengmingDismissed),
-		"reason":     reason,
-	})
-	rg.logger.Info("retired superseded zhengming prompt",
-		"request_id", req.RequestID,
-		"edict_id", req.EdictID,
-		"reason", reason)
-}
-
-// hasPendingAbortPrompt reports whether a PENDING abort prompt already exists
-// for this execution. Dedup is by execution identity, embedded in the question
-// text as abortPromptMarker — the same aborted execution may be re-scanned on
-// every startup and event, and each scan must not raise another prompt (e968).
-func (rg *RitualGuard) hasPendingAbortPrompt(exec *RitualExecution) bool {
-	if rg.db == nil || exec == nil {
-		return false
-	}
-	var count int64
-	// instr, not LIKE: the question column carries BLOB affinity (the driver
-	// stores []byte that way), and SQLite's LIKE yields false on BLOBs.
-	err := rg.db.Model(&storage.Zhengming{}).
-		Where("edict_id = ? AND username = ? AND project = ? AND status = ? AND instr(question, ?) > 0",
-			exec.EdictID, exec.Username, exec.Project, storage.ZhengmingPending, abortPromptMarker(exec.ID)).
-		Count(&count).Error
-	return err == nil && count > 0
-}
-
-// promptForAbortedRituals scans for aborted/stopped/failed ritual executions
-// and prompts the user (via zhengming) to recover, mark as completed, or pass.
-// It runs at startup and sets recoveryComplete when done.
-func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
-	defer rg.markRecoveryComplete()
-
-	if rg.db == nil {
-		rg.logger.Debug("no db available, skipping aborted ritual recovery")
-		return
-	}
-
-	if rg.getMinister == nil {
-		rg.logger.Debug("no getMinister function, skipping aborted ritual recovery")
-		return
-	}
-
-	// Set recoveryComplete before the per-ritual loop so event-driven rituals
-	// are not blocked. The per-edict ritual locks serialize ritual execution, so
-	// a recovering ritual cannot conflict with itself.
-	rg.markRecoveryComplete()
-
-	// Retire pending abort prompts whose abort has been superseded. This runs
-	// BEFORE the aborted-execution scan below and must not be gated on it: a
-	// superseded prompt's execution is by definition `completed`, hence
-	// outside the aborted/stopped/failed filter — the very reason the boot loop
-	// cannot reach it by extending that scan (e1010). Retiring here is the
-	// reverse of the dedup rule, so a prompt whose edict was sealed/cancelled,
-	// or whose same-ritual execution completed later, is closed with a recorded
-	// reason and can never outvote the completed chain.
-	if ctx.Err() == nil {
-		rg.retireSupersededAbortPrompts(ctx)
 	}
 
 	// Query aborted/stopped/failed rituals, excluding edict_id=0
@@ -330,7 +181,6 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 	err := rg.db.Where("edict_id != 0 AND username = ? AND project = ? AND state IN (?, ?, ?, ?, ?)",
 		rg.Username(), rg.Project(), RitualStateAborted, RitualStateStopped, RitualStateFailed, RitualStateRecovering, RitualStateDismissed).
 		Order("updated_at DESC").
-		Limit(5).
 		Find(&abortedExecs).Error
 	if err != nil {
 		rg.logger.Warn("failed to query aborted rituals", "error", err)
@@ -342,14 +192,22 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 		return
 	}
 
-	// First pass: auto-complete aborted rituals for sealed/cancelled edicts
 	for i := range abortedExecs {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
 		exec := &abortedExecs[i]
 		var edict storage.Edict
 		if err := rg.db.First(&edict, "id = ? AND username = ? AND project = ?", exec.EdictID, exec.Username, exec.Project).Error; err != nil {
 			rg.logger.Warn("failed to find edict for aborted ritual", "edict_id", exec.EdictID, "error", err)
 			continue
 		}
+
+		// Auto-complete pass: an aborted ritual for a sealed/cancelled edict
+		// needs no report — the chain it belonged to is over.
 		var sealCount int64
 		rg.db.Model(&storage.Seal{}).Where("edict_id = ? AND username = ? AND project = ? AND minister_id = 'ruler' AND realm = 'earth' AND stale_at IS NULL", exec.EdictID, exec.Username, exec.Project).Count(&sealCount)
 		if sealCount > 0 || edict.CancelledAt != nil {
@@ -358,148 +216,36 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 			rg.logger.Info("auto-completed aborted ritual for sealed/cancelled edict",
 				"execution_id", exec.ID,
 				"edict_id", exec.EdictID)
-		}
-	}
-
-	// Get chancellor for zhengming
-	if rg.waitForZhengming == nil || rg.requestZhengming == nil {
-		rg.logger.Warn("zhengming functions not wired, skipping recovery prompts")
-		return
-	}
-
-	for _, exec := range abortedExecs {
-		// Check context before each iteration
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		// Skip already completed or dismissed rituals (from first pass or prior runs)
-		if exec.State == RitualStateCompleted || exec.State == RitualStateDismissed {
 			continue
 		}
 
-		// Check if the edict is sealed or cancelled
-		var edict storage.Edict
-		if err := rg.db.First(&edict, "id = ? AND username = ? AND project = ?", exec.EdictID, exec.Username, exec.Project).Error; err != nil {
-			rg.logger.Warn("failed to find edict for aborted ritual", "edict_id", exec.EdictID, "error", err)
+		// dismissed and recovering rows are Court decisions already recorded
+		// (the read branches in recoverFromPreviousExec honour them); they are
+		// not abnormal state to report.
+		if exec.State == RitualStateDismissed || exec.State == RitualStateRecovering {
 			continue
 		}
 
-		// Determine first incomplete step
-		var stepStates []RitualStepState
-		rg.db.Where("execution_id = ?", exec.ID).Order("step_index").Find(&stepStates)
-		incompleteStep := findFirstIncompleteStep(stepStates)
-
-		// A superseded abort must not be re-prompted: retiring the old prompt
-		// and then raising a fresh one for the same dead execution would just
-		// re-block the edict (e1010).
-		if reason, superseded := rg.supersedingCause(exec.EdictKey(), &exec); superseded {
-			rg.logger.Info("skipping abort prompt for superseded execution",
+		// A superseded abort no longer stands: posting a line for it would
+		// report a question the Court has already answered.
+		if reason, superseded := rg.supersedingCause(exec.EdictKey(), exec); superseded {
+			rg.logger.Info("skipping notice for superseded execution",
 				"execution_id", exec.ID,
 				"edict_id", exec.EdictID,
 				"reason", reason)
 			continue
 		}
 
-		// Raise the abort prompt at most once per execution: if a PENDING
-		// zhengming already carries this execution's marker, do not raise
-		// another duplicate (e968).
-		if rg.hasPendingAbortPrompt(&exec) {
-			rg.logger.Info("abort prompt already pending, suppressing duplicate",
-				"execution_id", exec.ID,
-				"edict_id", exec.EdictID)
-			continue
+		var stepStates []RitualStepState
+		rg.db.Where("execution_id = ?", exec.ID).Order("step_index").Find(&stepStates)
+		incompleteStep := findFirstIncompleteStep(stepStates)
+
+		line := fmt.Sprintf("- e%d %s aborted at step %d (exec %s)",
+			exec.EdictID, exec.RitualName, incompleteStep, exec.ID)
+		if incompleteStep < 0 {
+			line = fmt.Sprintf("- e%d %s aborted (exec %s)",
+				exec.EdictID, exec.RitualName, exec.ID)
 		}
-
-		// Build description text, preferring summary over intent
-		description := edict.Summary
-		if description == "" {
-			description = edict.Intent
-		}
-		// Truncate long descriptions
-		if len(description) > 60 {
-			description = description[:57] + "..."
-		}
-
-		// Build zhengming question
-		var options []string
-		if incompleteStep >= 0 {
-			options = []string{
-				fmt.Sprintf("Recover from step %d", incompleteStep),
-				"Mark as completed",
-				"Pass",
-			}
-		} else {
-			options = []string{
-				"Mark as completed",
-				"Pass",
-			}
-		}
-
-		questions := storage.ZhengmingQuestions{
-			{
-				Text: fmt.Sprintf("Ritual %q (e%d: %s) was aborted at step %d. What should we do? [exec:%s]",
-					exec.RitualName, exec.EdictID, description, incompleteStep, exec.ID),
-				Options: options,
-			},
-		}
-
-		key := storage.EdictKey{ID: exec.EdictID, Username: exec.Username, Project: exec.Project}
-		requestID, err := rg.requestZhengming(ctx, key, questions, storage.ZhengmingKindClarification, storage.PriorityUrgent, "secretary")
-		if err != nil {
-			rg.logger.Warn("failed to request zhengming for aborted ritual", "execution_id", exec.ID, "error", err)
-			continue
-		}
-
-		answer, err := rg.waitForZhengming(ctx, requestID)
-		if err != nil {
-			rg.logger.Warn("failed waiting for zhengming answer", "execution_id", exec.ID, "error", err)
-			continue
-		}
-
-		switch {
-		case strings.HasPrefix(answer, "Recover from step "):
-			stepStr := strings.TrimPrefix(answer, "Recover from step ")
-			stepIdx, err := strconv.Atoi(stepStr)
-			if err != nil {
-				rg.logger.Warn("invalid recovery step in answer", "answer", answer, "error", err)
-				continue
-			}
-			exec.State = RitualStateRecovering
-			exec.CurrentStep = stepIdx
-			rg.db.Save(&exec)
-			rg.logger.Info("set ritual to recovering",
-				"execution_id", exec.ID,
-				"from_step", stepIdx)
-
-			// Re-trigger the ritual so recoverFromPreviousExec picks up the
-			// "recovering" state and resumes execution.
-			inputs := map[string]string{}
-			if rawInputs, ok := exec.Data["inputs"]; ok {
-				if m, ok := rawInputs.(map[string]interface{}); ok {
-					for k, v := range m {
-						inputs[k] = fmt.Sprintf("%v", v)
-					}
-				}
-			}
-			rg.startRitual(exec.RitualName, exec.EdictKey(), inputs)
-
-		case answer == "Mark as completed":
-			exec.State = RitualStateCompleted
-			rg.db.Save(&exec)
-			rg.logger.Info("marked aborted ritual as completed",
-				"execution_id", exec.ID)
-
-		case answer == "Pass":
-			exec.State = RitualStateDismissed
-			rg.db.Save(&exec)
-			rg.logger.Info("user dismissed aborted ritual",
-				"execution_id", exec.ID)
-
-		default:
-			rg.logger.Warn("unknown zhengming answer for aborted ritual", "answer", answer)
-		}
+		rg.notices.addScopedNotice("exec:"+exec.ID, ritualNoticeScope(exec.EdictID, exec.RitualName), line)
 	}
 }

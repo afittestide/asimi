@@ -2387,9 +2387,6 @@ func mergeWorktreeGuard(t *testing.T, db *gorm.DB) *RitualGuard {
 	rg.ritualRunner.blessedBranchLock = rg.blessedBranchLock
 	rg.ritualRunner.blessedWaiters = &rg.blessedWaiters
 	rg.streamingCtx = func(string) context.Context { return context.Background() }
-	rg.recoveryMu.Lock()
-	rg.recoveryComplete = true
-	rg.recoveryMu.Unlock()
 	// The host seam must answer the gate's $EDITOR review, the way the TUI and
 	// headless do: an unanswered EditorRequest blocks the consent gate
 	// (R1, e1146).
@@ -2639,36 +2636,6 @@ func TestDispatchEvent_JudgeSealDoesNotStartMergeWorktree(t *testing.T) {
 	assert.Zero(t, n, "a judge's seal must not start merge-worktree")
 }
 
-func TestRitualGuard_WaitForRecovery(t *testing.T) {
-	rg := NewRitualGuard(RitualGuardOpts{
-		Base: &MinisterBase{logger: slog.Default()},
-	})
-
-	// Before promptForAbortedRituals runs, WaitForRecovery blocks until ctx expires.
-	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	err := rg.WaitForRecovery(shortCtx)
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
-
-	// Once promptForAbortedRituals runs, WaitForRecovery unblocks cleanly.
-	done := make(chan error, 1)
-	go func() {
-		done <- rg.WaitForRecovery(context.Background())
-	}()
-
-	rg.promptForAbortedRituals(context.Background())
-
-	select {
-	case err := <-done:
-		assert.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("WaitForRecovery did not unblock after promptForAbortedRituals")
-	}
-
-	// Subsequent calls return immediately.
-	assert.NoError(t, rg.WaitForRecovery(context.Background()))
-}
-
 func TestDispatchEvent_ForwardsWebhookPayloadToInputs(t *testing.T) {
 	db := setupEventTestDB(t)
 	rg := mergeWorktreeGuard(t, db)
@@ -2817,9 +2784,6 @@ func TestMergeWorktreeNoBranchFailsFastAtGuard(t *testing.T) {
 			req.ResultChan <- tools.EditorResult{Outcome: tools.EditorUnchanged}
 		}
 	})
-	rg.recoveryMu.Lock()
-	rg.recoveryComplete = true
-	rg.recoveryMu.Unlock()
 
 	// rev-parse --verify fails on every call: branch asimi/e42 does not exist.
 	mutation := &worktreeTestRunner{}
@@ -3436,9 +3400,6 @@ func TestDispatchEvent_MergeWorktreeRequiresEarthRealm(t *testing.T) {
 	rg.ritualRunner.blessedBranchLock = rg.blessedBranchLock
 	rg.ritualRunner.blessedWaiters = &rg.blessedWaiters
 	rg.streamingCtx = func(string) context.Context { return context.Background() }
-	rg.recoveryMu.Lock()
-	rg.recoveryComplete = true
-	rg.recoveryMu.Unlock()
 	// The host seam must answer the gate's $EDITOR review, the way the TUI and
 	// headless do: an unanswered EditorRequest blocks the consent gate
 	// (R1, e1146).
@@ -3522,9 +3483,6 @@ func TestEventEdictDraftedTriggersDraftingRitual(t *testing.T) {
 		rg.ritualRegistry.Register(r)
 	}
 	rg.streamingCtx = func(string) context.Context { return context.Background() }
-	rg.recoveryMu.Lock()
-	rg.recoveryComplete = true
-	rg.recoveryMu.Unlock()
 	// The host seam must answer the gate's $EDITOR review, the way the TUI and
 	// headless do: an unanswered EditorRequest blocks the consent gate
 	// (R1, e1146).
@@ -3710,11 +3668,10 @@ func TestDrainUnprocessedEvents_NoPhantomRitual(t *testing.T) {
 	if err := rg.ritualRegistry.Register(ritual); err != nil {
 		t.Fatalf("register ritual: %v", err)
 	}
-	rg.recoveryComplete = true
 
 	// A junk row with a ritual-triggering type, a real owner's row, and an
-	// EventRitualEnacted junk row (that branch returns before the
-	// recoveryComplete gate, so only the drain-level guard covers it).
+	// EventRitualEnacted junk row (that branch returns before the dispatch
+	// guard, so only the drain-level guard covers it).
 	junkStep := storage.TianEvent{EdictID: storage.EdictIDUnattributable,
 		Username: "testuser", Project: "testproject", EventType: storage.EventStepCompleted,
 		Payload: storage.JSON{"i": 0}}
@@ -3816,5 +3773,133 @@ func TestDrainUnprocessedEvents_NoPhantomRitual(t *testing.T) {
 	}
 	if got := ritualChannelID(42); got != "e42" {
 		t.Errorf("ritualChannelID(42) = %q, want \"e42\"", got)
+	}
+}
+
+// --- Raise-time notices (e1149) ---
+
+// TestDispatchEvent_PostsRitualFailureNotice covers acceptance 2: a failure
+// event posts a line naming ritual and execution; a repeated identical
+// event does not duplicate it; a completed event for the same edict+ritual
+// clears it. The database has no tian_events table, so the notice path is
+// proven to read no ledger.
+func TestDispatchEvent_PostsRitualFailureNotice(t *testing.T) {
+	db := setupRecoveryTestDB(t) // no tian_events table
+	rg := newTestRitualGuard(t, db)
+	key := storage.EdictKey{ID: 1089, Username: "testuser", Project: "testproject"}
+
+	failed := Event{
+		Type:     storage.EventRitualFailed,
+		EdictKey: key,
+		Payload: map[string]interface{}{
+			"ritual":       "swift-strike",
+			"execution_id": "exec-failed-1",
+			"step":         "judging",
+		},
+	}
+	rg.DispatchEvent(failed)
+
+	block := rg.notices.noticeBlock()
+	if !strings.Contains(block, "swift-strike") || !strings.Contains(block, "exec-failed-1") {
+		t.Fatalf("notice block = %q, want line naming ritual and execution", block)
+	}
+	first := block
+
+	rg.DispatchEvent(failed)
+	if got := rg.notices.noticeBlock(); got != first {
+		t.Errorf("second identical event changed the block:\n%s\nwant:\n%s", got, first)
+	}
+
+	rg.DispatchEvent(Event{
+		Type:     storage.EventRitualCompleted,
+		EdictKey: key,
+		Payload: map[string]interface{}{
+			"ritual":       "swift-strike",
+			"execution_id": "exec-done-1",
+		},
+	})
+	if got := rg.notices.noticeBlock(); got != "" {
+		t.Errorf("completed run for the same edict+ritual must clear the notice, got %q", got)
+	}
+}
+
+// TestDispatchEvent_AbortedEventPostsNotice covers the aborted event producer.
+func TestDispatchEvent_AbortedEventPostsNotice(t *testing.T) {
+	db := setupRecoveryTestDB(t)
+	rg := newTestRitualGuard(t, db)
+
+	rg.DispatchEvent(Event{
+		Type:     storage.EventRitualAborted,
+		EdictKey: storage.EdictKey{ID: 42, Username: "testuser", Project: "testproject"},
+		Payload: map[string]interface{}{
+			"ritual":       "swift-strike",
+			"execution_id": "exec-aborted-1",
+		},
+	})
+	block := rg.notices.noticeBlock()
+	if !strings.Contains(block, "aborted") || !strings.Contains(block, "exec-aborted-1") {
+		t.Errorf("notice block = %q, want an aborted line naming the execution", block)
+	}
+}
+
+// TestDispatchEvent_CompletedClearsOnlySameRitual covers the scope rule: a
+// completion of one ritual never clears another ritual's notice.
+func TestDispatchEvent_CompletedClearsOnlySameRitual(t *testing.T) {
+	db := setupRecoveryTestDB(t)
+	rg := newTestRitualGuard(t, db)
+	key := storage.EdictKey{ID: 42, Username: "testuser", Project: "testproject"}
+
+	rg.DispatchEvent(Event{
+		Type:     storage.EventRitualFailed,
+		EdictKey: key,
+		Payload:  map[string]interface{}{"ritual": "swift-strike", "execution_id": "exec-1"},
+	})
+	rg.DispatchEvent(Event{
+		Type:     storage.EventRitualCompleted,
+		EdictKey: key,
+		Payload:  map[string]interface{}{"ritual": "other-ritual", "execution_id": "exec-2"},
+	})
+	if block := rg.notices.noticeBlock(); !strings.Contains(block, "exec-1") {
+		t.Errorf("notice block = %q, a different ritual's completion must not clear it", block)
+	}
+}
+
+// TestDispatchEvent_SupersededFailurePostsNoNotice covers postEventNotice's
+// supersedingCause consultation: a failure event for an execution whose edict
+// was already sealed is answered, so no notice line is posted.
+func TestDispatchEvent_SupersededFailurePostsNoNotice(t *testing.T) {
+	db := setupRecoveryTestDB(t)
+	rg := newTestRitualGuard(t, db)
+	edict := reconcileFixture(t, db, "already sealed", "exec-superseded", "swift-strike", RitualStateAborted, 1)
+	if err := db.Create(&storage.Seal{
+		SealID: "seal-earth", EdictID: edict.ID, Username: "testuser", Project: "testproject",
+		MinisterID: "ruler", Realm: "earth", SealedAt: time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("create seal: %v", err)
+	}
+
+	rg.DispatchEvent(Event{
+		Type:     storage.EventRitualFailed,
+		EdictKey: edict.Key(),
+		Payload:  map[string]interface{}{"ritual": "swift-strike", "execution_id": "exec-superseded"},
+	})
+
+	if block := rg.notices.noticeBlock(); block != "" {
+		t.Errorf("notice block = %q, want no line for an already-sealed edict", block)
+	}
+}
+
+// TestDispatchEvent_NoPayloadPostsNothing pins the payload guard: an event with
+// neither ritual nor execution_id must not mint a notice.
+func TestDispatchEvent_NoPayloadPostsNothing(t *testing.T) {
+	db := setupRecoveryTestDB(t)
+	rg := newTestRitualGuard(t, db)
+	rg.DispatchEvent(Event{
+		Type:     storage.EventRitualFailed,
+		EdictKey: storage.EdictKey{ID: 7, Username: "testuser", Project: "testproject"},
+		Payload:  map[string]interface{}{},
+	})
+	if block := rg.notices.noticeBlock(); block != "" {
+		t.Errorf("notice block = %q, want nothing for a payload-less event", block)
 	}
 }

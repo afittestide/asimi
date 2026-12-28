@@ -2751,3 +2751,137 @@ func TestMinisterBase_HandleZhengmingResponse_DoesNotMutateIntentOrSeals(t *test
 		})
 	}
 }
+
+// TestProcessPrompt_PrependsNoticeBlock covers acceptance 5: the secretary's
+// per-prompt hook prepends the notice block to the user message (not to the
+// system prompt), and a minister without the hook gets nothing prepended.
+func TestProcessPrompt_PrependsNoticeBlock(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mockLLM := mocks.NewLLMProvider()
+	base := NewMinisterBase(db, nil, nil, "testuser", "testproject", nil)
+	sec := NewSecretary(base)
+	sec.SetMinisterConfig(mockLLM, &SessionConfig{LLM: config.LLMConfig{Provider: "test", Model: "test"}}, repo.RepoInfo{})
+	sec.SetNotify(func(any) {})
+
+	sink := newNoticeSink()
+	sink.addNotice("exec:abc", "- e1089 swift-strike aborted (exec abc)")
+	base.SetPromptPreprocessor(func(_ storage.EdictKey, message string) string {
+		if block := sink.noticeBlock(); block != "" {
+			return block + "\n\n" + message
+		}
+		return message
+	})
+
+	prompt := &Prompt{
+		EdictKey:  storage.EdictKey{ID: 1089, Username: "testuser", Project: "testproject"},
+		Message:   "hello",
+		ChannelID: "secretary",
+	}
+	base.ProcessPrompt(ctx, sec, prompt)
+
+	sess := base.GetSession("secretary")
+	require.NotNil(t, sess)
+	msgs := sess.Messages()
+	require.NotEmpty(t, msgs)
+	var userText string
+	for _, m := range msgs {
+		if m.Role == schemas.ChatMessageRoleUser {
+			userText = msgContentStr(m)
+			break
+		}
+	}
+	require.Contains(t, userText, "--- Court Notices ---", "the block must be prepended to the user message")
+	require.Contains(t, userText, "exec abc")
+	require.Contains(t, userText, "hello")
+	// The block rides the message, not the frozen system prompt.
+	require.NotContains(t, sess.systemPrompt, "--- Court Notices ---",
+		"the block must not be baked into the system prompt")
+}
+
+// TestProcessPrompt_NoticeBlockAbsentForMinisterWithoutHook covers the other
+// half of acceptance 5: a minister without the preprocessor gets no block.
+func TestProcessPrompt_NoticeBlockAbsentForMinisterWithoutHook(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mockLLM := mocks.NewLLMProvider()
+	base := NewMinisterBase(db, nil, nil, "testuser", "testproject", nil)
+	forge := NewForge(base)
+	forge.SetMinisterConfig(mockLLM, &SessionConfig{LLM: config.LLMConfig{Provider: "test", Model: "test"}}, repo.RepoInfo{})
+	forge.SetNotify(func(any) {})
+	require.Nil(t, base.promptPreprocessor)
+
+	prompt := &Prompt{
+		EdictKey:  storage.EdictKey{ID: 1089, Username: "testuser", Project: "testproject"},
+		Message:   "forge this",
+		ChannelID: "forge",
+	}
+	base.ProcessPrompt(ctx, forge, prompt)
+
+	sess := base.GetSession("forge")
+	require.NotNil(t, sess)
+	var userText string
+	for _, m := range sess.Messages() {
+		if m.Role == schemas.ChatMessageRoleUser {
+			userText = msgContentStr(m)
+			break
+		}
+	}
+	require.NotContains(t, userText, "--- Court Notices ---")
+	require.Contains(t, userText, "forge this")
+}
+
+// TestRestoreSession_StillShowsNoticeOnNextPrompt covers acceptance 5's
+// restore property: a session restored via RestoreSession (as :resume does)
+// still receives the block on its next prompt — the property baking the notice
+// into Scratchpad's system prompt would fail.
+func TestRestoreSession_StillShowsNoticeOnNextPrompt(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mockLLM := mocks.NewLLMProvider()
+	base := NewMinisterBase(db, nil, nil, "testuser", "testproject", nil)
+	sec := NewSecretary(base)
+	sec.SetMinisterConfig(mockLLM, &SessionConfig{LLM: config.LLMConfig{Provider: "test", Model: "test"}}, repo.RepoInfo{})
+	sec.SetNotify(func(any) {})
+
+	// Restore an existing transcript first, before the notice exists.
+	require.NoError(t, base.RestoreSession(sec, []schemas.ChatMessage{
+		{Role: schemas.ChatMessageRoleUser, Content: textContent("earlier turn")},
+	}))
+
+	sink := newNoticeSink()
+	sink.addNotice("exec:abc", "- e1089 swift-strike aborted (exec abc)")
+	base.SetPromptPreprocessor(func(_ storage.EdictKey, message string) string {
+		if block := sink.noticeBlock(); block != "" {
+			return block + "\n\n" + message
+		}
+		return message
+	})
+
+	base.ProcessPrompt(ctx, sec, &Prompt{
+		EdictKey:  storage.EdictKey{ID: 1089, Username: "testuser", Project: "testproject"},
+		Message:   "what happened?",
+		ChannelID: "secretary",
+	})
+
+	sess := base.GetSession("secretary")
+	require.NotNil(t, sess)
+	msgs := sess.Messages()
+	require.NotEmpty(t, msgs)
+	lastUser := ""
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == schemas.ChatMessageRoleUser {
+			lastUser = msgContentStr(msgs[i])
+			break
+		}
+	}
+	require.Contains(t, lastUser, "--- Court Notices ---",
+		"a restored session must still get the notice block on its next prompt")
+	require.Contains(t, lastUser, "what happened?")
+}

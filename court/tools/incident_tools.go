@@ -14,7 +14,8 @@ import (
 
 // CreateIncidentTool creates a new production incident.
 type CreateIncidentTool struct {
-	Ctx ToolContext
+	Ctx     ToolContext
+	Notices NoticeSink
 }
 
 func (t CreateIncidentTool) Name() string { return "create_incident" }
@@ -51,6 +52,10 @@ func (t CreateIncidentTool) Call(ctx context.Context, input string) (string, err
 	if err := t.Ctx.DB.Create(&incident).Error; err != nil {
 		return "", fmt.Errorf("failed to log incident: %w", err)
 	}
+	if t.Notices != nil {
+		t.Notices.AddNotice("incident:"+incidentID,
+			fmt.Sprintf("- incident %s (%s): %s", incidentID, params.Severity, params.Description))
+	}
 
 	return fmt.Sprintf("Created incident %s (severity: %s)", incidentID, params.Severity), nil
 }
@@ -78,7 +83,8 @@ func (t CreateIncidentTool) Format(input, result string, err error) string {
 
 // ResolveIncidentTool marks an incident as resolved.
 type ResolveIncidentTool struct {
-	Ctx ToolContext
+	Ctx     ToolContext
+	Notices NoticeSink
 }
 
 func (t ResolveIncidentTool) Name() string { return "resolve_incident" }
@@ -112,6 +118,9 @@ func (t ResolveIncidentTool) Call(ctx context.Context, input string) (string, er
 	}
 	if result.RowsAffected == 0 {
 		return "", fmt.Errorf("incident not found: %s", params.IncidentID)
+	}
+	if t.Notices != nil {
+		t.Notices.ClearNotice("incident:" + params.IncidentID)
 	}
 
 	return fmt.Sprintf("Resolved incident %s", params.IncidentID), nil

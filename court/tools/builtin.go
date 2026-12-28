@@ -54,6 +54,10 @@ type ToolRegistrationOpts struct {
 	DraftCreator DraftCreator
 	DraftUpdater DraftUpdater
 
+	// NoticeSink receives raise-time abnormal-state lines (and their
+	// resolution) from the incident tools.
+	NoticeSink NoticeSink
+
 	// ProposalRegistry, when set alongside ZhengmingRequester, registers the
 	// general propose tool backed by registered ProposalHandlers.
 	ProposalRegistry *ProposalRegistry
@@ -133,7 +137,7 @@ func registerIntentTools(r *ToolRegistry, opts ToolRegistrationOpts) {
 	if opts.ZhengmingDisposer != nil {
 		r.Register(DismissZhengmingTool{Ctx: opts.Ctx, Disposer: opts.ZhengmingDisposer}, intentWrite)
 	}
-	r.Register(ResolveIncidentTool{Ctx: opts.Ctx}, intentWrite)
+	r.Register(ResolveIncidentTool{Ctx: opts.Ctx, Notices: opts.NoticeSink}, intentWrite)
 
 	if opts.DraftCreator != nil {
 		r.Register(NewEdictTool{
@@ -174,7 +178,7 @@ func registerExtraTools(r *ToolRegistry, opts ToolRegistrationOpts) {
 	// Incidents are recordable by every minister: a court that cannot file what
 	// it observes loses the observation. Registered as an extra so the grant
 	// does not depend on the intent-Write permission bit.
-	r.RegisterExtra("create_incident", CreateIncidentTool{Ctx: opts.Ctx})
+	r.RegisterExtra("create_incident", CreateIncidentTool{Ctx: opts.Ctx, Notices: opts.NoticeSink})
 	// Raw SQL is not ambient: only the minister whose def names asimisql in
 	// extra_tools receives it (today, the secretary). No DB handle, no tool.
 	if opts.DBPath != "" {

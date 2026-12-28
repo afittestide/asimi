@@ -131,6 +131,14 @@ type RitualLauncher interface {
 	StartRitual(name string, key storage.EdictKey, inputs map[string]string) error
 }
 
+// NoticeSink receives abnormal-state lines posted at the moment the Court
+// learns of them, and clears them on resolution. It is an in-memory list — no
+// database read, no ledger read, no event emitted. Implemented by the Court.
+type NoticeSink interface {
+	AddNotice(key, line string)
+	ClearNotice(key string)
+}
+
 // MinisterConsultant dispatches work to a minister (implemented by MinisterBase).
 // callerMinisterID is the minister ID of the caller (used for session lookup and
 // self-consult guard), and channelID is the routing target for streaming output.
