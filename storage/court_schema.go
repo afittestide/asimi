@@ -221,20 +221,10 @@ type Edict struct {
 	IssueRef    string     `gorm:"column:issue_ref"`
 	Summary     string     `gorm:"column:summary"`
 	Intent      string     `gorm:"column:intent"`
-	Kind        EdictKind  `gorm:"column:kind"`         // fixed at creation; see EffectiveKind
+	Kind        EdictKind  `gorm:"column:kind"`         // fixed at creation
 	CancelledAt *time.Time `gorm:"column:cancelled_at"` // NULL = not cancelled, timestamp = cancelled at this time
 	CreatedAt   time.Time  `gorm:"column:created_at;autoCreateTime"`
 	UpdatedAt   time.Time  `gorm:"column:updated_at;autoUpdateTime"`
-}
-
-// EffectiveKind returns the edict's kind for reading. Reading a stored row is
-// tolerant: an absent or unrecognized kind reads as strike, so no edict starts
-// a planning ritual over the top of work nobody asked to plan.
-func (e Edict) EffectiveKind() EdictKind {
-	if e.Kind == EdictKindCastle {
-		return EdictKindCastle
-	}
-	return EdictKindStrike
 }
 
 // Key returns the composite key for this edict.

@@ -28,8 +28,10 @@
         {{- else if not .edict.intent }}
         {{- if eq (printf "%v" .kind) "castle" }}
         Write a high-level draft intent for edict {{ .edict_id }}{{ if .edict.summary }} ({{ .edict.summary }}){{ end }} using replace_edict (edict_id {{ .edict_id }}). Describe the castle: what we want to add and why. Leave the details to the minister of War, who plans the work and writes the lings. Do not include implementation steps or file-level detail.
-        {{- else }}
+        {{- else if eq (printf "%v" .kind) "strike" }}
         Write the complete draft intent for edict {{ .edict_id }}{{ if .edict.summary }} ({{ .edict.summary }}){{ end }} using replace_edict (edict_id {{ .edict_id }}).
+        {{- else }}
+        The edict's kind is "{{ .kind }}", which is not strike or castle. Do not draft: report the invalid kind and stop.
         {{- end }}
         {{- if .error }}
 
@@ -40,8 +42,10 @@
         Revisions were requested for the draft intent of edict {{ .edict_id }}.
         {{- if eq (printf "%v" .kind) "castle" }}
         Revise the high-level draft using replace_edict (edict_id {{ .edict_id }}) to address every finding. Keep it high-level: describe the castle (what and why) and leave implementation steps and file-level detail to the minister of War.
-        {{- else }}
+        {{- else if eq (printf "%v" .kind) "strike" }}
         Revise the full draft using replace_edict (edict_id {{ .edict_id }}) to address every finding:
+        {{- else }}
+        The edict's kind is "{{ .kind }}", which is not strike or castle. Do not revise: report the invalid kind and stop.
         {{- end }}
         {{ .error }}
 
@@ -59,6 +63,8 @@
         Check for clarity, completeness, scope and alignment.
         {{- if eq (printf "%v" .kind) "castle" }}
         This is a castle draft: completeness means the castle is stated — what and why — not the plan, which is left to the minister of War.
+        {{- else if ne (printf "%v" .kind) "strike" }}
+        The edict's kind is "{{ .kind }}", which is not strike or castle. Do not review: report the invalid kind and stop.
         {{- end }}
         Call record_precedent ONCE with edict_id {{ .edict_id }}
         Do NOT call replace_edict or new_edict — the Secretary handles revisions.
@@ -672,4 +678,3 @@
 
         ## PR Details
         {{ .pr_details }}
-

@@ -2353,14 +2353,14 @@ func TestPromptForAbortedRituals_RecoverRetriggersRitual(t *testing.T) {
 // drafting execution saved before kind became required (inputs = {edict_id}
 // only) is re-triggered with a kind from the edict's own row, so boot-time
 // recovery continues the work instead of dying on "required input kind not
-// provided". A castle edict supplies castle; an absent kind reads as strike.
+// provided". The kind comes from the edict's own row.
 func TestPromptForAbortedRituals_DraftingRecoverySuppliesKind(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		kind storage.EdictKind
 		want string
 	}{
-		{"legacy drafting execution on a strike edict", "", "strike"},
+		{"legacy drafting execution on a strike edict", storage.EdictKindStrike, "strike"},
 		{"legacy drafting execution on a castle edict", storage.EdictKindCastle, "castle"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -491,7 +491,7 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 			// the work instead of stranding the edict.
 			if exec.RitualName == draftingRitual {
 				if _, ok := inputs["kind"]; !ok {
-					inputs["kind"] = string(edict.EffectiveKind())
+					inputs["kind"] = string(edict.Kind)
 				}
 			}
 			rg.startRitual(exec.RitualName, exec.EdictKey(), inputs)

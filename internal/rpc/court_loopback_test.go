@@ -132,7 +132,7 @@ func (f *fakeCourt) makeEdict(issueRef, intent string) (*storage.Edict, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	id := uint(len(f.edicts) + 1)
-	e := &storage.Edict{ID: id, Username: "alice", Project: "asimi", IssueRef: issueRef, Intent: intent}
+	e := &storage.Edict{ID: id, Username: "alice", Project: "asimi", IssueRef: issueRef, Intent: intent, Kind: storage.EdictKindCastle}
 	f.edicts[id] = e
 	return e, nil
 }
@@ -458,6 +458,9 @@ func TestCourtRPCLoopback(t *testing.T) {
 	}
 	if got.Intent != "add feature" {
 		t.Errorf("got = %+v", got)
+	}
+	if got.Kind != storage.EdictKindCastle {
+		t.Errorf("GetEdict kind = %q, want %q", got.Kind, storage.EdictKindCastle)
 	}
 
 	if _, err := client.GetEdict(99); err == nil {

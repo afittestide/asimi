@@ -4220,7 +4220,7 @@ func TestPendingRitualEnact_YesPreCreatesTabAndReturnsAsyncCmd(t *testing.T) {
 	model.court = mock
 
 	// Simulate the state set by EventEdictCreated handler
-	model.pendingRitualEnact = &pendingRitualEnact{edictID: 42, intent: "Fix the bug", ritualName: "swift-strike"}
+	model.pendingRitualEnact = &pendingRitualEnact{edict: &storage.Edict{ID: 42}}
 
 	// User answers "yes"
 	msg := yesNoResponseMsg{answer: true}
@@ -4273,7 +4273,7 @@ func TestPendingRitualEnact_NoDoesNotPublishEvent(t *testing.T) {
 	model := newTestModel(t)
 	model.court = mock
 
-	model.pendingRitualEnact = &pendingRitualEnact{edictID: 7, intent: "Some task"}
+	model.pendingRitualEnact = &pendingRitualEnact{edict: &storage.Edict{ID: 7}}
 
 	// User answers "no"
 	msg := yesNoResponseMsg{answer: false}
@@ -4296,7 +4296,7 @@ func TestPendingRitualEnact_EscClearsPendingState(t *testing.T) {
 	model := newTestModel(t)
 	model.court = mock
 
-	model.pendingRitualEnact = &pendingRitualEnact{edictID: 5, intent: "Do something"}
+	model.pendingRitualEnact = &pendingRitualEnact{edict: &storage.Edict{ID: 5}}
 
 	// Esc also sends answer:false via the CommandLine component
 	msg := yesNoResponseMsg{answer: false}
@@ -4419,53 +4419,67 @@ func TestEventEdictCreated_EntersYesNoMode(t *testing.T) {
 
 	// pendingRitualEnact should be set
 	require.NotNil(t, updated.pendingRitualEnact)
-	assert.Equal(t, uint(13), updated.pendingRitualEnact.edictID)
+	assert.Equal(t, uint(13), updated.pendingRitualEnact.edict.ID)
 
 	// A command should be returned (mode change)
 	assert.NotNil(t, cmd)
 }
 
-// TestEventEdictCreated_CastlePromptNamesCastleSiege asserts the prompt names
-// the ritual the edict's kind will actually enact, and that the confirm
-// handler enacts exactly that ritual.
-func TestEventEdictCreated_CastlePromptNamesCastleSiege(t *testing.T) {
-	mock := &mockCourtClient{}
-	model := newTestModel(t)
-	model.court = mock
+// TestEventSealGranted_RulerIntentApprovalAsksToEnact verifies the happy flow's
+// second question: once the Ruler approves the intent, the edict is read and
+// the ritual its kind selects is offered for enactment.
+func TestEventSealGranted_RulerIntentApprovalAsksToEnact(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind storage.EdictKind
+		want string
+	}{
+		{"strike edict offers swift-strike", storage.EdictKindStrike, "swift-strike"},
+		{"castle edict offers castle-siege", storage.EdictKindCastle, "castle-siege"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockCourtClient{
+				getEdictFn: func(id uint) (*storage.Edict, error) {
+					return &storage.Edict{ID: id, Intent: "Do it", Kind: tc.kind}, nil
+				},
+			}
+			model := newTestModel(t)
+			model.court = mock
 
-	eventMsg := court.EventNotificationMsg{
-		ChannelID: "secretary",
-		EventType: storage.EventEdictCreated,
-		EdictKey:  storage.EdictKey{ID: 14, Username: "test", Project: "test"},
-		Payload: map[string]interface{}{
-			"intent": "Plan a castle",
-			"id":     uint(14),
-			"kind":   "castle",
-		},
+			eventMsg := court.EventNotificationMsg{
+				ChannelID: "secretary",
+				EventType: storage.EventSealGranted,
+				EdictKey:  storage.EdictKey{ID: 21, Username: "test", Project: "test"},
+				Payload: map[string]interface{}{
+					"minister_id": "ruler",
+					"realm":       "intent",
+				},
+			}
+
+			newModel, cmd := model.handleCustomMessages(eventMsg)
+			updated, ok := newModel.(TUIModel)
+			require.True(t, ok)
+			assert.True(t, updated.commandLine.IsInYesNoMode(), "expected yes/no mode after intent approval")
+			assert.Contains(t, updated.commandLine.yesNoQuestion, tc.want)
+			assert.Contains(t, updated.commandLine.yesNoQuestion, "21")
+			require.NotNil(t, updated.pendingRitualEnact)
+			assert.Equal(t, uint(21), updated.pendingRitualEnact.edict.ID)
+			assert.NotNil(t, cmd)
+
+			nextModel, confirmCmd := updated.handleCustomMessages(yesNoResponseMsg{answer: true})
+			_, ok = nextModel.(TUIModel)
+			require.True(t, ok)
+			require.NotNil(t, confirmCmd, "confirm must return the enact command")
+			_ = confirmCmd()
+			require.Len(t, mock.publishedEvents, 1)
+			assert.Equal(t, storage.EventRitualEnacted, mock.publishedEvents[0].eventType)
+			assert.Equal(t, tc.want, mock.publishedEvents[0].payload["ritual_name"])
+		})
 	}
-
-	newModel, _ := model.handleCustomMessages(eventMsg)
-	updated, ok := newModel.(TUIModel)
-	require.True(t, ok)
-
-	assert.True(t, updated.commandLine.IsInYesNoMode(), "expected yes/no mode")
-	assert.Contains(t, updated.commandLine.yesNoQuestion, "castle-siege",
-		"a castle edict's prompt must name castle-siege")
-	require.NotNil(t, updated.pendingRitualEnact)
-	assert.Equal(t, "castle-siege", updated.pendingRitualEnact.ritualName)
-
-	// Confirming enacts exactly the ritual the prompt named.
-	nextModel, cmd := updated.handleCustomMessages(yesNoResponseMsg{answer: true})
-	_, ok = nextModel.(TUIModel)
-	require.True(t, ok)
-	require.NotNil(t, cmd, "confirm must return the enact command")
-	_ = cmd()
-	require.Len(t, mock.publishedEvents, 1)
-	assert.Equal(t, "castle-siege", mock.publishedEvents[0].payload["ritual_name"])
 }
 
 // TestRitualForEdict pins the single resolver: strike → swift-strike, castle →
-// castle-siege, and an absent or unknown kind reads as strike.
+// castle-siege.
 func TestRitualForEdict(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -4474,8 +4488,6 @@ func TestRitualForEdict(t *testing.T) {
 	}{
 		{"strike", storage.EdictKindStrike, "swift-strike"},
 		{"castle", storage.EdictKindCastle, "castle-siege"},
-		{"absent", "", "swift-strike"},
-		{"unknown", "bogus", "swift-strike"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, ritualForEdict(&storage.Edict{Kind: tc.kind}))
@@ -8953,7 +8965,7 @@ func TestHandsoff_SwiftStrikeAutoEnacts(t *testing.T) {
 
 	// pendingRitualEnact should be set (the state is set before the prompt)
 	require.NotNil(t, updated.pendingRitualEnact)
-	assert.Equal(t, uint(13), updated.pendingRitualEnact.edictID)
+	assert.Equal(t, uint(13), updated.pendingRitualEnact.edict.ID)
 
 	// A command should be returned — the auto-answer yesNoResponseMsg
 	assert.NotNil(t, cmd)

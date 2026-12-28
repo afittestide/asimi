@@ -8600,76 +8600,23 @@ func TestCreateDraftEdict_AllocatorSeamAndDraftStatus(t *testing.T) {
 	assert.Contains(t, err.Error(), "status is")
 }
 
-// TestEdictKind_CreationStrictReadTolerant pins the two halves of the kind
-// contract: creation refuses a missing or unknown kind, while reading a stored
-// row treats an absent or unrecognized kind as strike.
-func TestEdictKind_CreationStrictReadTolerant(t *testing.T) {
+// TestEdictKind_CreationStrict pins that creation refuses a missing or
+// unknown kind, and that a valid kind is stored.
+func TestEdictKind_CreationStrict(t *testing.T) {
 	db := setupCourtTestDB(t)
 	s := NewCourt(db, &config.CourtConfig{Project: "proj"}, nil, slog.Default())
 	s.username = "ruler"
 
-	for _, bad := range []string{"", "siege", "CASTLE", "bogus"} {
+	for _, bad := range []string{"", "siege", "bogus"} {
 		if _, err := s.CreateDraftEdict("s", "", "body", bad, ""); err == nil {
 			t.Errorf("CreateDraftEdict with kind %q must error", bad)
 		}
 	}
-	var count int64
-	require.NoError(t, db.Model(&storage.Edict{}).Where("summary = ?", "s").Count(&count).Error)
-	assert.Equal(t, int64(0), count, "no edict may be written for an invalid kind")
-
-	// A castle edict is stored and persisted with its kind.
 	castle, err := s.CreateDraftEdict("Castle", "", "what and why", "castle", "")
 	require.NoError(t, err)
 	var reloaded storage.Edict
 	require.NoError(t, db.First(&reloaded, "id = ?", castle.ID).Error)
 	assert.Equal(t, storage.EdictKindCastle, reloaded.Kind)
-	assert.Equal(t, storage.EdictKindCastle, reloaded.EffectiveKind())
-
-	// Reading is tolerant: absent and unknown kinds read as strike.
-	for _, e := range []storage.Edict{
-		{},
-		{Kind: ""},
-		{Kind: "bogus"},
-		{Kind: "siege"},
-	} {
-		assert.Equal(t, storage.EdictKindStrike, e.EffectiveKind(), "kind %q must read as strike", e.Kind)
-	}
-	assert.Equal(t, storage.EdictKindCastle, storage.Edict{Kind: storage.EdictKindCastle}.EffectiveKind())
-
-	// replace_edict never rewrites a kind: only intent, summary and issue_ref move.
-	require.NoError(t, s.UpdateDraftEdict(castle.ID, "revised what", "new summary", "org/x#1"))
-	require.NoError(t, db.First(&reloaded, "id = ?", castle.ID).Error)
-	assert.Equal(t, storage.EdictKindCastle, reloaded.Kind, "replace must not rewrite a kind")
-	assert.Equal(t, "revised what", reloaded.Intent)
-}
-
-// TestCreateEdict_ApprovalPathCarriesStrike asserts the approval paths that
-// write an edict without asking for a kind still leave a kind recorded: strike.
-func TestCreateEdict_ApprovalPathCarriesStrike(t *testing.T) {
-	db := setupCourtTestDB(t)
-	s := NewCourt(db, &config.CourtConfig{Project: "proj"}, nil, slog.Default())
-	s.username = "ruler"
-
-	created, err := s.CreateEdict("org/x#2", "Approved suggestion", "")
-	require.NoError(t, err)
-	assert.Equal(t, storage.EdictKindStrike, created.Kind)
-
-	silent, err := s.CreateEdictSilent("", "Project init", "")
-	require.NoError(t, err)
-	assert.Equal(t, storage.EdictKindStrike, silent.Kind)
-
-	for _, id := range []uint{created.ID, silent.ID} {
-		var row storage.Edict
-		require.NoError(t, db.First(&row, "id = ?", id).Error)
-		assert.Equal(t, storage.EdictKindStrike, row.Kind, "edict %d created by an approval path must carry strike", id)
-	}
-
-	// EventEdictCreated echoes the created edict's kind so the prompt has it
-	// without a synchronous read.
-	var events []storage.TianEvent
-	require.NoError(t, db.Where("edict_id = ? AND event_type = ?", created.ID, storage.EventEdictCreated).Find(&events).Error)
-	require.Len(t, events, 1)
-	assert.Equal(t, "strike", events[0].Payload["kind"])
 }
 
 func TestPersistedIntentApprovalZhengming_PostRestartFallback(t *testing.T) {

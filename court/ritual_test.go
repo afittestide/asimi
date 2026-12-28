@@ -6689,34 +6689,6 @@ func TestDraftingStart_RequiresKind(t *testing.T) {
 	}
 }
 
-// TestDraftingDescriptionMatchesNewEdictKindDescription pins the single phrasing
-// that tells the Secretary which kind to write: the drafting ritual's
-// description and new_edict's kind parameter state the two kinds word for word,
-// so the two sites cannot drift apart.
-func TestDraftingDescriptionMatchesNewEdictKindDescription(t *testing.T) {
-	const kindsPhrase = "There are two kinds of edict: `strike`, where the intent is detailed, and `castle`, where the intent is only the why and what, with the how left to the minister of War."
-
-	rituals, err := LoadEmbeddedRituals()
-	require.NoError(t, err)
-	var draftingDesc string
-	for _, r := range rituals {
-		if r.Name == "drafting" {
-			draftingDesc = r.Description
-		}
-	}
-	require.Contains(t, draftingDesc, kindsPhrase,
-		"the drafting description must state the two kinds")
-
-	schema := tools.NewEdictTool{}.ParameterSchema()
-	props, ok := schema["properties"].(map[string]any)
-	require.True(t, ok)
-	kindProp, ok := props["kind"].(map[string]any)
-	require.True(t, ok, "new_edict must expose a kind parameter")
-	desc, _ := kindProp["description"].(string)
-	assert.Contains(t, desc, kindsPhrase,
-		"new_edict's kind description must use the same phrasing word for word")
-}
-
 func TestDraftingRitual_PopulatedAndTitleFirstFlows(t *testing.T) {
 	db := setupRitualTestDB(t)
 	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}, &storage.Seal{}, &storage.CensorPrecedent{}))

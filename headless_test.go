@@ -971,45 +971,6 @@ func TestHeadlessSink_HandsoffOn_AutoEnacts(t *testing.T) {
 	assert.True(t, sink.enactedSet[11], "edict 11 should be tracked")
 }
 
-// TestHeadlessSink_EventEdictCreated_AutoEnactsByKind verifies handsoff reads
-// the created edict's kind from the EventEdictCreated payload and enacts the
-// ritual ritualForEdict resolves — castle-siege for castle, swift-strike for an
-// absent or strike kind — instead of a hardcoded swift-strike.
-func TestHeadlessSink_EventEdictCreated_AutoEnactsByKind(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		kind string
-		want string
-	}{
-		{"castle edict enacts castle-siege", "castle", "castle-siege"},
-		{"strike edict enacts swift-strike", "strike", "swift-strike"},
-		{"absent kind enacts swift-strike", "", "swift-strike"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db := setupHeadlessCourtDB(t)
-			cfg := config.DefaultCourtConfig()
-			s := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
-			sink := newHeadlessSink(s)
-			sink.handsoff = true
-
-			payload := map[string]interface{}{"intent": "test"}
-			if tc.kind != "" {
-				payload["kind"] = tc.kind
-			}
-			sink.handle(court.EventNotificationMsg{
-				EventType: storage.EventEdictCreated,
-				EdictKey:  storage.EdictKey{ID: 31, Username: config.OSUsername(), Project: cfg.Project},
-				Payload:   payload,
-			})
-
-			var ev storage.TianEvent
-			require.NoError(t, db.Where("edict_id = ? AND event_type = ?", 31, storage.EventRitualEnacted).
-				First(&ev).Error, "handsoff must publish EventRitualEnacted")
-			assert.Equal(t, tc.want, ev.Payload["ritual_name"])
-		})
-	}
-}
-
 // TestHeadlessSink_InteractiveZhengming_SingleQuestion verifies that
 // interactiveAnswerZhengming reads a selection from stdin and builds
 // the correct answer. Uses a mock stdin/stdout and nil court (which
