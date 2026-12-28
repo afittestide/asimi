@@ -486,9 +486,8 @@ func (rg *RitualGuard) promptForAbortedRituals(ctx context.Context) {
 			}
 			// A drafting execution saved before kind became required carries
 			// {edict_id} only and would die on "required input kind not
-			// provided". Supply it from the edict's own row (tolerant read:
-			// absent or unknown kind reads as strike) so recovery continues
-			// the work instead of stranding the edict.
+			// provided". Supply it from the edict's own row so recovery
+			// continues the work instead of stranding the edict.
 			if exec.RitualName == draftingRitual {
 				if _, ok := inputs["kind"]; !ok {
 					inputs["kind"] = string(edict.Kind)

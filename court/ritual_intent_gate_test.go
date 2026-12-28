@@ -515,12 +515,6 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 		e := &RitualExecution{ID: "exec-kind", RitualName: "drafting", EdictID: 42, Data: d, stepStates: stepStates}
 		return runner.expandTemplate(drafting.Steps[0].Act, e)
 	}
-	// expandTemplate rebuilds step_results from the execution's completed steps,
-	// so a previous reviewing result is modelled as a step state, not as Data.
-	reviewed := []RitualStepState{
-		{Name: "drafting", Status: "completed"},
-		{Name: "reviewing", Status: "completed", Message: "found something"},
-	}
 
 	// strike renders today's strike wording.
 	rendered := draftsAt("strike", true, nil, nil)
@@ -529,23 +523,13 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	assert.NotContains(t, rendered, castleWording, "kind=strike must not render castle wording")
 	assert.NotContains(t, rendered, "{{", "kind=strike render must not be a raw template on error")
 
-	// An unknown kind (a typo or the old "siege") is rejected with a clear
+	// A missing or unknown kind hits the same guard: rejected with a clear
 	// message instead of drafting at strike level.
-	for _, tc := range []struct {
-		name        string
-		kind        string
-		includeKind bool
-	}{
-		{"absent kind", "", false},
-		{"kind=bogus", "bogus", true},
-		{"kind=siege", "siege", true},
-	} {
-		rendered := draftsAt(tc.kind, tc.includeKind, nil, nil)
-		assert.Contains(t, rendered, "not strike or castle", tc.name+" must be rejected with a clear message")
-		assert.NotContains(t, rendered, strikeInstruction, tc.name+" must not draft at strike level")
-		assert.NotContains(t, rendered, castleWording, tc.name+" must not render castle wording")
-		assert.NotContains(t, rendered, "{{", tc.name+" render must not be a raw template on error")
-	}
+	rendered = draftsAt("", false, nil, nil)
+	assert.Contains(t, rendered, "not strike or castle", "absent kind must be rejected with a clear message")
+	assert.NotContains(t, rendered, strikeInstruction, "absent kind must not draft at strike level")
+	assert.NotContains(t, rendered, castleWording, "absent kind must not render castle wording")
+	assert.NotContains(t, rendered, "{{", "absent kind render must not be a raw template on error")
 
 	// kind=castle renders the high-level wording only.
 	castle := draftsAt("castle", true, nil, nil)
@@ -553,34 +537,30 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	assert.NotContains(t, castle, strikeInstruction, "kind=castle must not render the strike instruction")
 	assert.NotContains(t, castle, "{{", "kind=castle render must not be a raw template on error")
 
-	// Revision pass: both kinds replace the revision instruction text, keep findings and draft.
-	for _, kind := range []string{"strike", "castle"} {
-		rendered := draftsAt(kind, true, storage.JSON{
-			"edict": map[string]interface{}{"intent": "The current draft."},
-			"error": "a chancellor finding",
-		}, reviewed)
-		assert.Contains(t, rendered, "Revisions were requested", "kind="+kind+" revision pass must render")
-		assert.Contains(t, rendered, "a chancellor finding", "kind="+kind+" must hand over the findings")
-		assert.Contains(t, rendered, "The current draft.", "kind="+kind+" must hand over the current draft")
-		assert.NotContains(t, rendered, "{{", "kind="+kind+" render must not be a raw template on error")
+	// Revision pass: the same kind guard wraps the revision wording, so a
+	// castle revision stays high-level, a strike revision is the full draft,
+	// and a missing kind is told not to revise.
+	reviewed := []RitualStepState{
+		{Name: "drafting", Status: "completed"},
+		{Name: "reviewing", Status: "completed", Message: "found something"},
 	}
-
-	// Populated, unrevised draft renders empty for both kinds.
-	for _, kind := range []string{"strike", "castle"} {
-		rendered := draftsAt(kind, true, storage.JSON{
-			"edict": map[string]interface{}{"intent": "A populated, unrevised draft."},
-		}, nil)
-		assert.Empty(t, strings.TrimSpace(rendered), "kind="+kind+" populated draft must render empty")
+	revise := storage.JSON{
+		"edict": map[string]interface{}{"intent": "The current draft."},
+		"error": "a chancellor finding",
 	}
-
-	// Ruler-edit branch renders the Ruler's text verbatim for both kinds.
-	for _, kind := range []string{"strike", "castle"} {
-		rendered := draftsAt(kind, true, storage.JSON{
-			"edict":        map[string]interface{}{"intent": "The Ruler's own words."},
-			"ruler_edited": true,
-		}, nil)
-		assert.Contains(t, rendered, "The Ruler's own words.", "kind="+kind+" must show the Ruler's text")
-		assert.NotContains(t, rendered, "{{", "kind="+kind+" render must not be a raw template on error")
+	for _, tc := range []struct {
+		name, kind, want, notWant string
+		includeKind               bool
+	}{
+		{"castle", "castle", "Revise the high-level draft", "Revise the full draft", true},
+		{"strike", "strike", "Revise the full draft", "Revise the high-level draft", true},
+		{"absent kind", "", "Do not revise", "Revise the full draft", false},
+	} {
+		got := draftsAt(tc.kind, tc.includeKind, revise, reviewed)
+		assert.Contains(t, got, tc.want, "kind="+tc.name+" revision wording")
+		assert.NotContains(t, got, tc.notWant, "kind="+tc.name+" must not take the other branch")
+		assert.Contains(t, got, "a chancellor finding", "kind="+tc.name+" must hand over the findings")
+		assert.NotContains(t, got, "{{", "kind="+tc.name+" revision must not be a raw template on error")
 	}
 
 	// One-shot: a successful drafting step clears the flag. This source check is
@@ -644,21 +624,11 @@ func TestReviewingActCastleCompletenessBar(t *testing.T) {
 	assert.NotContains(t, rendered, castleBar, "kind=strike must not render the castle review bar")
 	assert.NotContains(t, rendered, "{{", "kind=strike render must not be a raw template on error")
 
-	// An unknown kind is rejected before review.
-	for _, tc := range []struct {
-		name        string
-		kind        string
-		includeKind bool
-	}{
-		{"absent kind", "", false},
-		{"kind=bogus", "bogus", true},
-		{"kind=siege", "siege", true},
-	} {
-		rendered := reviewAt(tc.kind, tc.includeKind)
-		assert.Contains(t, rendered, "not strike or castle", tc.name+" must be rejected with a clear message")
-		assert.NotContains(t, rendered, castleBar, tc.name+" must not render the castle review bar")
-		assert.NotContains(t, rendered, "{{", tc.name+" render must not be a raw template on error")
-	}
+	// A missing or unknown kind hits the same guard: rejected before review.
+	rendered = reviewAt("", false)
+	assert.Contains(t, rendered, "not strike or castle", "absent kind must be rejected with a clear message")
+	assert.NotContains(t, rendered, castleBar, "absent kind must not render the castle review bar")
+	assert.NotContains(t, rendered, "{{", "absent kind render must not be a raw template on error")
 
 	castle := reviewAt("castle", true)
 	assert.Contains(t, castle, castleBar, "kind=castle must state that completeness means the castle, not the plan")

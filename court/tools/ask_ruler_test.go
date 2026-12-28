@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -233,12 +234,12 @@ func TestNewEdictTool_CreatesDraftEdict(t *testing.T) {
 func TestNewEdictTool_KindIsRequiredAndStrict(t *testing.T) {
 	schema := (NewEdictTool{}).ParameterSchema()
 	required, _ := schema["required"].([]string)
-	if !containsString(required, "kind") {
+	if !slices.Contains(required, "kind") {
 		t.Fatalf("new_edict schema must list kind as required, got %v", required)
 	}
 	kindProp, _ := schema["properties"].(map[string]any)["kind"].(map[string]any)
 	enum, _ := kindProp["enum"].([]string)
-	if len(enum) != 2 || !containsString(enum, "strike") || !containsString(enum, "castle") {
+	if len(enum) != 2 || !slices.Contains(enum, "strike") || !slices.Contains(enum, "castle") {
 		t.Fatalf("new_edict kind enum must be [strike castle], got %v", enum)
 	}
 
@@ -264,15 +265,6 @@ func TestNewEdictTool_KindIsRequiredAndStrict(t *testing.T) {
 			}
 		})
 	}
-}
-
-func containsString(xs []string, want string) bool {
-	for _, x := range xs {
-		if x == want {
-			return true
-		}
-	}
-	return false
 }
 
 func TestReplaceEdictTool_PassesEdictIDInKey(t *testing.T) {
