@@ -3,6 +3,7 @@ package storage
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -264,6 +265,9 @@ func (s *SealService) DisposeZhengming(requestID string, status ZhengmingStatus,
 func (s *SealService) GetEdictStatus(key EdictKey) (EdictStatus, error) {
 	var edict Edict
 	if err := s.db.First(&edict, "id = ? AND username = ? AND project = ?", key.ID, key.Username, key.Project).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", fmt.Errorf("%w: edict %s", ErrNotFound, EdictIDLabel(key.ID))
+		}
 		return "", fmt.Errorf("get edict: %w", err)
 	}
 	if edict.CancelledAt != nil {

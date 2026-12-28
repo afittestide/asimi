@@ -75,9 +75,11 @@ court is aligned, and the old UI is gone. Full documentation is available (e1077
 
 ## V2.0
 
-A `mandate_url` config points to a Mandate server bridging the external world
-and the Court. It serves an OpenAPI spec of the three realms; Earth is git; the
-rest is a ritual-updated cache fed by webhooks/cron (CI, issues, TODOs, brand,
-analytics). The Court is a process engine (seal chain, ritual DAGs, permissions)
-reading the spec at startup and pulling realm data as ritual context. A second
-mandate server — for digital marketers — proves the abstraction.
+An `archive_url` config points to an Archive server bridging the external
+record store and the Court. It speaks the published `ArchiveClient` contract
+(`archive/v1/archive.proto`); Earth is git and is referenced only by commit,
+while Intent and Heaven records live in the archive, fed by webhooks/cron (CI,
+issues, TODOs, brand, analytics). The Court is a process engine (seal chain,
+ritual DAGs, permissions) reading the archive at startup and pulling records as
+ritual context. A second Archive server — for digital marketers — proves the
+abstraction.

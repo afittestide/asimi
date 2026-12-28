@@ -247,17 +247,33 @@ func (q ZhengmingQuestions) Value() (driver.Value, error) {
 	return json.Marshal(q)
 }
 
-// Scan implements sql.Scanner for ZhengmingQuestions
+// Scan implements sql.Scanner for ZhengmingQuestions.
+//
+// It is tolerant in the same shape as JSON.Scan and StringArray.Scan: a
+// poisoned `question` column degrades to no questions and is logged by error
+// only, never by raw value (edict 857). A zhengming row is read on the archive
+// contract's tolerant-read path, so propagating a decode error here would let
+// one bad row fail an RPC — and leak its content into the error string while
+// doing it.
 func (q *ZhengmingQuestions) Scan(value interface{}) error {
 	if value == nil {
 		*q = nil
 		return nil
 	}
-	bytes, ok := value.([]byte)
+	raw, ok := scanBytes(value)
 	if !ok {
-		return fmt.Errorf("failed to unmarshal ZhengmingQuestions value: %v", value)
+		*q = nil
+		slog.Warn("ZhengmingQuestions scan: unsupported value type", "type", fmt.Sprintf("%T", value))
+		return nil
 	}
-	return json.Unmarshal(bytes, q)
+	var decoded ZhengmingQuestions
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		*q = nil
+		slog.Warn("ZhengmingQuestions scan: malformed JSON value", "error", err)
+		return nil
+	}
+	*q = decoded
+	return nil
 }
 
 // ZhengmingKind names the class of a gate. It is the authoritative identity of

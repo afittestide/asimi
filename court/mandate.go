@@ -10,11 +10,14 @@ import (
 // launch-time trust dialog, plus the grant record. It is owned by the client
 // process's PID and dies with it.
 //
-// E838 RECONCILIATION: asimi once contemplated internal/mandate.Client (the
-// Court's contract with a credential-holding server) as a second meaning of
-// "Mandate". There is ONE concept; that server contract is retained as a grant
-// STRATEGY (brokering), not a rival definition. No internal/mandate package is
-// shipped here.
+// E838 RECONCILIATION: asimi once contemplated internal/mandate.Client as a
+// second meaning of "Mandate". That name is gone. The contract that draft was
+// reaching for is ArchiveClient — the durable-record contract in package
+// archive, served in-process by LocalArchiveClient (edict 838). An archive
+// archives records and holds no keys, so it never rivals this mandate; the
+// credential-holding server is an Archive server here, and wielding granted
+// authority remains a grant STRATEGY (brokering), not a second concept. No
+// internal/mandate package is shipped.
 
 // SetRequestedConfig records the session config as the committed files request
 // it. It is a *request*: the Ruler's grant strips it into the mandate.

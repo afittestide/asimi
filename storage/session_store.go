@@ -165,7 +165,7 @@ func (s *SessionStore) LoadSession(sessionID string) (*SessionData, string, stri
 	)
 
 	if err == sql.ErrNoRows {
-		return nil, "", "", "", "", fmt.Errorf("session not found: %s", sessionID)
+		return nil, "", "", "", "", fmt.Errorf("%w: session %s", ErrNotFound, sessionID)
 	}
 	if err != nil {
 		return nil, "", "", "", "", fmt.Errorf("failed to load session: %w", err)
@@ -393,7 +393,7 @@ func (s *SessionStore) DeleteSession(sessionID string) error {
 	}
 
 	if rows == 0 {
-		return fmt.Errorf("session not found: %s", sessionID)
+		return fmt.Errorf("%w: session %s", ErrNotFound, sessionID)
 	}
 
 	return nil

@@ -13,14 +13,16 @@ import (
 // decision, so any future re-widening check consults Grants, not the config.
 //
 // E838 RECONCILIATION (ruling 4): asimi's earlier design used
-// internal/mandate.Client — the Court's contract with a credential-holding
-// server — as a second, rival meaning of "Mandate". Ruling 4 resolved the
-// collision: there is ONE concept. That server contract is not deleted; it is
-// retained as a grant STRATEGY (brokering), not a rival definition: where a
-// credential can be brokered, the sandbox never receives the raw secret and
-// the mandate need not carry a mount for it at all. No internal/mandate
-// package exists in this tree; nothing is duplicated. If e838's client is later
-// revived, it must fulfil a Grant here rather than mint a second Mandate type.
+// internal/mandate.Client as a second, rival meaning of "Mandate". Ruling 4
+// resolved the collision: there is ONE concept, and the client that draft
+// wanted is ArchiveClient — the durable-record contract in package archive
+// (edict 838), served in-process by LocalArchiveClient and, later, by a remote
+// Archive server. An archive archives records and holds no keys, so it does not
+// rival this mandate. Wielding granted authority stays a grant STRATEGY
+// (brokering): where a credential can be brokered, the sandbox never receives
+// the raw secret and the mandate need not carry a mount for it at all. No
+// internal/mandate package exists in this tree; nothing is duplicated, and a
+// revived client must fulfil a Grant here rather than mint a second Mandate.
 //
 // NAMING: do NOT introduce internal/mandate as a second mandate type; extend
 // this concept.
