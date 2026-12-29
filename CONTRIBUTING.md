@@ -28,6 +28,7 @@ Two consequences follow, and they are the whole of this document:
 
 That includes code, commit messages, documentation, and bug reports. Curation of
 machine-generated material is part of the work, not an optional extra.
+Read your own diff first, whether you or your agent wrote it, and remove anything that can go.
 
 You should be able to explain **every line you changed**. If a reviewer asks why
 a line is there, "the model wrote it" is not an answer — it is a confession.
