@@ -23,16 +23,22 @@ type Toast struct {
 type (
 	commandReadyMsg       struct{ command string }
 	commandCancelledMsg   struct{}
-	commandTextChangedMsg struct{}                  // Signals completion update needed
-	navigateCompletionMsg struct{ direction int }   // -1 for up, +1 for down
-	acceptCompletionMsg   struct{}                  // Tab pressed
-	navigateHistoryMsg    struct{ direction int }   // For completion or history
-	yesNoResponseMsg      struct{ answer bool }     // true for yes, false for no
-	inputResponseMsg      struct{ text string }     // response from free text input mode
-	apiKeyPromptMsg       struct{ provider string } // request API key input for a provider
-	apiKeySavedMsg        struct{ provider string } // API key saved to keyring for a provider
-	enterModelNameMsg     struct{ provider string } // request manual model name entry for a provider
-	enterModelNameRawMsg  struct{}                  // request manual "provider/model" entry (pinned picker row)
+	commandTextChangedMsg struct{}                // Signals completion update needed
+	navigateCompletionMsg struct{ direction int } // -1 for up, +1 for down
+	acceptCompletionMsg   struct{}                // Tab pressed
+	navigateHistoryMsg    struct{ direction int } // For completion or history
+	yesNoResponseMsg      struct {
+		answer bool // true for yes, false for no
+		// dismissed is set only by Esc and ctrl+c, which abandon the prompt
+		// without choosing anything. Answer stays false so every handler that
+		// only knows answer treats a dismissal as it always has.
+		dismissed bool
+	}
+	inputResponseMsg     struct{ text string }     // response from free text input mode
+	apiKeyPromptMsg      struct{ provider string } // request API key input for a provider
+	apiKeySavedMsg       struct{ provider string } // API key saved to keyring for a provider
+	enterModelNameMsg    struct{ provider string } // request manual model name entry for a provider
+	enterModelNameRawMsg struct{}                  // request manual "provider/model" entry (pinned picker row)
 
 	// Search messages
 	searchExecutedMsg struct {
@@ -207,6 +213,12 @@ func (cl *CommandLineComponent) ExitYesNoMode() tea.Cmd {
 // IsInYesNoMode returns true if in yes/no mode
 func (cl *CommandLineComponent) IsInYesNoMode() bool {
 	return cl.mode == CommandLineYesNo
+}
+
+// IsIdle reports whether the line carries no prompt of its own: not a command,
+// a yes/no question, an input, or a search.
+func (cl *CommandLineComponent) IsIdle() bool {
+	return cl.mode == CommandLineIdle || cl.mode == CommandLineToast
 }
 
 // EnterInputMode enters free text input mode with a prompt message
@@ -500,7 +512,7 @@ func (cl *CommandLineComponent) HandleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 			exitCmd := cl.ExitYesNoMode()
 			return tea.Batch(
 				exitCmd,
-				func() tea.Msg { return yesNoResponseMsg{answer: false} },
+				func() tea.Msg { return yesNoResponseMsg{answer: false, dismissed: true} },
 			), true
 		}
 		// Ignore other keys in yes/no mode

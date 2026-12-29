@@ -347,7 +347,7 @@ type (
     navigateCompletionMsg struct{ direction int }    // Navigate completion list
     acceptCompletionMsg   struct{}                   // Accept selected completion
     navigateHistoryMsg    struct{ direction int }    // Navigate history
-    yesNoResponseMsg      struct{ answer bool }     // true for yes, false for no
+    yesNoResponseMsg      struct{ answer bool; dismissed bool } // true for yes, false for no; dismissed is Esc/ctrl+c abandoning the prompt
     AnsweredMsg           struct{ RequestID string; Answers []string } // a gate's deliberate answer, identified by request
     inputResponseMsg      struct{ text string }     // Response from free text input
     apiKeyPromptMsg       struct{ provider string } // Request API key input

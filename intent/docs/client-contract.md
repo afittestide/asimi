@@ -286,7 +286,7 @@ A gate's class is its declared `kind`, never an option's position:
 
 | `kind` | Purpose | Auto-answerable |
 |---|---|---|
-| `intent_approval` | The Ruler's consent to an intent. | **Never.** |
+| `intent_approval` | The Ruler's consent to an intent, asked on the command line as a yes/no question. | **Never.** |
 | `edict_suggestion` | A proposed new edict. | by declared rule |
 | `edict_replacement` | A proposed replacement edict. | by declared rule |
 | `proposal` | A general proposal (e.g. tool classification). | by declared rule |

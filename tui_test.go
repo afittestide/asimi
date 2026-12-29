@@ -2734,6 +2734,88 @@ func TestYesNoModeView(t *testing.T) {
 	require.Contains(t, view, "(y/n)", "Expected view to contain '(y/n)'")
 }
 
+// TestYesNoDismissedBitOnlyForEscAndCtrlC pins the field the consent gate
+// reads to tell a dismissal from a "no": only Esc and ctrl+c set it, and they
+// still carry answer=false so every handler that knew only answer behaves as
+// it always did. Choosing n and committing with Enter is a NO, not a dismissal.
+func TestYesNoDismissedBitOnlyForEscAndCtrlC(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		keys          []tea.KeyMsg
+		wantAnswer    bool
+		wantDismissed bool
+	}{
+		{"esc", []tea.KeyMsg{{Type: tea.KeyEsc}}, false, true},
+		{"ctrl+c", []tea.KeyMsg{{Type: tea.KeyCtrlC}}, false, true},
+		{
+			"y then enter",
+			[]tea.KeyMsg{
+				{Type: tea.KeyRunes, Runes: []rune{'y'}},
+				{Type: tea.KeyEnter},
+			},
+			true, false,
+		},
+		{
+			"n then enter",
+			[]tea.KeyMsg{
+				{Type: tea.KeyRunes, Runes: []rune{'n'}},
+				{Type: tea.KeyEnter},
+			},
+			false, false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := NewCommandLineComponent()
+			cl.EnterYesNoMode("Seal edict 7's intent?")
+			var got []yesNoResponseMsg
+			for _, k := range tc.keys {
+				cmd, handled := cl.HandleKey(k)
+				require.True(t, handled, "%s must be handled in yes/no mode", tc.name)
+				if cmd == nil {
+					continue
+				}
+				for _, m := range collectBatchMsgs(cmd()) {
+					if r, ok := m.(yesNoResponseMsg); ok {
+						got = append(got, r)
+					}
+				}
+			}
+			require.Len(t, got, 1, "%s must emit exactly one yesNoResponseMsg", tc.name)
+			assert.Equal(t, tc.wantAnswer, got[0].answer)
+			assert.Equal(t, tc.wantDismissed, got[0].dismissed)
+		})
+	}
+}
+
+// TestIsIdleReportsIdleOrToast pins the predicate the consent queue uses to
+// decide whether the line is free to carry its question: idle and toast are
+// idle, every prompt mode is not.
+func TestIsIdleReportsIdleOrToast(t *testing.T) {
+	cl := NewCommandLineComponent()
+	assert.True(t, cl.IsIdle(), "a fresh line is idle")
+
+	cl.mode = CommandLineToast
+	assert.True(t, cl.IsIdle(), "a toast carries no prompt, so the line is idle")
+
+	cl.EnterYesNoMode("Seal edict 7's intent?")
+	assert.False(t, cl.IsIdle(), "a yes/no question owns the line")
+	cl.ExitYesNoMode()
+
+	cl.EnterCommandMode("")
+	assert.False(t, cl.IsIdle(), "a command owns the line")
+	cl.ExitCommandMode()
+
+	cl.EnterInputMode("reason?")
+	assert.False(t, cl.IsIdle(), "a free-text prompt owns the line")
+	cl.ExitInputMode()
+
+	cl.EnterSearchMode(1)
+	assert.False(t, cl.IsIdle(), "a search prompt owns the line")
+	cl.ExitSearchMode()
+
+	assert.True(t, cl.IsIdle(), "the line is idle again after every prompt exited")
+}
+
 func TestYesNoModePriority(t *testing.T) {
 	// Initialize the global theme for tests
 	if globalTheme == nil {
@@ -4160,8 +4242,18 @@ func (m *mockCourtClient) DismissZhengming(requestID, reason string) error {
 	if m.dismissZhengmingFn != nil {
 		return m.dismissZhengmingFn(requestID, reason)
 	}
+	m.mu.Lock()
 	m.dismissedZhengming = append(m.dismissedZhengming, dismissedZhengming{requestID: requestID, reason: reason})
+	m.mu.Unlock()
 	return nil
+}
+
+func (m *mockCourtClient) getDismissedZhengming() []dismissedZhengming {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]dismissedZhengming, len(m.dismissedZhengming))
+	copy(out, m.dismissedZhengming)
+	return out
 }
 
 // repoSwitchedMsgRefresh verifies the TUI swallows the switch completion
@@ -11764,9 +11856,9 @@ func TestGateDismissWritesDisposition(t *testing.T) {
 		_ = m
 	}
 	require.Nil(t, final.pendingGateDismiss)
-	require.Len(t, mock.dismissedZhengming, 1)
-	assert.Equal(t, "gate-a", mock.dismissedZhengming[0].requestID)
-	assert.Equal(t, "superseded, ignore", mock.dismissedZhengming[0].reason)
+	require.Len(t, mock.getDismissedZhengming(), 1)
+	assert.Equal(t, "gate-a", mock.getDismissedZhengming()[0].requestID)
+	assert.Equal(t, "superseded, ignore", mock.getDismissedZhengming()[0].reason)
 
 	// An empty reason names the view.
 	newModel, _ = final.handleCustomMessages(gateDismissRequestedMsg{gate: GateItem{RequestID: "gate-b"}})
@@ -11778,8 +11870,8 @@ func TestGateDismissWritesDisposition(t *testing.T) {
 	if cmd != nil {
 		_ = cmd()
 	}
-	require.Len(t, mock.dismissedZhengming, 2)
-	assert.Equal(t, "court: dismissed by ruler from the :gates view", mock.dismissedZhengming[1].reason)
+	require.Len(t, mock.getDismissedZhengming(), 2)
+	assert.Equal(t, "court: dismissed by ruler from the :gates view", mock.getDismissedZhengming()[1].reason)
 
 	// A failed dismissal is reported, never silent.
 	mock.dismissZhengmingFn = func(string, string) error { return fmt.Errorf("already retired") }
@@ -12406,9 +12498,10 @@ func TestIntentApprovalZhengming_TUIRoutingScrollingAndConcurrency(t *testing.T)
 	updated.tabs.SwitchToTarget("e42")
 	assert.Equal(t, "zm-e42", updated.prompt().ActiveAnsweringRequest())
 
-	// 4. Reopening a persisted intent-approval gate from :gates with a non-ritual
-	// ChannelID routes to tab "e44", renders the full body, opens Answering mode,
-	// deduplicates on repeat selection, and leaves stored.SessionID untouched.
+	// 4. Reopening a persisted intent-approval gate from :gates is a consent
+	// gate: it is asked on the command line where the Ruler already is, so no
+	// tab is created or switched to, no dialog opens, and the request is
+	// remembered as one whose answer resumes the asking session.
 	stored44 := &storage.Zhengming{
 		RequestID:  "zm-e44",
 		EdictID:    44,
@@ -12429,24 +12522,22 @@ func TestIntentApprovalZhengming_TUIRoutingScrollingAndConcurrency(t *testing.T)
 			return stored44, nil
 		},
 	}
-	mGate, _ := updated.handleCustomMessages(gateSelectedMsg{gate: GateItem{
+	before44 := updated.tabs.ActiveTab().Target
+	mGate, cmd := updated.handleCustomMessages(gateSelectedMsg{gate: GateItem{
 		RequestID:  "zm-e44",
 		ChannelID:  "chancellor",
 		MinisterID: "chancellor",
 	}})
+	require.NotNil(t, cmd, "the gate must be asked on the command line")
 	updated = mGate.(TUIModel)
-	assert.Equal(t, "e44", updated.tabs.ActiveTab().Target, ":gates selection for intent approval must route to e44")
-	assert.Equal(t, "zm-e44", updated.prompt().ActiveAnsweringRequest())
+	assert.Equal(t, before44, updated.tabs.ActiveTab().Target, "a consent gate must not switch tabs")
+	assert.Nil(t, updated.tabs.TabByTarget("e44"), "a consent gate creates no tab")
+	assert.NotEqual(t, "zm-e44", updated.prompt().ActiveAnsweringRequest(), "a consent gate opens no dialog")
+	assert.True(t, updated.commandLine.IsInYesNoMode())
+	assert.Equal(t, "Seal edict 44's intent?", updated.commandLine.yesNoQuestion)
+	assert.True(t, updated.gateAnsweredRequests["zm-e44"],
+		"a gate opened from :gates resumes its session once answered")
 	assert.Equal(t, "sess-orig-44", stored44.SessionID, ":gates routing must not mutate req.SessionID")
-	chat44 := updated.tabs.ChatByTab("e44")
-	require.NotNil(t, chat44)
-	count44 := 0
-	for _, m := range chat44.Messages {
-		if strings.Contains(m.Content, "Full gate intent 44") {
-			count44++
-		}
-	}
-	assert.Equal(t, 1, count44, ":gates reopen must render full intent body once in e44 chat")
 
 	mGateDup, _ := updated.handleCustomMessages(gateSelectedMsg{gate: GateItem{
 		RequestID:  "zm-e44",
@@ -12454,13 +12545,7 @@ func TestIntentApprovalZhengming_TUIRoutingScrollingAndConcurrency(t *testing.T)
 		MinisterID: "chancellor",
 	}})
 	updated = mGateDup.(TUIModel)
-	count44 = 0
-	for _, m := range chat44.Messages {
-		if strings.Contains(m.Content, "Full gate intent 44") {
-			count44++
-		}
-	}
-	assert.Equal(t, 1, count44, "repeat :gates selection must deduplicate full intent body")
+	assert.Len(t, updated.pendingConsentGates, 1, "repeat :gates selection must not queue a second copy")
 }
 
 func TestIntentApprovalZhengming_DismissesWelcomeAndKeepsFocusOnKeypress(t *testing.T) {
@@ -12569,8 +12654,9 @@ func TestEditorRequestHandsoffPrintsContent(t *testing.T) {
 }
 
 // TestGateClassSurvivesOptionReordering is the acceptance test for R6 at the TUI
-// layer: the intent gate is presented as a consent gate by its Kind, regardless
-// of the order of its options.
+// layer: the intent gate is a consent gate by its Kind, regardless of the order
+// of its options — so it is asked on the command line, never in the dialog, and
+// its answers are bound to the kind, not to the reordered options.
 func TestGateClassSurvivesOptionReordering(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
@@ -12580,6 +12666,7 @@ func TestGateClassSurvivesOptionReordering(t *testing.T) {
 		RequestID:  "reordered-consent",
 		MinisterID: "chancellor",
 		Kind:       storage.ZhengmingKindIntentApproval,
+		EdictKey:   storage.EdictKey{ID: 7},
 		Questions: storage.ZhengmingQuestions{{
 			Text:    "Approve intent?",
 			Summary: "Approve intent?",
@@ -12589,14 +12676,15 @@ func TestGateClassSurvivesOptionReordering(t *testing.T) {
 	updated, ok := nm.(TUIModel)
 	require.True(t, ok)
 
-	require.NotNil(t, updated.prompt().answering)
-	assert.True(t, updated.prompt().answering.deliberate(),
-		"the intent gate is a deliberate gate by its kind, whatever the wire order")
-	assert.Empty(t, updated.prompt().answering.Questions[0].Options,
-		"a deliberate gate renders no option rows, whatever the wire order")
+	assert.Nil(t, updated.prompt().answering, "a consent gate opens no dialog")
+	require.True(t, updated.commandLine.IsInYesNoMode(), "a consent gate is asked on the command line")
+	assert.Equal(t, "Seal edict 7's intent?", updated.commandLine.yesNoQuestion)
+
 	// The answer mapping is bound to the kind, not to the reordered options.
-	assert.Equal(t, tools.AnswerApproveIntent, updated.prompt().answering.Questions[0].YesAnswer)
-	assert.Equal(t, tools.AnswerCancelEdict, updated.prompt().answering.Questions[0].NoAnswer)
+	yes, no, _, _ := storage.DeliberateAnswerMapping(storage.ZhengmingKindIntentApproval,
+		[]string{tools.AnswerCancelEdict, tools.AnswerApproveIntent})
+	assert.Equal(t, tools.AnswerApproveIntent, yes)
+	assert.Equal(t, tools.AnswerCancelEdict, no)
 }
 
 func intentGate(id string) court.ZhengmingPendingMsg {
@@ -12618,8 +12706,50 @@ func pressKey(t *testing.T, model *TUIModel, msg tea.KeyMsg) (*TUIModel, tea.Cmd
 	return &next, cmd
 }
 
+// pressConsentKey drives one keystroke through the command line and then feeds
+// the messages it emits back into the model, the way bubbletea does, returning
+// every message the two hops produced. It is how a consent gate is answered:
+// the key clears the yes/no prompt, and the answer message is then routed.
+func pressConsentKey(t *testing.T, model *TUIModel, msg tea.KeyMsg) (*TUIModel, []tea.Msg) {
+	t.Helper()
+	model, cmd := pressKey(t, model, msg)
+	var out []tea.Msg
+	var fold func(cmds ...tea.Cmd)
+	fold = func(cmds ...tea.Cmd) {
+		for _, c := range cmds {
+			if c == nil {
+				continue
+			}
+			for _, m := range collectBatchMsgs(c()) {
+				out = append(out, m)
+				next, nextCmd := model.Update(m)
+				nm, ok := next.(TUIModel)
+				require.True(t, ok)
+				model = &nm
+				if nextCmd != nil {
+					out = append(out, collectBatchMsgs(nextCmd())...)
+				}
+			}
+		}
+	}
+	fold(cmd)
+	return model, out
+}
+
+// firstConsentAnswer reports the yesNoResponseMsg in msgs, if any.
+func firstConsentAnswer(msgs []tea.Msg) (yesNoResponseMsg, bool) {
+	for _, m := range msgs {
+		if r, ok := m.(yesNoResponseMsg); ok {
+			return r, true
+		}
+	}
+	return yesNoResponseMsg{}, false
+}
+
 // TestIntentGateAnswersInTheDialog drives y then Enter and n then Enter through
-// the real key path — never a hand-built answer message.
+// the real key path — never a hand-built answer message — and asserts the
+// consent gate is answered on the command line where the Ruler already is, not
+// in a dialog.
 func TestIntentGateAnswersInTheDialog(t *testing.T) {
 	for _, tc := range []struct {
 		key  rune
@@ -12627,42 +12757,766 @@ func TestIntentGateAnswersInTheDialog(t *testing.T) {
 	}{{'y', tools.AnswerApproveIntent}, {'n', tools.AnswerCancelEdict}} {
 		model := newTestModel(t)
 		model.tabs.DismissWelcome()
-		nm, _ := model.handleCustomMessages(intentGate("g"))
+		nm, cmd := model.handleCustomMessages(intentGate("g"))
 		model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-		_ = model.prompt().View() // a gate answers keys only once rendered
-		assert.False(t, model.commandLine.IsInYesNoMode(), "no command-line YESNO for a consent gate")
+		require.NotNil(t, cmd, "presenting the gate asks the question on the command line")
+		assert.Nil(t, model.prompt().answering, "no dialog opens for an intent gate")
+		require.True(t, model.commandLine.IsInYesNoMode())
+		assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 
-		model, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.key}})
-		require.Nil(t, cmd, "the choice is pending until Enter")
-		_, cmd = pressKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
-		require.NotNil(t, cmd)
-		assert.Equal(t, AnsweredMsg{RequestID: "g", Answers: []string{tc.want}}, cmd())
+		model, msgs := pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.key}})
+		for _, m := range msgs {
+			_, isAnswer := m.(AnsweredMsg)
+			assert.False(t, isAnswer, "the choice is pending until Enter")
+		}
+		model, msgs = pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
+		var got *AnsweredMsg
+		for _, m := range msgs {
+			if a, ok := m.(AnsweredMsg); ok {
+				got = &a
+			}
+		}
+		require.NotNil(t, got, "Enter on the chosen answer emits AnsweredMsg")
+		assert.Equal(t, AnsweredMsg{RequestID: "g", Answers: []string{tc.want}}, *got)
 	}
 }
 
-// TestIntentGateAnsweredInViNormalMode proves the guard routes around
-// handleViNormalMode's Enter interception and does not change m.Mode.
+// TestIntentGateConsentOnTheCommandLine is the whole command-line consent
+// contract in one flow: the question is asked on the line, y+Enter approves,
+// n+Enter cancels, bare Enter commits nothing, Esc and ctrl+c dismiss without
+// sending an answer, and no dialog ever opens.
+func TestIntentGateConsentOnTheCommandLine(t *testing.T) {
+	// drive folds every message a consent keystroke emits back into the model
+	// the way bubbletea does, so the mocked Court sees the outcome.
+	drive := func(t *testing.T, model *TUIModel, msgs []tea.Msg) *TUIModel {
+		t.Helper()
+		for _, m := range msgs {
+			next, _ := model.Update(m)
+			nm, ok := next.(TUIModel)
+			require.True(t, ok)
+			model = &nm
+		}
+		return model
+	}
+	newGate := func(t *testing.T, id string) (*TUIModel, *mockCourtClient) {
+		t.Helper()
+		model := newTestModel(t)
+		model.tabs.DismissWelcome()
+		mc := &mockCourtClient{}
+		model.court = mc
+		nm, cmd := model.handleCustomMessages(intentGate(id))
+		model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+		require.NotNil(t, cmd, "presenting the gate asks on the command line")
+		require.Nil(t, model.prompt().answering, "no dialog opens for a consent gate")
+		require.True(t, model.commandLine.IsInYesNoMode(), "the question is on the command line")
+		assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+		return model, mc
+	}
+	respond := func(t *testing.T, model *TUIModel, key tea.KeyMsg) (*TUIModel, []tea.Msg) {
+		t.Helper()
+		model, msgs := pressConsentKey(t, model, key)
+		return drive(t, model, msgs), msgs
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  rune
+		want string
+	}{{"y", 'y', tools.AnswerApproveIntent}, {"n", 'n', tools.AnswerCancelEdict}} {
+		t.Run("answer-"+tc.name, func(t *testing.T) {
+			model, mc := newGate(t, "answer-"+tc.name)
+			model, msgs := respond(t, model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.key}})
+			for _, m := range msgs {
+				_, isAnswer := m.(AnsweredMsg)
+				assert.False(t, isAnswer, "the choice is pending until Enter")
+			}
+			_, msgs = respond(t, model, tea.KeyMsg{Type: tea.KeyEnter})
+			require.Eventually(t, func() bool { return len(mc.getZhengmingResponses()) == 1 },
+				2*time.Second, 10*time.Millisecond)
+			assert.Equal(t, "answer-"+tc.name, mc.getZhengmingResponses()[0].requestID)
+			assert.Equal(t, tc.want, mc.getZhengmingResponses()[0].answer)
+			assert.Empty(t, mc.getDismissedZhengming(), "an answer is not a dismissal")
+			assert.Nil(t, model.prompt().answering, "answering on the line opens no dialog")
+		})
+	}
+
+	t.Run("bare-enter-commits-nothing", func(t *testing.T) {
+		model, mc := newGate(t, "bare-enter")
+		_, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
+		assert.Nil(t, cmd, "a bare Enter commits nothing on a consent gate")
+		require.True(t, model.commandLine.IsInYesNoMode(), "the gate stays open")
+		assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+		assert.Empty(t, mc.getZhengmingResponses())
+		assert.Empty(t, mc.getDismissedZhengming())
+	})
+
+	for _, tc := range []struct {
+		name string
+		key  tea.KeyMsg
+	}{
+		{"esc", tea.KeyMsg{Type: tea.KeyEsc}},
+		{"ctrl+c", tea.KeyMsg{Type: tea.KeyCtrlC}},
+	} {
+		t.Run("dismiss-"+tc.name, func(t *testing.T) {
+			model, mc := newGate(t, "dismiss-"+tc.name)
+			model, msgs := respond(t, model, tc.key)
+			response, ok := firstConsentAnswer(msgs)
+			require.True(t, ok, "%s must leave the yes/no prompt", tc.name)
+			assert.True(t, response.dismissed, "%s is a dismissal, not an answer", tc.name)
+			assert.False(t, response.answer, "%s commits nothing", tc.name)
+			require.Eventually(t, func() bool { return len(mc.getDismissedZhengming()) == 1 },
+				2*time.Second, 10*time.Millisecond)
+			assert.Equal(t, "dismiss-"+tc.name, mc.getDismissedZhengming()[0].requestID)
+			assert.Empty(t, mc.getZhengmingResponses(), "%s must never send an answer", tc.name)
+			assert.Nil(t, model.prompt().answering, "dismissing on the line opens no dialog")
+		})
+	}
+}
+
+// TestIntentGateQueuedBehindForeignYesNo is the non-preemption half of the
+// command-line consent queue: a consent gate arriving while another yes/no
+// prompt owns the line is held, answering that foreign prompt never becomes
+// the gate's answer, and the gate is asked once the line is free.
+func TestIntentGateQueuedBehindForeignYesNo(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	mc := &mockCourtClient{}
+	model.court = mc
+
+	// A foreign yes/no prompt (the update confirmation) owns the line.
+	model.enterYesNoOrAuto("Update available. Update now?", true)
+	require.True(t, model.commandLine.IsInYesNoMode())
+
+	nm, presentCmd := model.handleCustomMessages(intentGate("queued"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	assert.Nil(t, presentCmd, "a gate arriving while the line is busy is held, not shown")
+	assert.Empty(t, model.consentGateShowing, "the gate must not preempt the foreign prompt")
+	require.Len(t, model.pendingConsentGates, 1, "the gate must be queued")
+
+	// Answer the foreign prompt through the real key path: y then Enter.
+	model, _ = pressKey(t, model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	model, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	for _, m := range collectBatchMsgs(cmd()) {
+		next, _ := model.Update(m)
+		nm, ok := next.(TUIModel)
+		require.True(t, ok)
+		model = &nm
+	}
+
+	assert.Empty(t, mc.getZhengmingResponses(),
+		"the foreign prompt's y must never become consent for the held gate")
+	assert.Empty(t, mc.getDismissedZhengming(), "the held gate must stay open, not be dismissed")
+	assert.Equal(t, "queued", model.consentGateShowing,
+		"the gate is asked once the foreign prompt's answer is handled")
+	require.True(t, model.commandLine.IsInYesNoMode())
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+}
+
+// TestIntentGateQueueKeepsOrderAndNeverReplaces proves the queue half of the
+// consent contract: a second gate queues behind the head instead of replacing
+// it, and answering the head shows the next one.
+func TestIntentGateQueueKeepsOrderAndNeverReplaces(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	mc := &mockCourtClient{}
+	model.court = mc
+
+	nm, _ := model.handleCustomMessages(intentGate("first"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	nm, _ = model.handleCustomMessages(intentGate("second"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+
+	require.True(t, model.commandLine.IsInYesNoMode())
+	assert.Equal(t, "first", model.consentGateShowing,
+		"the head stays the gate whose question the line is showing")
+	assert.Len(t, model.pendingConsentGates, 2, "a second gate queues, never replaces")
+
+	// A consent gate is still a Ruler request: the toast counts the queued one.
+	toastSeen := false
+	for _, toast := range model.commandLine.ActiveToasts() {
+		if strings.Contains(toast.Message, "1 more Ruler request(s)") {
+			toastSeen = true
+		}
+	}
+	assert.True(t, toastSeen, "the queued consent gate must be counted in the waiting-requests toast")
+
+	model, _ = pressKey(t, model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	model, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
+	require.NotNil(t, cmd)
+	// Deliver the way bubbletea does: the batch's messages, then their
+	// commands, in order.
+	var fold func(c tea.Cmd)
+	fold = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		for _, m := range collectBatchMsgs(c()) {
+			next, nc := model.Update(m)
+			nm, ok := next.(TUIModel)
+			require.True(t, ok)
+			model = &nm
+			fold(nc)
+		}
+	}
+	fold(cmd)
+
+	require.Eventually(t, func() bool { return len(mc.getZhengmingResponses()) == 1 },
+		2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, "first", mc.getZhengmingResponses()[0].requestID,
+		"the answer resolves the head, never the queued gate")
+	assert.Equal(t, "second", model.consentGateShowing, "the queued gate is asked next")
+	assert.True(t, model.commandLine.IsInYesNoMode())
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+}
+
+// TestIntentGateNotRecordedForTypedReplies proves an intent-approval gate is
+// absent from the per-channel record, so a typed message on the ritual tab
+// cannot be delivered as the consent answer and bypass y-then-Enter
+// (client-contract §5.3).
+func TestIntentGateNotRecordedForTypedReplies(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	msg := intentGate("g")
+	msg.ChannelID = "e7"
+
+	nm, _ := model.handleCustomMessages(msg)
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+
+	assert.Empty(t, model.pendingZhengmingOn("e7"),
+		"a consent gate is never recorded on the channel map")
+	assert.Empty(t, model.answerableGateOn("e7"),
+		"a typed reply must never resolve a consent gate")
+}
+
+// TestIntentGateHeldWhileLineBusyShownOnIdle proves a gate arriving while a
+// TUI mode owns the keyboard is held and then asked when the line returns to
+// idle.
+func TestIntentGateHeldWhileLineBusyShownOnIdle(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.Mode = "help"
+
+	nm, _ := model.handleCustomMessages(intentGate("held"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	assert.Empty(t, model.consentGateShowing, "a gate is held while a TUI mode owns the keyboard")
+	require.Len(t, model.pendingConsentGates, 1, "the gate stays queued")
+
+	out, _ := model.handleCustomMessages(ChangeModeMsg{NewMode: "insert"})
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Equal(t, "held", model.consentGateShowing, "the held gate is asked once the line is idle")
+	require.True(t, model.commandLine.IsInYesNoMode())
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+}
+
+// TestIntentGateHeldWhileCommandLineBusy proves the hold predicate is about
+// the line, not only the TUI mode: a gate arriving while the command line is
+// itself carrying a prompt is held, and is asked once that prompt is gone.
+func TestIntentGateHeldWhileCommandLineBusy(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.court = &mockCourtClient{}
+
+	// ':' enters command mode through the real key path.
+	out, _ := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	require.True(t, model.commandLine.IsInCommandMode())
+
+	nm, presentCmd := model.handleCustomMessages(intentGate("held"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	assert.Nil(t, presentCmd, "a gate is held while the command line carries a command")
+	assert.Empty(t, model.consentGateShowing)
+	require.Len(t, model.pendingConsentGates, 1, "the gate stays queued")
+
+	// An empty Enter leaves command mode; the line is idle, so the gate shows.
+	out, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	if cmd != nil {
+		for _, m := range collectBatchMsgs(cmd()) {
+			next, _ := model.Update(m)
+			if n, ok := next.(TUIModel); ok {
+				model = &n
+			}
+		}
+	}
+	assert.Equal(t, "held", model.consentGateShowing, "the held gate is asked once the line is idle")
+	require.True(t, model.commandLine.IsInYesNoMode())
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+}
+
+// TestHandsoffAutoAnswerNeverBecomesConsent proves the handsoff auto-answer in
+// flight is treated as a foreign yes/no: a consent gate arriving before that
+// answer is handled is held, and the auto-answer is never routed to it.
+func TestHandsoffAutoAnswerNeverBecomesConsent(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	mc := &mockCourtClient{}
+	model.court = mc
+	model.handsoff = true
+
+	// A handsoff auto-answer leaves the model, but has not been handled yet.
+	autoCmd := model.enterYesNoOrAuto("Update available?", true)
+	require.NotNil(t, autoCmd)
+	msg, ok := autoCmd().(yesNoResponseMsg)
+	require.True(t, ok)
+	require.True(t, msg.answer, "test setup: the auto-answer is a yes")
+
+	// In the window before it is handled, a consent gate arrives: it must be
+	// held, not shown, because the line already carries an in-flight answer.
+	nm, presentCmd := model.handleCustomMessages(intentGate("g"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	assert.Nil(t, presentCmd, "a consent gate is held while a foreign answer is in flight")
+	assert.Empty(t, model.consentGateShowing)
+	require.Len(t, model.pendingConsentGates, 1, "the gate stays queued")
+
+	// The auto-answer resolves the foreign prompt, not the gate.
+	out, _ := model.handleCustomMessages(msg)
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Empty(t, mc.getZhengmingResponses(), "handsoff must never approve the Ruler's intent")
+	// Once the foreign answer is handled the line is free and the gate is asked.
+	assert.Equal(t, "g", model.consentGateShowing, "the held gate is asked after the foreign answer")
+	require.True(t, model.commandLine.IsInYesNoMode())
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+}
+
+// TestGateDismissedFromGatesViewRetiresHeldConsentGate proves a consent gate
+// dismissed from the :gates view leaves the queue: the line must never ask
+// about a gate the Court has just retired.
+func TestGateDismissedFromGatesViewRetiresHeldConsentGate(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	mc := &mockCourtClient{}
+	model.court = mc
+
+	// The Ruler is in the :gates view, whose mode holds a consent gate.
+	model.Mode = "select"
+	nm, _ := model.handleCustomMessages(intentGate("g"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	require.Len(t, model.pendingConsentGates, 1, "the gate is held while :gates owns the keyboard")
+	model.gateAnsweredRequests = map[string]bool{"g": true}
+
+	// Dismissing it there retires it in the TUI too.
+	out, _ := model.handleCustomMessages(gateDismissedMsg{requestID: "g"})
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Empty(t, model.pendingConsentGates, "a dismissed gate leaves the consent queue")
+	assert.Empty(t, model.consentGateShowing)
+	assert.False(t, model.gateAnsweredRequests["g"], "a dismissed gate must not resume its session")
+
+	// Back in chat the line must not ask about the retired gate.
+	out, _ = model.handleCustomMessages(ChangeModeMsg{NewMode: "insert"})
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Empty(t, model.consentGateShowing)
+	assert.False(t, model.commandLine.IsInYesNoMode(),
+		"the line must never ask about a gate the Court has retired")
+}
+
+// TestTriageRetiresHeldConsentGate proves the reconnect triage sweep: a
+// consent gate the Court retired in triage is dropped from the queue so it is
+// never asked or answered.
+func TestTriageRetiresHeldConsentGate(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	mc := &mockCourtClient{getZhengmingFn: func(id string) (*storage.Zhengming, error) {
+		// The Court has retired the row: triage wrote a terminal status.
+		return &storage.Zhengming{RequestID: id, Status: storage.ZhengmingDismissed}, nil
+	}}
+	model.court = mc
+
+	nm, _ := model.handleCustomMessages(intentGate("g"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	require.Len(t, model.pendingConsentGates, 1)
+
+	// The connecting triage pass reports the retirement; the TUI drops the gate.
+	out, _ := model.handleCustomMessages(court.ZhengmingTriageMsg{
+		Retired: 1, Text: "Zhengming triage: 1 retired — edict ascended x1",
+	})
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Empty(t, model.pendingConsentGates, "a triaged-away gate leaves the consent queue")
+	assert.Empty(t, model.consentGateShowing)
+	assert.False(t, model.commandLine.IsInYesNoMode(),
+		"the line must not keep asking about a gate the Court retired")
+}
+
+// TestHandsoffCounterHoldsGateUntilEveryAnswerHandled proves the in-flight
+// marker is a count, not a flag: with two handsoff auto-answers outstanding,
+// handling the first must not free the line, or the second could still be
+// attributed to the gate. Only the last answer releases it.
+func TestHandsoffCounterHoldsGateUntilEveryAnswerHandled(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	model.court = &mockCourtClient{}
+	model.handsoff = true
+
+	c1 := model.enterYesNoOrAuto("q1?", true)
+	c2 := model.enterYesNoOrAuto("q2?", true)
+	require.NotNil(t, c1)
+	require.NotNil(t, c2)
+	m1, ok := c1().(yesNoResponseMsg)
+	require.True(t, ok)
+	m2, ok := c2().(yesNoResponseMsg)
+	require.True(t, ok)
+
+	nm, presentCmd := model.handleCustomMessages(intentGate("g"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	assert.Nil(t, presentCmd, "the gate is held while two foreign answers are in flight")
+	require.Len(t, model.pendingConsentGates, 1)
+
+	// First answer handled: one is still in flight, so the gate stays held.
+	out, _ := model.handleCustomMessages(m1)
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Empty(t, model.consentGateShowing,
+		"one handled answer must not free the line while another is in flight")
+
+	// Last answer handled: the line frees and the gate is asked.
+	out, _ = model.handleCustomMessages(m2)
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Equal(t, "g", model.consentGateShowing, "the gate is asked once every answer is handled")
+	require.True(t, model.commandLine.IsInYesNoMode())
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+}
+
+// TestTriageSweepKeepsGateWhenCourtUnreadableOrPending proves the sweep never
+// guesses: a Court that cannot be read, or a row still pending, leaves the gate
+// exactly as it was — the Ruler can still answer or dismiss it.
+func TestTriageSweepKeepsGateWhenCourtUnreadableOrPending(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   func(string) (*storage.Zhengming, error)
+	}{
+		{"unreadable Court", func(string) (*storage.Zhengming, error) {
+			return nil, errors.New("rpc: conn closed")
+		}},
+		{"row still pending", func(id string) (*storage.Zhengming, error) {
+			return &storage.Zhengming{RequestID: id, Status: storage.ZhengmingPending}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newTestModel(t)
+			model.tabs.DismissWelcome()
+			model.court = &mockCourtClient{getZhengmingFn: tc.fn}
+
+			nm, _ := model.handleCustomMessages(intentGate("g"))
+			model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+			require.Equal(t, "g", model.consentGateShowing, "test setup: the gate is showing")
+
+			out, _ := model.handleCustomMessages(court.ZhengmingTriageMsg{Retired: 1, Text: "triage"})
+			model = func() *TUIModel { u := out.(TUIModel); return &u }()
+			require.Len(t, model.pendingConsentGates, 1,
+				"%s must not drop the gate — the Court gave no evidence of retirement", tc.name)
+			assert.Equal(t, "g", model.consentGateShowing, "the gate stays on the line")
+			assert.True(t, model.commandLine.IsInYesNoMode(),
+				"the question stays answerable, never silently closed")
+		})
+	}
+}
+
+// TestGateDismissFailureKeepsHeldConsentGate proves a failed :gates dismissal
+// does not retire the gate in the TUI: the Court still holds it, so the queue
+// entry and the resume mark stay and the question remains answerable.
+func TestGateDismissFailureKeepsHeldConsentGate(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+	mc := &mockCourtClient{dismissZhengmingFn: func(string, string) error {
+		return errors.New("already retired elsewhere")
+	}}
+	model.court = mc
+	model.Mode = "select"
+
+	nm, _ := model.handleCustomMessages(intentGate("g"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	require.Len(t, model.pendingConsentGates, 1)
+	model.gateAnsweredRequests = map[string]bool{"g": true}
+
+	out, _ := model.handleCustomMessages(gateDismissedMsg{requestID: "g", err: errors.New("already retired elsewhere")})
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Len(t, model.pendingConsentGates, 1, "a failed dismissal leaves the gate queued")
+	assert.True(t, model.gateAnsweredRequests["g"], "a failed dismissal must not clear the resume mark")
+	assert.False(t, model.commandLine.IsInYesNoMode(),
+		"the line stays idle while :gates still owns the keyboard")
+
+	// Back in chat the gate is still asked — the Court never retired it.
+	out, _ = model.handleCustomMessages(ChangeModeMsg{NewMode: "insert"})
+	model = func() *TUIModel { u := out.(TUIModel); return &u }()
+	assert.Equal(t, "g", model.consentGateShowing, "the still-pending gate is asked on return to chat")
+	require.True(t, model.commandLine.IsInYesNoMode())
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+}
+
+// TestDismissedBehavesLikeNoForEveryForeignPrompt proves the dismissed bit is
+// only ever read by the consent gate: every other yes/no prompt treats a
+// dismissal exactly as it has always treated a NO — it starts nothing.
+func TestDismissedBehavesLikeNoForEveryForeignPrompt(t *testing.T) {
+	dismissedNo := yesNoResponseMsg{answer: false, dismissed: true}
+
+	t.Run("ritual enact starts nothing", func(t *testing.T) {
+		mc := &mockCourtClient{}
+		model := newTestModel(t)
+		model.court = mc
+		model.pendingRitualEnact = &pendingRitualEnact{edictID: 5, intent: "x"}
+		nm, _ := model.handleCustomMessages(dismissedNo)
+		u := nm.(TUIModel)
+		assert.Nil(t, u.pendingRitualEnact)
+		assert.Empty(t, mc.publishedEvents, "a dismissed enact prompt must not start a ritual")
+		assert.Nil(t, u.tabs.TabByTarget("e5"), "a dismissed enact prompt creates no ritual tab")
+	})
+
+	t.Run("edict cancel does not cancel", func(t *testing.T) {
+		mc := &mockCourtClient{}
+		model := newTestModel(t)
+		model.court = mc
+		model.pendingEdictCancel = &pendingEdictCancel{edictID: 9}
+		nm, _ := model.handleCustomMessages(dismissedNo)
+		u := nm.(TUIModel)
+		assert.Nil(t, u.pendingEdictCancel)
+		assert.False(t, mc.cancelledEdicts[9], "a dismissed cancel prompt must not cancel the edict")
+	})
+
+	t.Run("seal override does not seal", func(t *testing.T) {
+		mc := &mockCourtClient{}
+		model := newTestModel(t)
+		model.court = mc
+		model.pendingSealOverride = &pendingSealOverride{edictID: 7}
+		nm, _ := model.handleCustomMessages(dismissedNo)
+		u := nm.(TUIModel)
+		assert.Nil(t, u.pendingSealOverride)
+		assert.False(t, mc.grantRulerSealCalls[7], "a dismissed seal override must not grant the seal")
+	})
+
+	t.Run("host approval answers false", func(t *testing.T) {
+		mc := &mockCourtClient{}
+		model := newTestModel(t)
+		model.court = mc
+		ch := make(chan bool, 1)
+		nm, _ := model.handleCustomMessages(runners.ApprovalRequestMsg{Command: "ls", ResponseChan: ch})
+		m := nm.(TUIModel)
+		nm, _ = m.handleCustomMessages(dismissedNo)
+		u := nm.(TUIModel)
+		assert.Empty(t, u.pendingHostApprovals)
+		select {
+		case v := <-ch:
+			assert.False(t, v, "a dismissed approval prompt must answer false")
+		default:
+			t.Fatal("the runner waiting on approval was never answered")
+		}
+	})
+
+	t.Run("isolated host approval exits", func(t *testing.T) {
+		model := newTestModel(t)
+		model.court = &mockCourtClient{}
+		model.isolatedHost = true
+		model.pendingIsolatedHostApproval = true
+		nm, cmd := model.handleCustomMessages(dismissedNo)
+		u := nm.(TUIModel)
+		assert.False(t, u.pendingIsolatedHostApproval)
+		require.NotNil(t, cmd, "declining host execution must exit the session")
+		_, quit := cmd().(tea.QuitMsg)
+		assert.True(t, quit, "a dismissed host approval must quit, not widen authority")
+	})
+
+	t.Run("onboarding not accepted", func(t *testing.T) {
+		model := newTestModel(t)
+		model.court = &mockCourtClient{}
+		model.pendingOnboarding = true
+		nm, cmd := model.handleCustomMessages(dismissedNo)
+		u := nm.(TUIModel)
+		assert.False(t, u.pendingOnboarding)
+		assert.True(t, u.onboardingDeclined, "a dismissed onboarding prompt counts as a decline")
+		require.NotNil(t, cmd, "a declined onboarding prompt must quit")
+		_, quit := cmd().(tea.QuitMsg)
+		assert.True(t, quit)
+	})
+
+	t.Run("update confirmation cancels", func(t *testing.T) {
+		model := newTestModel(t)
+		model.court = &mockCourtClient{}
+		nm, _ := model.handleCustomMessages(updateCheckMsg{hasUpdate: true, latest: "9.9.9"})
+		m := nm.(TUIModel)
+		require.True(t, m.commandLine.IsInYesNoMode(), "the update prompt must own the line")
+		nm, _ = m.handleCustomMessages(dismissedNo)
+		u := nm.(TUIModel)
+		last := u.tabs.Content().Chat.Messages[len(u.tabs.Content().Chat.Messages)-1]
+		assert.Contains(t, last.Content, "Update cancelled.",
+			"a dismissed update prompt must read as a decline, never as consent")
+	})
+}
+
+// TestForeignYesNoDeferredBehindConsentGate proves a foreign yes/no prompt
+// arriving while a consent gate owns the line waits instead of stealing it, so
+// its answer can never be read as consent.
+func TestForeignYesNoDeferredBehindConsentGate(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	nm, _ := model.handleCustomMessages(intentGate("g"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	require.True(t, model.commandLine.IsInYesNoMode())
+
+	cmd := model.enterYesNoOrAuto("Allow `ls` to run?", true)
+	assert.Nil(t, cmd, "a foreign yes/no must not preempt a consent gate")
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion,
+		"the consent question keeps the line")
+	require.Len(t, model.deferredYesNo, 1, "the foreign prompt is deferred, not dropped")
+
+	// Dismiss the gate: the deferred prompt is asked once no gate remains.
+	model, msgs := pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyEsc})
+	dismissedResp, ok := firstConsentAnswer(msgs)
+	require.True(t, ok, "esc must leave the prompt")
+	require.True(t, dismissedResp.dismissed, "esc is a dismissal")
+	for _, m := range msgs {
+		next, nc := model.Update(m)
+		nm, ok := next.(TUIModel)
+		require.True(t, ok)
+		model = &nm
+		if nc != nil {
+			for _, m2 := range collectBatchMsgs(nc()) {
+				n3, _ := model.Update(m2)
+				n4 := n3.(TUIModel)
+				model = &n4
+			}
+		}
+	}
+	assert.Equal(t, "Allow `ls` to run?", model.commandLine.yesNoQuestion,
+		"the deferred foreign prompt is asked once the consent gate is gone")
+	assert.True(t, model.commandLine.IsInYesNoMode())
+	assert.Empty(t, model.deferredYesNo)
+}
+
+// TestIntentGateDismissalClearsResumeRequest proves a dismissed gate opened
+// from :gates loses its resume mark: dismissal never resumes the session.
+func TestIntentGateDismissalClearsResumeRequest(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	nm, _ := model.handleCustomMessages(intentGate("g"))
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	if model.gateAnsweredRequests == nil {
+		model.gateAnsweredRequests = make(map[string]bool)
+	}
+	model.gateAnsweredRequests["g"] = true
+
+	model, msgs := pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyEsc})
+	response, ok := firstConsentAnswer(msgs)
+	require.True(t, ok)
+	require.True(t, response.dismissed)
+
+	assert.False(t, model.gateAnsweredRequests["g"],
+		"a dismissal must clear the resume mark, never resume the session")
+}
+
+// TestIntentGateAnsweredFromGatesResumesSession is the answering half of the
+// :gates path: an answer on the command line routes through the AnsweredMsg
+// handler, consumes the resume mark and resumes the asking session, exactly as
+// the dialog answer did.
+func TestIntentGateAnsweredFromGatesResumesSession(t *testing.T) {
+	model := newTestModel(t)
+	model.tabs.DismissWelcome()
+
+	stored := &storage.Zhengming{
+		RequestID:  "zm-e44",
+		EdictID:    44,
+		Username:   "test",
+		Project:    "test",
+		MinisterID: "chancellor",
+		SessionID:  "sess-44",
+		Status:     storage.ZhengmingPending,
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "intent",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	}
+	mc := &mockCourtClient{
+		getZhengmingFn: func(id string) (*storage.Zhengming, error) {
+			require.Equal(t, "zm-e44", id)
+			return stored, nil
+		},
+	}
+	model.court = mc
+
+	nm, cmd := model.handleCustomMessages(gateSelectedMsg{gate: GateItem{
+		RequestID:  "zm-e44",
+		ChannelID:  "chancellor",
+		MinisterID: "chancellor",
+	}})
+	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
+	require.NotNil(t, cmd, "the gate must be asked on the command line")
+	require.True(t, model.commandLine.IsInYesNoMode())
+	require.True(t, model.gateAnsweredRequests["zm-e44"], "opening from :gates marks the gate for resume")
+
+	// y then Enter through the real key path, delivering every message the
+	// way bubbletea does.
+	for _, k := range []tea.KeyMsg{
+		{Type: tea.KeyRunes, Runes: []rune{'y'}},
+		{Type: tea.KeyEnter},
+	} {
+		var msgs []tea.Msg
+		model, msgs = pressConsentKey(t, model, k)
+		for _, m := range msgs {
+			next, nc := model.Update(m)
+			if n, ok := next.(TUIModel); ok {
+				model = &n
+			}
+			if nc != nil {
+				for _, m2 := range collectBatchMsgs(nc()) {
+					next2, _ := model.Update(m2)
+					if n, ok := next2.(TUIModel); ok {
+						model = &n
+					}
+				}
+			}
+		}
+	}
+
+	require.Eventually(t, func() bool { return len(mc.getZhengmingResponses()) == 1 },
+		2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, "zm-e44", mc.getZhengmingResponses()[0].requestID)
+	assert.Equal(t, tools.AnswerApproveIntent, mc.getZhengmingResponses()[0].answer)
+	assert.False(t, model.gateAnsweredRequests["zm-e44"],
+		"answering consumes the resume mark")
+	assert.Empty(t, model.consentGateShowing, "the answered gate leaves the queue")
+	assert.NotNil(t, model.tabs.TabByTarget("e44"),
+		"answering from :gates resumes the asking session's tab")
+	if chat := model.tabs.ChatByTab("e44"); chat != nil {
+		found := false
+		for _, m := range chat.Messages {
+			if strings.Contains(m.Content, "They gave their answer") {
+				found = true
+			}
+		}
+		assert.True(t, found, "the resumed tab carries the answer line")
+	}
+}
+
+// TestIntentGateAnsweredInViNormalMode proves a consent gate on the command
+// line is answered the same way whatever vi mode the prompt is in, and that
+// the answer does not change m.Mode.
 func TestIntentGateAnsweredInViNormalMode(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 	nm, _ := model.handleCustomMessages(intentGate("g"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
 	model.Mode = "normal"
-	_ = model.prompt().View()
+	require.True(t, model.commandLine.IsInYesNoMode())
 
-	model, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-	require.Nil(t, cmd)
+	model, _ = pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	assert.Equal(t, "normal", model.Mode)
-	model, cmd = pressKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
-	require.NotNil(t, cmd)
-	assert.Equal(t, "normal", model.Mode, "the deliberate guard must not change vi mode")
-	assert.Equal(t, AnsweredMsg{RequestID: "g", Answers: []string{tools.AnswerApproveIntent}}, cmd())
+	model, msgs := pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
+	// Answering exits yes/no mode, and the command line's exit leaves the
+	// line in insert mode — its ordinary post-prompt state, not a vi-style
+	// toggle triggered by the answer key.
+	assert.Equal(t, "insert", model.Mode)
+	var got *AnsweredMsg
+	for _, m := range msgs {
+		if a, ok := m.(AnsweredMsg); ok {
+			got = &a
+		}
+	}
+	require.NotNil(t, got)
+	assert.Equal(t, AnsweredMsg{RequestID: "g", Answers: []string{tools.AnswerApproveIntent}}, *got)
 }
 
 // TestHandsoffNeverAnswersTheIntentGate proves handsoff never answers a
-// consent gate: no command-line YESNO is entered, no answer is queued for it,
-// no consent state is left set, the gate stays open and no AnsweredMsg is
-// emitted.
+// consent gate: the gate is still asked (never auto-answered), it is shown on
+// the command line for the Ruler alone, and no answer is emitted.
 func TestHandsoffNeverAnswersTheIntentGate(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
@@ -12672,33 +13526,46 @@ func TestHandsoffNeverAnswersTheIntentGate(t *testing.T) {
 	require.True(t, ok)
 	model = &updated
 
-	assert.False(t, model.commandLine.IsInYesNoMode(), "consent is never asked on the command line")
-	assert.Nil(t, cmd, "presenting the gate emits no answer")
-	assert.Equal(t, "g", model.prompt().ActiveAnsweringRequest(), "the gate stays open")
+	assert.True(t, model.commandLine.IsInYesNoMode(), "the Ruler is asked, even in handsoff")
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
+	// The command the gate returns enters yes/no mode; it must not carry a
+	// yes/no answer. Invoke it and flatten the batch — collectBatchMsgs takes
+	// a tea.Msg, so passing the cmd itself would assert on a tea.Cmd value and
+	// never look at a single message.
+	if cmd != nil {
+		for _, m := range collectBatchMsgs(cmd()) {
+			_, isAnswer := m.(yesNoResponseMsg)
+			assert.False(t, isAnswer, "handsoff must never auto-answer a consent gate")
+		}
+	}
+	assert.Nil(t, model.prompt().answering, "no dialog opens for an intent gate")
 
 	model, autoCmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyPgUp})
 	_ = autoCmd
-	assert.Equal(t, "g", model.prompt().ActiveAnsweringRequest())
+	assert.True(t, model.commandLine.IsInYesNoMode(), "the gate stays open waiting for the Ruler")
 }
 
 // TestEnterOnAnIntentGateCommitsNothing drives the real key path: a bare
 // Enter on a deliberate gate with no pending y/n commits nothing — it neither
-// answers the gate nor parks it on a Chat row (the gate has none).
+// answers the gate nor closes the question.
 func TestEnterOnAnIntentGateCommitsNothing(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 	nm, _ := model.handleCustomMessages(intentGate("g"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-	_ = model.prompt().View() // a gate answers keys only once rendered
+	require.True(t, model.commandLine.IsInYesNoMode())
 
 	_, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
 	assert.Nil(t, cmd, "a bare Enter commits nothing on an intent gate")
-	assert.Equal(t, "g", model.prompt().ActiveAnsweringRequest(), "the gate stays open")
+	assert.True(t, model.commandLine.IsInYesNoMode(), "the gate stays open")
+	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 }
 
 // TestCompletionDialogKeepsDeliberateKeys proves requirement 7 (e21): while a
-// completion popup is visible it keeps the whole deliberate-key set — y, Y, n,
-// N and enter — and the gate's deliberate-key block does not steal them.
+// completion popup is visible the prompt's deliberate-key block does not steal
+// y, Y, n, N or enter. Since e28 the consent gate is asked on the command line
+// and has no dialog block to guard, so the rule is pinned on the deliberate
+// dialog that still exists for an unspecified-kind gate (which fails closed).
 func TestCompletionDialogKeepsDeliberateKeys(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -12713,47 +13580,68 @@ func TestCompletionDialogKeepsDeliberateKeys(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			model := newTestModel(t)
 			model.tabs.DismissWelcome()
-			nm, _ := model.handleCustomMessages(intentGate("g"))
+			nm, _ := model.handleCustomMessages(court.ZhengmingPendingMsg{
+				RequestID:  "g",
+				MinisterID: "chancellor",
+				Kind:       storage.ZhengmingKindUnspecified,
+				Questions: storage.ZhengmingQuestions{{
+					Text:    "Approve?",
+					Summary: "Approve?",
+					Options: []string{"Approve", "Reject"},
+				}},
+			})
 			model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-			_ = model.prompt().View()
+			_ = model.prompt().View() // the guard needs a rendered gate
+			require.True(t, model.prompt().RenderedDeliberateAnswer(),
+				"the gate must be a rendered deliberate dialog for the guard to apply")
 			model.showCompletionDialog = true
 			model.completions.SetOptions([]string{"y", "n"})
 			model.completions.Show()
 
+			// The popup owns the key: no answer, no dismissal, and the
+			// pending choice stays empty rather than being set by the gate.
 			_, cmd := pressKey(t, model, tc.key)
 			if cmd != nil {
-				msg := cmd()
-				_, answered := msg.(AnsweredMsg)
-				_, dismissed := msg.(AnsweringCancelMsg)
-				assert.False(t, answered, "%s must not reach the gate while the completion popup is visible", tc.name)
-				assert.False(t, dismissed, "%s must not dismiss the gate while the completion popup is visible", tc.name)
+				for _, m := range collectBatchMsgs(cmd()) {
+					_, answered := m.(AnsweredMsg)
+					_, dismissed := m.(AnsweringCancelMsg)
+					assert.False(t, answered, "%s must not answer the gate while the completion popup is visible", tc.name)
+					assert.False(t, dismissed, "%s must not dismiss the gate while the completion popup is visible", tc.name)
+				}
 			}
 			assert.Empty(t, model.prompt().answering.deliberateChoice,
 				"%s must go to the completion popup, not the gate", tc.name)
+			assert.Equal(t, "g", model.prompt().ActiveAnsweringRequest(),
+				"%s must leave the gate open", tc.name)
 		})
 	}
 }
 
-// TestCtrlCOnIntentGateDismissesNotQuits proves ctrl+c on a rendered consent
-// gate is a dismissal: exempt from the double-press quit, never an answer.
+// TestCtrlCOnIntentGateDismissesNotQuits proves ctrl+c on a consent gate is a
+// dismissal: exempt from the double-press quit, it leaves the prompt with the
+// dismissed bit set rather than choosing anything.
 func TestCtrlCOnIntentGateDismissesNotQuits(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 	nm, _ := model.handleCustomMessages(intentGate("g"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-	_ = model.prompt().View()
+	require.True(t, model.commandLine.IsInYesNoMode())
 
-	_, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyCtrlC})
-	require.NotNil(t, cmd, "ctrl+c on a consent gate must dismiss, not quit")
-	cancelMsg, ok := cmd().(AnsweringCancelMsg)
-	require.True(t, ok, "ctrl+c must emit a dismissal, not an answer")
-	assert.Equal(t, "g", cancelMsg.RequestID)
+	_, msgs := pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyCtrlC})
+	got, ok := firstConsentAnswer(msgs)
+	require.True(t, ok, "ctrl+c must leave the prompt through the yes/no answer path, not quit")
+	assert.True(t, got.dismissed, "ctrl+c must be marked as a dismissal, never as an answer")
+	assert.False(t, got.answer, "ctrl+c commits nothing")
+	for _, m := range msgs {
+		_, isQuit := m.(tea.QuitMsg)
+		assert.False(t, isQuit, "ctrl+c on a consent gate must not quit")
+	}
 }
 
 // TestIntentGateDismissalIsNotAnAnswer is the headline behaviour of this
-// edict for the TUI: dismissing a deliberate gate (Esc / ctrl+c) retires the
-// request through Court.DismissZhengming, submits no answer, and leaves the
-// edict in draft.
+// edict for the TUI: dismissing a consent gate (Esc / ctrl+c on the command
+// line) retires the request through Court.DismissZhengming, submits no answer,
+// and leaves the edict in draft.
 func TestIntentGateDismissalIsNotAnAnswer(t *testing.T) {
 	db := setupTestGormDB(t)
 	cfg := config.DefaultCourtConfig()
@@ -12792,15 +13680,25 @@ func TestIntentGateDismissalIsNotAnAnswer(t *testing.T) {
 		Questions:  req.Questions,
 	})
 	m := nm.(TUIModel)
-	_ = m.prompt().View() // a gate answers keys only once rendered
+	require.True(t, m.commandLine.IsInYesNoMode(), "the consent gate is asked on the command line")
 
-	escModel, cmd := pressKey(t, &m, tea.KeyMsg{Type: tea.KeyEsc})
-	require.NotNil(t, cmd, "esc on a rendered deliberate gate must emit a dismissal")
-	cancelMsg, ok := cmd().(AnsweringCancelMsg)
-	require.True(t, ok, "esc must emit a dismissal, not an answer")
+	escModel, msgs := pressConsentKey(t, &m, tea.KeyMsg{Type: tea.KeyEsc})
+	response, ok := firstConsentAnswer(msgs)
+	require.True(t, ok, "esc on a consent gate must leave the prompt")
+	require.True(t, response.dismissed, "esc must be a dismissal, never an answer")
+	require.False(t, response.answer)
+
+	// A dismissal travels the same AnsweringCancelMsg path the dialog used.
+	var cancelMsg *AnsweringCancelMsg
+	for _, msg := range msgs {
+		if c, ok := msg.(AnsweringCancelMsg); ok {
+			cancelMsg = &c
+		}
+	}
+	require.NotNil(t, cancelMsg, "a dismissed consent gate must emit AnsweringCancelMsg")
 	require.Equal(t, req.RequestID, cancelMsg.RequestID)
 
-	_, _ = escModel.handleCustomMessages(cancelMsg)
+	_, _ = escModel.handleCustomMessages(*cancelMsg)
 
 	require.Eventually(t, func() bool {
 		var stored storage.Zhengming
@@ -12885,39 +13783,48 @@ func TestEscOnOrdinaryGateDismissesNotAnswers(t *testing.T) {
 }
 
 // TestEscCancelsRenderedGateInTUI is the acceptance test for BLOCKING 3
-// (e1138): the hint names Esc as the dismissal, so esc must reach the rendered
-// gate and dismiss it rather than be swallowed by vi-mode transitions before
-// the prompt. Otherwise esc merely toggles vi mode while the gate stays armed.
+// (e1138): the hint names Esc as the dismissal, so esc must reach the gate and
+// dismiss it rather than be swallowed by vi-mode transitions before it. For a
+// consent gate the gate is the command-line yes/no question.
 func TestEscCancelsRenderedGateInTUI(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 
-	handleConsent := func(m *TUIModel) {
-		m.prompt().HandleZhengmingPending(court.ZhengmingPendingMsg{
-			RequestID:  "esc-cancel-gate",
-			MinisterID: "chancellor",
-			Kind:       storage.ZhengmingKindIntentApproval,
-			Questions: storage.ZhengmingQuestions{{
-				Text:    "Approve intent?",
-				Summary: "Approve intent?",
-				Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
-			}},
-		})
-		_ = m.prompt().View() // render it so it is answerable
-	}
-	handleConsent(model)
-	require.Equal(t, "esc-cancel-gate", model.prompt().ActiveAnsweringRequest())
+	newModel, _ := model.handleCustomMessages(court.ZhengmingPendingMsg{
+		RequestID:  "esc-cancel-gate",
+		MinisterID: "chancellor",
+		Kind:       storage.ZhengmingKindIntentApproval,
+		EdictKey:   storage.EdictKey{ID: 7},
+		Questions: storage.ZhengmingQuestions{{
+			Text:    "Approve intent?",
+			Summary: "Approve intent?",
+			Options: []string{tools.AnswerApproveIntent, tools.AnswerCancelEdict},
+		}},
+	})
+	model = func() *TUIModel { u := newModel.(TUIModel); return &u }()
+	require.True(t, model.commandLine.IsInYesNoMode())
+	require.Nil(t, model.prompt().answering, "no dialog opens for a consent gate")
 
-	// esc must produce an AnsweringCancelMsg for the gate.
-	newModel, cmd := model.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEsc})
-	updated := newModel.(TUIModel)
-	require.NotNil(t, cmd, "esc on a rendered gate must be delivered to the prompt, not swallowed")
-	cancelMsg, ok := cmd().(AnsweringCancelMsg)
-	require.True(t, ok, "esc must emit AnsweringCancelMsg for the rendered gate")
+	// esc must leave the prompt with the dismissed bit set.
+	updated, msgs := pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyEsc})
+	response, ok := firstConsentAnswer(msgs)
+	require.True(t, ok, "esc on the consent question must reach the prompt, not be swallowed")
+	require.True(t, response.dismissed, "esc must be a dismissal, never an answer")
+	require.False(t, response.answer)
+
+	var cancelMsg *AnsweringCancelMsg
+	for _, msg := range msgs {
+		if c, ok := msg.(AnsweringCancelMsg); ok {
+			cancelMsg = &c
+		}
+	}
+	require.NotNil(t, cancelMsg, "esc must emit AnsweringCancelMsg for the held gate")
 	assert.Equal(t, "esc-cancel-gate", cancelMsg.RequestID)
+	_ = updated
 
 	// And the mode must not have been flipped to vi-normal by the esc.
-	assert.NotEqual(t, "normal", updated.Mode, "esc must not merely toggle vi mode while a gate is armed")
+	out, _ := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	assert.NotEqual(t, "normal", out.(TUIModel).Mode, "esc must not merely toggle vi mode while a gate is armed")
 }
 
 // TestZhengmingDialogRendersDocumentInFullExactlyOnce is the end-to-end half of
@@ -12935,7 +13842,11 @@ func TestZhengmingDialogRendersDocumentInFullExactlyOnce(t *testing.T) {
 			EdictKey:   storage.EdictKey{ID: 7, Username: "test", Project: "test"},
 			MinisterID: "chancellor",
 			ChannelID:  "e7",
-			Kind:       storage.ZhengmingKindIntentApproval,
+			// The consent gate is asked on the command line now, so the
+			// dialog's document rendering is pinned on the unspecified kind:
+			// it fails closed and keeps the dialog, with the same rule that
+			// the full document, not the summary, is shown.
+			Kind: storage.ZhengmingKindUnspecified,
 			Questions: storage.ZhengmingQuestions{{
 				Text:    body,
 				Summary: "Approve intent for edict 7: short",
