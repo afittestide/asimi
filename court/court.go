@@ -1430,6 +1430,17 @@ func (s *Court) WaitForRecovery(ctx context.Context) error {
 	return s.ritualGuard.WaitForRecovery(ctx)
 }
 
+// WaitRitualQuiescence blocks until every ritual goroutine this Court started
+// has returned, or ctx is done. A headless run joins on this before it returns
+// so the ritual's deferred Unlock and last durable writes cannot land in a temp
+// HOME that is already being removed (edict 1177).
+func (s *Court) WaitRitualQuiescence(ctx context.Context) error {
+	if s == nil || s.ritualGuard == nil {
+		return nil
+	}
+	return s.ritualGuard.WaitRitualQuiescence(ctx)
+}
+
 // MatchingRituals returns the names of rituals triggered by eventType and payload.
 func (s *Court) MatchingRituals(eventType storage.CourtEvent, payload storage.JSON) []string {
 	if s == nil || s.ritualGuard == nil {
@@ -1783,9 +1794,10 @@ func (s *Court) flatlineIdleRunners(ctx context.Context) {
 	}
 }
 
-// ritualRunningFor reports whether edictID has a ritual currently running or
-// queued. The per-edict ritual lock is held for the duration of a ritual, so
-// failing to acquire it means the edict is busy.
+// ritualRunningFor reports whether edictID has a ritual currently running: the
+// per-edict ritual lock is held for the duration of a ritual, so failing to
+// acquire it means the edict is busy. A queued ritual is not reported — see
+// RitualGuard.ritualRunningFor.
 func (s *Court) ritualRunningFor(edictID uint) bool {
 	if s == nil || s.ritualGuard == nil {
 		return false
@@ -2157,7 +2169,7 @@ func (s *Court) EnsureEdictWorktree(ctx context.Context, edictID uint) (string, 
 	// Repo mutations always run on the host (the same discipline as verifyInit):
 	// the container bind-mounts a single worktree, so a sandboxed shell cannot
 	// add a sibling worktree next to itself.
-	_, rel, _, _, err := worktree.Ensure(ctx, s.repoMutationRunner(root), root, edictID, s.ignoreCopyGlobs())
+	_, rel, _, _, err := worktree.Ensure(ctx, s.repoMutationRunner(root), ritualChannelID(edictID), root, edictID, s.ignoreCopyGlobs())
 	return rel, err
 }
 

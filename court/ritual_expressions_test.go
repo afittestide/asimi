@@ -3326,19 +3326,46 @@ func TestGetCourtStatus_StaleRulerSealShowsActive(t *testing.T) {
 
 // worktreeTestRunner records every command and returns canned output, so the
 // worktree shell-outs can be asserted without touching a real repository.
+// inputs keeps the whole runners.Input issued, so the channel the ritual tagged
+// on a worktree command is assertable (e1175).
 type worktreeTestRunner struct {
 	commands []string
+	inputs   []runners.Input
 	outputs  map[string]runners.Output
 }
 
 func (m *worktreeTestRunner) Run(_ context.Context, input runners.Input) (runners.Output, error) {
 	m.commands = append(m.commands, input.Command)
+	m.inputs = append(m.inputs, input)
 	for sub, out := range m.outputs {
 		if strings.Contains(input.Command, sub) {
 			return out, nil
 		}
 	}
 	return runners.Output{ExitCode: "0"}, nil
+}
+
+// channels returns the ChannelID of every input issued, in order.
+func (m *worktreeTestRunner) channels() []string {
+	out := make([]string, 0, len(m.inputs))
+	for _, in := range m.inputs {
+		out = append(out, in.ChannelID)
+	}
+	return out
+}
+
+// assertAllChannel fails the test if any issued input lacks want as its
+// ChannelID. A worktree command issued with "" is the active-tab leak e1175
+// closes.
+func (m *worktreeTestRunner) assertAllChannel(t *testing.T, want string) {
+	t.Helper()
+	if len(m.inputs) == 0 {
+		t.Fatal("no command was issued; the assertion would be vacuous")
+	}
+	for i, got := range m.channels() {
+		assert.Equal(t, want, got,
+			"input %d (%q) must be tagged with the edict channel", i, m.commands[i])
+	}
 }
 
 func (m *worktreeTestRunner) Restart(context.Context) error        { return nil }
@@ -3444,6 +3471,81 @@ func TestPrepareWorktree_IdempotentReuse(t *testing.T) {
 	_, err := runner.runGiven(context.Background(), exec, "prepare_worktree")
 	require.NoError(t, err)
 	assert.Empty(t, mock.commands, "existing worktree is reused without commands")
+}
+
+// TestPrepareWorktree_TagsEdictChannel pins e1175: the worktree prepare commands
+// are a ritual's own shell commands, so every input they issue must carry
+// exec.ChannelID() ("e<ID>") and never "". An empty channel reaches
+// addressedChat's active-tab fallback and paints the output onto whatever tab
+// the Ruler is looking at (observed live on edict 1174).
+func TestPrepareWorktree_TagsEdictChannel(t *testing.T) {
+	root := t.TempDir()
+	mock := &worktreeTestRunner{}
+	runner := NewRitualRunner(NewRitualRegistry(), nil, nil, nil, mock, slog.Default(), repo.RepoInfo{ProjectRoot: root})
+
+	exec := &RitualExecution{EdictID: 42, Username: "u", Project: "p", runner: mock, repoInfo: repo.RepoInfo{ProjectRoot: root}}
+	_, err := runner.runGiven(context.Background(), exec, "prepare_worktree")
+	require.NoError(t, err)
+
+	require.NotEmpty(t, mock.inputs, "prepare_worktree must have issued commands")
+	mock.assertAllChannel(t, exec.ChannelID())
+	assert.Equal(t, "e42", exec.ChannelID())
+}
+
+// TestCheckEdictBranch_TagsEdictChannel pins e1175 on the merge guard: the
+// RefExists probe runs on the mutation runner, where output stays silent, but
+// its input must still be tagged with the edict's channel so no path can leak
+// onto another tab.
+func TestCheckEdictBranch_TagsEdictChannel(t *testing.T) {
+	root := t.TempDir()
+	mock := &worktreeTestRunner{outputs: map[string]runners.Output{
+		"rev-parse --verify --quiet refs/heads/asimi/e42": {Output: "abc123\n", ExitCode: "0"},
+	}}
+	r := mergeStepTestRunner(mock)
+	exec := mergeExec(root, 42)
+
+	_, err := r.checkEdictBranch(context.Background(), exec)
+	require.NoError(t, err)
+	mock.assertAllChannel(t, "e42")
+}
+
+// TestMergeEdictWorktree_TagsEdictChannel pins e1175 on the whole land
+// sequence: the rebase, the squash-merge, the staged-changes probe, the commit
+// and the worktree removal all issue input tagged with the edict's channel.
+func TestMergeEdictWorktree_TagsEdictChannel(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".agents", "worktrees", "e531"), 0o755))
+
+	mock := &worktreeTestRunner{outputs: mergeTestRunnerOutputs()}
+	r := mergeStepTestRunner(mock)
+
+	require.NoError(t, r.mergeEdictWorktree(context.Background(), mergeExec(root, 531),
+		storage.EdictKey{ID: 531, Username: "u", Project: "p"}))
+
+	mock.assertAllChannel(t, "e531")
+}
+
+// TestMergeEdictWorktree_RetryTagsEdictChannel pins e1175 on the torn-loose-object
+// retry path: the abort that clears rebase state and the second rebase are the
+// same ritual's commands and must stay tagged, or the retry alone would leak
+// onto the active tab.
+func TestMergeEdictWorktree_RetryTagsEdictChannel(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".agents", "worktrees", "e531"), 0o755))
+
+	flaky := &flakyMergeRunner{
+		worktreeTestRunner: worktreeTestRunner{outputs: mergeTestRunnerOutputs()},
+		failOn:             "rebase",
+		fails:              1,
+		output:             "fatal: loose object 585ccf60 is corrupt",
+	}
+	r := mergeStepTestRunner(flaky)
+
+	require.NoError(t, r.mergeEdictWorktree(context.Background(), mergeExec(root, 531),
+		storage.EdictKey{ID: 531, Username: "u", Project: "p"}))
+
+	require.GreaterOrEqual(t, len(flaky.inputs), 2, "the retry must have issued abort + rebase")
+	flaky.assertAllChannel(t, "e531")
 }
 
 // mergeStepTestRunner wires a RitualRunner the way the Court does for the

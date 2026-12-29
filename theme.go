@@ -1,9 +1,18 @@
 package main
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"sync/atomic"
+
+	"github.com/charmbracelet/lipgloss"
+)
 
 // globalTheme is the application-wide theme instance
 var globalTheme *Theme
+
+// themeGeneration is bumped whenever a new theme is installed. Render caches
+// key on it, so a theme change is a cache miss for every message rather than
+// a stale render in the old colours.
+var themeGeneration atomic.Uint64
 
 // Theme defines the colors and styles for the UI.
 type Theme struct {
@@ -119,6 +128,7 @@ func NewTheme() *Theme {
 
 	// Set the global theme
 	globalTheme = theme
+	themeGeneration.Add(1)
 
 	return theme
 }

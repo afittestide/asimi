@@ -5,6 +5,12 @@
 project_name := `user=$(id -un | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'); url=$(git config --get remote.origin.url 2>/dev/null | sed -E 's/\.git$//; s/\/+$//'); [ -n "$url" ] || url=$PWD; repo=$(basename "$url" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'); printf '%s/%s' "$user" "$repo"`
 now := `date +%Y%m%d_%H-%M-%S`
 
+# The containers_image_openpgp build tag, stated once for every go invocation
+# in this Justfile. An inherited GOFLAGS (the host's -p=2 throttle in .envrc)
+# must survive the export, so the tag is appended rather than replacing it.
+go_build_tags := "-tags=containers_image_openpgp"
+export GOFLAGS := if env("GOFLAGS", "") == "" { go_build_tags } else { env("GOFLAGS") + " " + go_build_tags }
+
 # List all available recipes
 default:
     @just --list
@@ -16,14 +22,14 @@ install:
 
 # Build the binary
 build:
-    go build -tags containers_image_openpgp -o asimi .
+    go build -o asimi .
 
 
 # Recipe: build the latest asimi for linux, then hand it to Harbor
 hello-harbor *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    CGO_ENABLED=0 GOOS=linux go build -tags containers_image_openpgp -o asimi_linux .
+    CGO_ENABLED=0 GOOS=linux go build -o asimi_linux .
     ROOT="$(pwd)"
     BIN="${ROOT}/asimi_linux"
     echo "==> linux binary: ${BIN}"
@@ -112,7 +118,7 @@ get-runs:
 run:
     pkill -9 asimi || true
     rm -f asimi.log asimi-daemon.log
-    go build -tags containers_image_openpgp .
+    go build .
     ./asimi --debug
 
 # Run the test suite, tee-ing output to `./heaven/tests/test-<datetime>.out`
@@ -122,7 +128,7 @@ test:
     export outfile="heaven/tests/test-{{now}}.out"
     mkdir -p $(dirname $outfile) 
     echo ">>> storing test output to $outfile"
-    go test -v -tags containers_image_openpgp -timeout 5m ./... 2>&1 | tee $outfile
+    go test -v -timeout 5m ./... 2>&1 | tee $outfile
     [ -n "${CI:-}" ] && just test-race
     # The shell runners' shared state is driven from several goroutines, and
     # test-race's ./court/ default never reaches that package. Run its scoped
@@ -146,7 +152,7 @@ test-diagnose:
     # -p 1 serializes packages; -count=1 defeats the test cache so every test
     # actually runs. A serial run isolates inter-test HOME/SQLite contention.
     set +e
-    go test -tags containers_image_openpgp -count=1 -p 1 -timeout 5m ./... > "$dir/go-test.out" 2>&1
+    go test -count=1 -p 1 -timeout 5m ./... > "$dir/go-test.out" 2>&1
     rc=$?
     set -e
     if [ $rc -ne 0 ]; then
@@ -174,7 +180,7 @@ test-diagnose:
 test-race *packages="./court/":
     #!/usr/bin/env bash
     set -o pipefail
-    go test -race -parallel 1 -tags containers_image_openpgp -timeout 10m {{packages}} | tee "heaven/tests/test-race-{{now}}.out"
+    go test -race -parallel 1 -timeout 10m {{packages}} | tee "heaven/tests/test-race-{{now}}.out"
 
 # Race-check the shell runners. Shared output throttles and shared worker
 # state are driven from several goroutines here, and test-race's ./court/
@@ -184,18 +190,18 @@ test-race *packages="./court/":
 test-race-runners:
     #!/usr/bin/env bash
     set -o pipefail
-    go test -race -parallel 1 -tags containers_image_openpgp -timeout 10m \
+    go test -race -parallel 1 -timeout 10m \
         -run 'TestProgress|TestHostRunner' ./internal/runners/ \
         | tee "heaven/tests/test-race-runners-{{now}}.out"
 
 # Run performance benchmarks and guardrail tests
 test-performance:
-    go test -tags containers_image_openpgp -run TestSchedulerConcurrencyGuardrail -timeout 30s ./internal/runners/
-    go test -tags containers_image_openpgp -bench BenchmarkScheduler -benchmem -run '^$' -timeout 5m ./internal/runners/
+    go test -run TestSchedulerConcurrencyGuardrail -timeout 30s ./internal/runners/
+    go test -bench BenchmarkScheduler -benchmem -run '^$' -timeout 5m ./internal/runners/
 
 # Run tests with coverage
 test-coverage:
-    go test -tags containers_image_openpgp -v -coverprofile=coverage.out ./...
+    go test -v -coverprofile=coverage.out ./...
     go tool cover -html=coverage.out -o coverage.html
 
 # Run intent/gherkin BDD scenarios
@@ -212,7 +218,7 @@ serve-book name:
 # Uses whatever model/provider the caller has configured (config, ASIMI_MODEL,
 # ASIMI_PROVIDER) — the test does not force a model.
 test-atif:
-    CI=1 go test -tags containers_image_openpgp -run TestActivation_ATIF_E2E -timeout 20m -v .
+    CI=1 go test -run TestActivation_ATIF_E2E -timeout 20m -v .
 
 # Run linting
 lint:
@@ -331,6 +337,43 @@ prune-branches:
     done
     git worktree prune
 
+# Reclaim everything the court can regenerate and nothing it cannot: the
+# regenerable build output (via `clean`, plus `asimi_linux` and `dist/`), the
+# dead worktrees and asimi/* branches (via `prune-branches`), and the shared
+# project Go build cache at .gocache. Host-only: it mutates the repository tree
+# and worktrees. Never touches heaven/, intent/, agent transcripts, or tracked
+# files, and never runs `git clean` or a force flag.
+prune:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "${container:-}" ]; then
+        echo "ERROR: prune must run on the host, not in the sandbox." >&2
+        echo "       It mutates the repository tree and worktrees and clears the shared host Go cache." >&2
+        exit 1
+    fi
+    # The shared cache lives at the MAIN project root (.git lives there), even
+    # when prune is run from an edict worktree.
+    root="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+    cache="${root}/.gocache"
+    report() {
+        for p in "$@"; do
+            [ -e "$p" ] && echo "    $(du -sh "$p" 2>/dev/null | awk '{print $1}')  ${p}"
+        done
+        return 0
+    }
+    echo "==> reclaiming build output (clean's files, asimi_linux, dist/)"
+    report asimi coverage.out coverage.html asimi.log test_tmp profiles asimi_linux dist
+    just clean
+    rm -f asimi_linux
+    rm -rf dist
+    echo "==> reclaiming dead worktrees and asimi/* branches"
+    just prune-branches
+    echo "==> clearing the project Go build cache ${cache} (all-or-nothing; the next build is cold)"
+    report "${cache}"
+    mkdir -p "${cache}"
+    GOCACHE="${cache}" go clean -cache
+    echo "==> prune complete"
+
 # Install development tools
 bootstrap:
     #!/usr/bin/env bash
@@ -427,7 +470,7 @@ get-vuln:
     report_dir="heaven/vulns"
     mkdir -p "$report_dir"
     report="$report_dir/${tool}-{{now}}.out"
-    go build -tags containers_image_openpgp -o /tmp/asimi-vuln .
+    go build -o /tmp/asimi-vuln .
     out=$("$tool" -mode=binary /tmp/asimi-vuln 2>&1)
     status=$?
     rm -f /tmp/asimi-vuln
@@ -495,7 +538,94 @@ build-sandbox: init-podman
 # Clean up the sandbox container
 clean-sandbox: host-only
     podman rmi localhost/asimi/sandbox/{{project_name}}:latest
-    # TODO: add removel of the shared go's cache
+
+# INTERIM clearing tool — NOT the remedy for the zombie leak. The structural
+# fix is letter 0008's reaping PID 1
+# (intent/letters/0008-sandbox-pid1-does-not-reap-zombies.md); this recipe only
+# clears containers that are already wedged.
+#
+# Distinct from clean-sandbox (which removes only the IMAGE, leaving every
+# container behind) and from the startup janitor (which reaps only containers
+# whose owner PID is provably dead). This stops and removes EVERY sandbox
+# container of this project, including ones a live daemon still holds — that is
+# the point: a container wedged while its owner still holds it (unreaped MCP
+# children reparented to PID 1) is unreachable by either.
+#
+# Selection mirrors internal/runners and is fail-safe against other projects,
+# which share the host daemon:
+#   - the label is authoritative: a container labeled asimi.project=<slug> is
+#     selected, and one labeled with any other value is never selected;
+#   - the name fallback applies ONLY to containers with no asimi.project label,
+#     and only when the whole name is asimi-shell-<slug>-<numeric id> or
+#     asimi-shell-<slug>-e<digits> (internal/runners/podman.go:79).
+# The anchored identifier form is what keeps sibling slugs apart: '-' separates
+# and may also appear inside a slug, so the prefix asimi-shell-daonb-asimi-
+# would also prefix-match project daonb/asimi-cli's container
+# asimi-shell-daonb-asimi-cli-e1.
+#
+# Stop and remove every sandbox container for this project.
+stop-sandbox: host-only
+    #!/usr/bin/env bash
+    set -euo pipefail
+    proj="{{project_name}}"
+    slug="${proj//\//-}"
+    label="asimi.project=${slug}"
+    prefix="asimi-shell-${slug}-"
+    # Whole-name anchor over the identifier forms the runner mints: a numeric
+    # connection id or e<digits> for a per-edict container. A foreign project
+    # whose slug merely extends ours is rejected here.
+    name_re="^${prefix}([0-9]+|e[0-9]+)$"
+
+    # Two listings, each in its OWN command substitution: with two commands in
+    # one $(), `set -e` does not see the first failure and a dead podman would
+    # be misreported as "no containers".
+    #
+    # -a/--all: a stopped container still holds its writable layer and anonymous
+    # volumes (mirrors ListSandboxes' WithAll(true)), so listing only running
+    # containers would miss half the reason this recipe exists.
+    by_label="$(podman ps -a --filter "label=${label}" --format '{{ "{{" }}.ID{{ "}}" }}')"
+    # The name fallback is constrained to containers with NO asimi.project
+    # label, so a labeled foreign container can never enter through this path.
+    by_name="$(podman ps -a --filter "label!=asimi.project" --format '{{ "{{" }}.ID{{ "}}" }} {{ "{{" }}.Names{{ "}}" }}' | awk -v re="${name_re}" '$2 ~ re { print $1 }')"
+
+    # Assembled from those two results only: no podman call here, so no
+    # unchecked failure can hide inside this substitution.
+    ids="$(printf '%s\n%s\n' "${by_label}" "${by_name}" | sed '/^$/d' | sort -u)"
+
+    if [ -z "${ids}" ]; then
+        echo "No sandbox containers for ${slug}."
+        exit 0
+    fi
+
+    echo "This stops and removes this project's sandbox containers (${slug}),"
+    echo "including ones a live daemon still holds. clean-sandbox is the"
+    echo "image-only sibling: it leaves containers behind."
+    echo "Removing sandbox containers for ${slug}:"
+    printf '%s\n' "${ids}" | sed 's/^/  /'
+
+    failed=0
+    while IFS= read -r id; do
+        [ -n "${id}" ] || continue
+        # Stop first, then remove with anonymous volumes. --force applies to the
+        # removal of an id already resolved, never to the selection.
+        #
+        # A failed stop must not abandon the sweep: a single wedged container
+        # refusing stop is the exact state being cleared, so the failure is
+        # recorded, the removal is still attempted, and the loop continues.
+        if ! podman stop "${id}" >/dev/null 2>&1; then
+            echo "ERROR: failed to stop container ${id}" >&2
+            failed=1
+        fi
+        if ! podman rm --force --volumes "${id}" >/dev/null; then
+            echo "ERROR: failed to remove container ${id}" >&2
+            failed=1
+        fi
+    done <<<"${ids}"
+
+    if [ "${failed}" -ne 0 ]; then
+        exit 1
+    fi
+    echo "Done. Rebuild the image with: just build-sandbox"
 
 # Measure run_shell_command tool performance
 measure:
@@ -503,4 +633,4 @@ measure:
     @echo ""
     @echo "Sending performance test prompt to asimi..."
     @echo ""
-    go run -tags containers_image_openpgp . -p 'Performance test: measure the run_shell_command tool overhead by executiing exactly 12 run_shell_command commands in a SINGLE function_calls block (all at once, not sequentially): 1. First command: date +%s%N, 2-11. Ten commands: : (colon command, does nothing), 12. Last command: date +%s%N. After receiving both the timestamps, calculates the per call overhead'
+    go run . -p 'Performance test: measure the run_shell_command tool overhead by executiing exactly 12 run_shell_command commands in a SINGLE function_calls block (all at once, not sequentially): 1. First command: date +%s%N, 2-11. Ten commands: : (colon command, does nothing), 12. Last command: date +%s%N. After receiving both the timestamps, calculates the per call overhead'

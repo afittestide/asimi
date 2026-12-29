@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -61,7 +62,46 @@ type ChatMessage struct {
 	// be re-laid-out from its cells at the live component width on every render
 	// (and therefore on resize). Content then caches the latest rendering.
 	Table *tableMessage
+
+	// buf is the growable buffer behind a streaming message's Content.
+	// Pointer-held, nil means "no streaming buffer": ChatMessage is copied by
+	// value everywhere (range loops, append, composites), and a copied
+	// strings.Builder panics, so the buffer must never be embedded by value.
+	// The zero-value ChatMessage stays usable without a constructor. Content
+	// stays the readable string; writeContent keeps the two in step.
+	buf *strings.Builder
 }
+
+// writeContent is the one write path for ChatMessage.Content. With appendChunk
+// set the text is appended through the message's growable buffer, so a
+// streaming chunk does not reallocate the accumulated content; otherwise the
+// content is replaced and any buffer is dropped. Content is a full string after
+// every write — reads (and the render cache key) never touch the buffer, so
+// messageBodyKey can never see a stale body.
+func (m *ChatMessage) writeContent(text string, appendChunk bool) {
+	if !appendChunk {
+		m.buf = nil
+		m.Content = text
+		return
+	}
+	// Content is the source of truth at read time. If it was replaced behind
+	// the buffer's back (a direct Content assignment of a different length),
+	// rebuild the buffer from Content rather than appending onto stale bytes.
+	// Production has no raw Content writes left: every site goes through
+	// writeContent; this guard is defence for direct field assignment.
+	if m.buf == nil || m.buf.Len() != len(m.Content) {
+		m.buf = new(strings.Builder)
+		m.buf.WriteString(m.Content)
+	}
+	m.buf.WriteString(text)
+	m.Content = m.buf.String()
+}
+
+// appendContent appends a streamed chunk through the message's buffer.
+func (m *ChatMessage) appendContent(chunk string) { m.writeContent(chunk, true) }
+
+// setContent replaces the message's content and drops any streaming buffer.
+func (m *ChatMessage) setContent(s string) { m.writeContent(s, false) }
 
 // tableMessage is a markdown_table tool result kept in raw form: the envelope
 // is retained so the table can be rebuilt at the live width, and Fallback is
@@ -112,6 +152,19 @@ type ChatComponent struct {
 	// Debounced rendering: content mutations set contentDirty=true. The
 	// TUI's chatRenderTickMsg handler flushes dirty chats via UpdateContent.
 	contentDirty bool
+
+	// Per-message render cache: renderCache[i] is the rendered viewport string
+	// for Messages[i] together with the inputs it was produced from. A message
+	// is re-rendered only when its key changes, so a flush costs O(changed
+	// messages) renderer work instead of O(all messages). Keyed by value, not
+	// by identity, so a structural shift can never serve an entry for the
+	// wrong message.
+	renderCache []cachedRender
+
+	// messageRenders counts per-message renderer invocations of this
+	// component. Tests observe its delta to pin that a flush renders only the
+	// messages whose inputs changed.
+	messageRenders int
 
 	// Live streamed-output block for the one foreground `:!` command: the
 	// index into Messages holding its output, the command it belongs to, and
@@ -410,7 +463,7 @@ func (c *ChatComponent) AddAIChunk(chunk string) {
 	// Check if last message is an AI message we can append to
 	if len(c.Messages) > 0 && c.Messages[len(c.Messages)-1].Type == MessageTypeAI &&
 		c.Messages[len(c.Messages)-1].Owner == "" {
-		c.Messages[len(c.Messages)-1].Content += chunk
+		c.Messages[len(c.Messages)-1].appendContent(chunk)
 	} else {
 		// Start a new AI message
 		c.Messages = append(c.Messages, ChatMessage{
@@ -438,7 +491,7 @@ func (c *ChatComponent) AddAIChunkOwned(chunk, owner, minister string) {
 	if len(c.Messages) > 0 {
 		last := &c.Messages[len(c.Messages)-1]
 		if last.Type == MessageTypeAI && last.Owner == owner {
-			last.Content += chunk
+			last.appendContent(chunk)
 			if !c.ScrollLocked {
 				c.AutoScroll = true
 				c.UserScrolled = false
@@ -538,7 +591,7 @@ func (c *ChatComponent) AddThinkingChunk(chunk string) {
 	// Check if last message is a thinking message we can append to
 	if len(c.Messages) > 0 && c.Messages[len(c.Messages)-1].Type == MessageTypeThinking &&
 		c.Messages[len(c.Messages)-1].Owner == "" {
-		c.Messages[len(c.Messages)-1].Content += chunk
+		c.Messages[len(c.Messages)-1].appendContent(chunk)
 	} else {
 		// Start a new thinking message
 		c.Messages = append(c.Messages, ChatMessage{
@@ -568,7 +621,7 @@ func (c *ChatComponent) AddThinkingChunkOwned(chunk, owner, minister string) {
 	if len(c.Messages) > 0 {
 		last := &c.Messages[len(c.Messages)-1]
 		if last.Type == MessageTypeThinking && last.Owner == owner {
-			last.Content += chunk
+			last.appendContent(chunk)
 			if !c.ScrollLocked {
 				c.AutoScroll = true
 				c.UserScrolled = false
@@ -701,14 +754,18 @@ func (c *ChatComponent) AddShellCommandInput(command string) {
 // AppendShellProgress appends a live output chunk for a running shell command
 // so the ruler sees progress instead of silent waiting. Output goes into its
 // own MessageTypeShellOutput block — never glued onto the `$ command` line —
-// and successive chunks of the same command share one block.
+// and successive chunks of the same command share one block. It keeps its
+// synchronous UpdateContent (edict 1189: the shell-progress path is cheaper
+// than the AI stream and the ruler expects progress immediately), but the
+// chunk now goes through the message's growable buffer, so a long stream no
+// longer reallocates its accumulated content per chunk.
 func (c *ChatComponent) AppendShellProgress(command, chunk string) {
 	if chunk == "" {
 		return
 	}
 	if c.hasShellStream && c.shellStreamIdx >= 0 && c.shellStreamIdx < len(c.Messages) {
 		if m := &c.Messages[c.shellStreamIdx]; m.Type == MessageTypeShellOutput && c.shellStreamCmd == command {
-			m.Content += chunk
+			m.appendContent(chunk)
 			c.UpdateContent()
 			return
 		}
@@ -929,7 +986,7 @@ func (c *ChatComponent) AppendToLastMessage(text string) {
 		c.AddMessage(text)
 		return
 	}
-	c.Messages[len(c.Messages)-1].Content += text
+	c.Messages[len(c.Messages)-1].appendContent(text)
 	c.UpdateContent()
 }
 
@@ -1011,8 +1068,7 @@ func (c *ChatComponent) FinalizeDeadLingAIMessages(live map[string]bool, asFailu
 func finalizeAIMessage(lastMsg *ChatMessage) bool {
 	isFailure := strings.HasPrefix(lastMsg.Content, failureToken)
 	if isFailure {
-		lastMsg.Content = strings.TrimPrefix(lastMsg.Content, failureToken)
-		lastMsg.Content = strings.TrimSpace(lastMsg.Content)
+		lastMsg.setContent(strings.TrimSpace(strings.TrimPrefix(lastMsg.Content, failureToken)))
 		lastMsg.Type = MessageTypeAIFailure
 	} else {
 		lastMsg.Type = MessageTypeAISuccess
@@ -1049,74 +1105,245 @@ func (c *ChatComponent) OwnerMinisterFor(lingID string) string {
 
 // UpdateContent updates the viewport content based on the messages.
 // Clears contentDirty — this is the work the flag tracks.
+//
+// Each message's rendered view is cached under the inputs it was produced from
+// (its own fields, the live width, the theme, the ling ordinal, the neighbour's
+// indent) and reused until one of them changes. The per-message render —
+// sanitize, glamour, wordwrap, lipgloss, table layout, indent — therefore runs
+// only for messages whose inputs changed. The transcript join itself is a
+// plain strings.Join: it measures no line widths and pads no line, so a flush
+// costs O(total bytes) with no per-line work.
 func (c *ChatComponent) UpdateContent() {
 	c.contentDirty = false
-	var messageViews []string
+	// Ordinal assignment must not depend on cache state: hand out every
+	// attributed ling's ordinal on a pass that always runs, in message order,
+	// before any key is formed. A cache hit then never suppresses an
+	// assignment and a later ling can never take a lower number.
+	c.ensureLingOrdinals()
+	themeGen := themeGeneration.Load()
+
+	cache := make([]cachedRender, len(c.Messages))
+	messageViews := make([]string, 0, len(c.Messages))
 	for msgIdx, msg := range c.Messages {
-		var rendered string
-		message := msg.Content
+		// The indent pass decides isLastAtIndent from the NEXT message's
+		// Indent, so the neighbour's indent is part of this message's view
+		// key: a block ending or a new sibling shifts the previous message's
+		// final-line prefix without changing its body.
+		isLastAtIndent := msg.Indent > 0 &&
+			(msgIdx == len(c.Messages)-1 || c.Messages[msgIdx+1].Indent < msg.Indent)
+		bodyKey := c.messageBodyKey(msg, themeGen)
+		viewKey := bodyKey
+		viewKey.indent = msg.Indent
+		viewKey.isLastAtIndent = isLastAtIndent
 
-		if msg.Table != nil {
-			// Re-lay-out the table from its raw cells at the live width so it
-			// reflows on resize, and refresh the cached rendering. The raw
-			// Title/Columns/Rows/Fallback strings are cleaned first, at the
-			// same content boundary as every other message — they are
-			// tool-controlled (tian_ledger's detail column carries ritual step
-			// output) and never pass through renderSystemMessage.
-			rendered = c.renderTableMessage(sanitizeTableMessage(msg.Table), msg.Owner)
-			c.Messages[msgIdx].Content = rendered
-		} else {
-			// The content boundary: whatever produced this message — shell
-			// output, a tool result, a streamed chunk — is cleaned here, once,
-			// before any renderer or wordwrap sees it. The collapse runs over
-			// the WHOLE accumulated content (never per chunk) and is idempotent,
-			// and the stored Content is left raw so a CR that ends chunk N can
-			// still settle against the redraw that opens chunk N+1.
-			message = sanitizeMessageContent(message)
-			rendered = c.renderSystemMessage(message, msg.Type, msg.Owner)
+		var entry cachedRender
+		if msgIdx < len(c.renderCache) {
+			entry = c.renderCache[msgIdx]
 		}
 
-		// Apply indentation if needed
-		if msg.Indent > 0 {
-			// Check if this is the last message at this indent level
-			isLastAtIndent := msgIdx == len(c.Messages)-1 || c.Messages[msgIdx+1].Indent < msg.Indent
-
-			indent := strings.Repeat(treeMidPrefix, msg.Indent)
-			lines := strings.Split(rendered, "\n")
-
-			// Filter out empty lines to reduce blank line clutter
-			var nonEmptyLines []string
-			for _, line := range lines {
-				if strings.TrimSpace(line) != "" {
-					nonEmptyLines = append(nonEmptyLines, line)
+		var body, rendered string
+		switch {
+		case entry.viewKey == viewKey:
+			// Nothing this message's view depends on changed: reuse it.
+			body, rendered = entry.body, entry.rendered
+		default:
+			if entry.bodyKey == bodyKey {
+				// Only the indent inputs changed; skip the expensive render.
+				body = entry.body
+			} else {
+				body = c.renderMessageBody(msg)
+				// Table messages keep the raw envelope as the source of truth;
+				// Content caches the latest rendering. The body key for a table
+				// ignores Content, so this write-back cannot defeat the cache.
+				if msg.Table != nil {
+					c.Messages[msgIdx].setContent(body)
 				}
 			}
-			lines = nonEmptyLines
-
-			for lineIdx, line := range lines {
-				if line != "" {
-					// Use final prefix for the last line if this is the last message at this indent
-					if isLastAtIndent && lineIdx == len(lines)-1 {
-						// Replace the last treeMidPrefix with treeFinalPrefix
-						finalIndent := strings.Repeat(treeMidPrefix, msg.Indent-1) + treeFinalPrefix
-						lines[lineIdx] = finalIndent + line
-					} else {
-						lines[lineIdx] = indent + line
-					}
-				}
-			}
-			rendered = strings.Join(lines, "\n")
+			rendered = applyIndent(body, msg.Indent, isLastAtIndent)
 		}
-
+		cache[msgIdx] = cachedRender{
+			bodyKey:  bodyKey,
+			body:     body,
+			viewKey:  viewKey,
+			rendered: rendered,
+		}
 		messageViews = append(messageViews, rendered)
 	}
-	content := lipgloss.JoinVertical(lipgloss.Left, messageViews...)
+	c.renderCache = cache
+
+	// Branch (a): drop the padding. The messages are joined with a bare
+	// newline join — no per-line width measurement and no trailing padding —
+	// so each line keeps its own width. The viewport pads the visible frame to
+	// its width on render, so what the ruler sees is unchanged.
+	content := strings.Join(messageViews, "\n")
 	c.Viewport.SetContent(content)
 
 	// Only auto-scroll if user hasn't manually scrolled
 	if c.AutoScroll && !c.UserScrolled {
 		c.Viewport.GotoBottom()
 	}
+}
+
+// cachedRender is one message's rendered viewport string and the inputs that
+// produced it. The expensive body render (sanitize, glamour, wordwrap,
+// lipgloss, table layout) and the cheap indent pass are cached separately, so
+// a neighbour-indent change re-runs only the indent pass. Both are keyed by
+// value (not by index identity), so a structural shift of Messages can never
+// serve an entry for the wrong message.
+type cachedRender struct {
+	bodyKey  renderKey // inputs of the body render
+	body     string    // body render, before indentation
+	viewKey  renderKey // bodyKey plus the indent inputs (Indent, isLastAtIndent)
+	rendered string    // final viewport string for this message
+}
+
+// renderKey is the complete set of inputs a render depends on. Two keys are
+// equal only when the render is guaranteed byte-identical.
+type renderKey struct {
+	content        string // raw Content; unused (empty) for table messages
+	msgType        MessageType
+	owner          string
+	ownerLabel     string // the "[Ln]" ordinal baked in by lingPrefix
+	indent         int
+	isLastAtIndent bool
+	width          int
+	themeGen       uint64
+	markdown       bool
+	tableSig       string // raw table envelope; empty for non-table messages
+}
+
+// messageBodyKey forms the cache key for msg's body render at the live width
+// under the current theme. It covers every render input except the indent
+// pass: the message's own fields and table envelope, the component width, the
+// theme generation, and the assigned ling ordinal.
+func (c *ChatComponent) messageBodyKey(msg ChatMessage, themeGen uint64) renderKey {
+	key := renderKey{
+		msgType:  msg.Type,
+		owner:    msg.Owner,
+		width:    c.Width,
+		themeGen: themeGen,
+		markdown: c.markdownEnabled && c.markdownRenderer != nil,
+	}
+	if msg.Owner != "" && messageConsumesOwner(msg) {
+		key.ownerLabel = c.LingLabel(msg.Owner)
+	}
+	if msg.Table != nil {
+		key.tableSig = tableSignature(msg.Table)
+	} else {
+		key.content = msg.Content
+	}
+	return key
+}
+
+// messageConsumesOwner reports whether a message's renderer reads its Owner
+// (through lingPrefix). Owner writes on other message types must not consume
+// an ordinal, exactly as before the cache.
+func messageConsumesOwner(msg ChatMessage) bool {
+	if msg.Table != nil {
+		return true
+	}
+	switch msg.Type {
+	case MessageTypeShell, MessageTypeShellOutput, MessageTypeUser, MessageTypeGreeting:
+		return false
+	}
+	return true
+}
+
+// tableSignature collapses a raw table envelope into a comparable string so
+// the cache key covers every cell the table layout reads.
+func tableSignature(tm *tableMessage) string {
+	var b strings.Builder
+	writePart := func(s string) {
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
+	}
+	writePart(tm.Fallback)
+	writePart(tm.Env.Format)
+	writePart(tm.Env.Title)
+	writePart(tm.Env.Content)
+	b.WriteString(strconv.Itoa(len(tm.Env.Columns)))
+	for _, col := range tm.Env.Columns {
+		writePart(col)
+	}
+	b.WriteString(strconv.Itoa(len(tm.Env.Rows)))
+	for _, row := range tm.Env.Rows {
+		b.WriteString(strconv.Itoa(len(row)))
+		for _, cell := range row {
+			writePart(cell)
+		}
+	}
+	return b.String()
+}
+
+// ensureLingOrdinals assigns every attributed ling's ordinal on a pass that
+// runs for each message regardless of cache state, in message order — the
+// same order the renderers used to assign them lazily. That keeps numbering
+// cache-independent: a hit never suppresses an assignment.
+func (c *ChatComponent) ensureLingOrdinals() {
+	for i := range c.Messages {
+		msg := c.Messages[i]
+		if msg.Owner == "" || !messageConsumesOwner(msg) {
+			continue
+		}
+		c.LingLabel(msg.Owner)
+	}
+}
+
+// renderMessageBody runs the expensive per-message render: the table layout or
+// the type-specific renderer, over sanitized content. It is called only on a
+// cache miss.
+func (c *ChatComponent) renderMessageBody(msg ChatMessage) string {
+	c.messageRenders++
+	if msg.Table != nil {
+		// Re-lay-out the table from its raw cells at the live width so it
+		// reflows on resize. The raw Title/Columns/Rows/Fallback strings are
+		// cleaned first, at the same content boundary as every other message —
+		// they are tool-controlled (tian_ledger's detail column carries ritual
+		// step output) and never pass through renderSystemMessage.
+		return c.renderTableMessage(sanitizeTableMessage(msg.Table), msg.Owner)
+	}
+	// The content boundary: whatever produced this message — shell output, a
+	// tool result, a streamed chunk — is cleaned here, once, before any
+	// renderer or wordwrap sees it. The collapse runs over the WHOLE
+	// accumulated content (never per chunk) and is idempotent, and the stored
+	// Content is left raw so a CR that ends chunk N can still settle against
+	// the redraw that opens chunk N+1.
+	return c.renderSystemMessage(sanitizeMessageContent(msg.Content), msg.Type, msg.Owner)
+}
+
+// applyIndent applies the tree indentation pass to a rendered message.
+// isLastAtIndent gives the last line the block-end prefix (treeFinalPrefix)
+// instead of treeMidPrefix.
+func applyIndent(rendered string, indentLevel int, isLastAtIndent bool) string {
+	if indentLevel <= 0 {
+		return rendered
+	}
+	indent := strings.Repeat(treeMidPrefix, indentLevel)
+	lines := strings.Split(rendered, "\n")
+
+	// Filter out empty lines to reduce blank line clutter
+	nonEmptyLines := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.TrimSpace(line) != "" {
+			nonEmptyLines = append(nonEmptyLines, line)
+		}
+	}
+	lines = nonEmptyLines
+
+	for lineIdx, line := range lines {
+		if line == "" {
+			continue
+		}
+		if isLastAtIndent && lineIdx == len(lines)-1 {
+			// Replace the last treeMidPrefix with treeFinalPrefix
+			finalIndent := strings.Repeat(treeMidPrefix, indentLevel-1) + treeFinalPrefix
+			lines[lineIdx] = finalIndent + line
+		} else {
+			lines[lineIdx] = indent + line
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // renderSystemMessage routes a non-table message to its type-specific
@@ -1688,7 +1915,7 @@ func (c *ChatComponent) HandleToolCallExecuting(msg runners.ToolCallExecutingMsg
 	formatted := "⚙️ " + msg.Formatted
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
-		c.Messages[idx].Content = formatted
+		c.Messages[idx].setContent(formatted)
 		if msg.LingID != "" {
 			c.Messages[idx].Owner = msg.LingID
 			c.Messages[idx].OwnerMinister = msg.MinisterID
@@ -1712,7 +1939,7 @@ func (c *ChatComponent) HandleToolCallSuccess(msg runners.ToolCallSuccessMsg) {
 
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
-		c.Messages[idx].Content = formatted
+		c.Messages[idx].setContent(formatted)
 		c.Messages[idx].Table = table
 		if msg.LingID != "" {
 			c.Messages[idx].Owner = msg.LingID
@@ -1800,7 +2027,7 @@ func withReason(formatted, reason string) string {
 func (c *ChatComponent) setToolCallLine(callID, lingID, ministerID, formatted string) {
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(callID); exists && idx < len(c.Messages) {
-		c.Messages[idx].Content = formatted
+		c.Messages[idx].setContent(formatted)
 		if lingID != "" {
 			c.Messages[idx].Owner = lingID
 			c.Messages[idx].OwnerMinister = ministerID
@@ -1821,7 +2048,7 @@ func (c *ChatComponent) HandleToolCallAborted(msg runners.ToolCallAbortedMsg) {
 	formatted := "🚫 " + msg.Formatted
 	// Update the existing message if we have its index
 	if idx, exists := c.GetToolCallMessageIndex(msg.CallID); exists && idx < len(c.Messages) {
-		c.Messages[idx].Content = formatted
+		c.Messages[idx].setContent(formatted)
 		if msg.LingID != "" {
 			c.Messages[idx].Owner = msg.LingID
 			c.Messages[idx].OwnerMinister = msg.MinisterID
@@ -1867,7 +2094,7 @@ func (c *ChatComponent) UpdateLastToolCallEmoji(command string, newEmoji string)
 				spaceIdx := strings.Index(msg, " ")
 				if spaceIdx > 0 {
 					// Replace the emoji (everything before the first space)
-					c.Messages[i].Content = newEmoji + msg[spaceIdx:]
+					c.Messages[i].setContent(newEmoji + msg[spaceIdx:])
 					c.UpdateContent()
 					return true
 				}

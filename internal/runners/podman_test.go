@@ -536,6 +536,10 @@ type mockPodmanServer struct {
 	execStdout   []byte
 	onExecStart  func(execID string)
 	execExitCode int
+	// onCreate, when set, runs at the start of /containers/create before the
+	// container is recorded or the response is written, so a test can hold a
+	// creation in flight while another goroutine probes.
+	onCreate func()
 	// lastExecBody records the ExecCreate JSON so a test can assert the argv
 	// and env the runner asked for.
 	lastExecBody []byte
@@ -626,9 +630,15 @@ func newMockPodmanServer(inspectResp string, inspectCode int) *mockPodmanServer 
 		if parts[4] == "create" {
 			body, _ := io.ReadAll(r.Body)
 			m.mu.Lock()
+			onCreate := m.onCreate
 			m.createCount++
 			m.lastCreateBody = body
 			m.lastCreateSpec = string(body)
+			m.mu.Unlock()
+			if onCreate != nil {
+				onCreate()
+			}
+			m.mu.Lock()
 			if m.containerCreated || m.createConflictCount > 0 {
 				if m.createConflictCount > 0 {
 					m.createConflictCount--
@@ -815,7 +825,7 @@ func makeConnCtx(t *testing.T, host string) context.Context {
 // integrationImage is a minimal public image the runner only passes to podman.
 // It needs bash + coreutils, which this has — so integration tests need no
 // sandbox build or tagging.
-const integrationImage = "docker.io/library/golang:1.27.4-bookworm"
+const integrationImage = "docker.io/library/golang:1.27.5-bookworm"
 
 // sandboxProjectRoot returns a temp dir the podman VM can bind-mount. On
 // macOS the machine shares /Users, /private and /var/folders but NOT /tmp,
@@ -1286,6 +1296,128 @@ func TestInitializeConcurrentSafety(t *testing.T) {
 	runner.mu.Lock()
 	assert.True(t, runner.containerStarted, "containerStarted should be true after concurrent init")
 	runner.mu.Unlock()
+}
+
+// TestInitializeSecondCallerDoesNotRemoveContainerBeingCreated is the
+// regression for the 2026-12-22 failure: "failed to start container: unable to
+// determine if .../overlay-containers/<id>/userdata/shm is mounted: lstat ...
+// no such file or directory".
+//
+// Two goroutines both found no container and called CreateWithSpec. The loser
+// got 409 "container name is already in use", ran its stale-container cleanup,
+// and deleted the container the winner had just created — so the winner's
+// Start failed on a container that no longer existed. initialize() now
+// serializes the ensure path: the second caller waits instead of racing.
+func TestInitializeSecondCallerDoesNotRemoveContainerBeingCreated(t *testing.T) {
+	mock := newMockPodmanServer("", http.StatusNotFound)
+	defer mock.close()
+
+	host := mock.start(t)
+	connCtx := makeConnCtx(t, host)
+
+	projectRoot := t.TempDir()
+	makeSandboxFiles(t, projectRoot)
+	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{ProjectRoot: projectRoot, Slug: "test/race-create"}, "0", nil)
+	runner.conn = connCtx
+	runner.checkImage = func(context.Context) error { return nil }
+
+	createStarted := make(chan struct{})
+	releaseCreate := make(chan struct{})
+	var once sync.Once
+	mock.mu.Lock()
+	mock.onCreate = func() {
+		once.Do(func() {
+			close(createStarted)
+			<-releaseCreate
+		})
+	}
+	mock.mu.Unlock()
+
+	first := make(chan error, 1)
+	go func() { first <- runner.initialize(context.Background()) }()
+
+	select {
+	case <-createStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first initialize never reached CreateWithSpec")
+	}
+
+	// The second caller runs while the first is mid-create. With the race it
+	// inspects nothing, resets containerStarted, creates a duplicate, and the
+	// duplicate's 409 cleanup removes the container the first caller just made.
+	second := make(chan error, 1)
+	go func() { second <- runner.initialize(context.Background()) }()
+	time.Sleep(300 * time.Millisecond)
+
+	close(releaseCreate)
+
+	require.NoError(t, <-first, "the creating caller must start its container")
+	require.NoError(t, <-second, "the waiting caller must adopt the created container")
+
+	mock.mu.Lock()
+	creates, removes := mock.createCount, mock.removeCount
+	mock.mu.Unlock()
+	assert.Equal(t, 1, creates, "only one container may be created")
+	assert.Equal(t, 0, removes, "no caller may remove a container another is creating")
+}
+
+// TestInitializeFastPathDoesNotWaitForEnsurePath is edict 1187's criterion 1:
+// the fast path must stay lock-free. One caller is held inside the ensure path
+// — mid CreateWithSpec, holding initMu — while a concurrent caller whose
+// container is already running and healthy must return from initialize()
+// without waiting for it. A lock moved onto the whole of initialize() would
+// make this test time out.
+func TestInitializeFastPathDoesNotWaitForEnsurePath(t *testing.T) {
+	mock := newMockPodmanServer("", http.StatusNotFound)
+	defer mock.close()
+
+	createStarted := make(chan struct{})
+	releaseCreate := make(chan struct{})
+	var once sync.Once
+	mock.mu.Lock()
+	mock.onCreate = func() {
+		once.Do(func() {
+			// From here the container is live for anyone on the fast path.
+			mock.mu.Lock()
+			mock.inspectResp = mockInspectJSON(true)
+			mock.inspectCode = http.StatusOK
+			mock.mu.Unlock()
+			close(createStarted)
+			<-releaseCreate
+		})
+	}
+	mock.mu.Unlock()
+
+	host := mock.start(t)
+	connCtx := makeConnCtx(t, host)
+
+	projectRoot := t.TempDir()
+	makeSandboxFiles(t, projectRoot)
+	runner := NewPodmanRunner(&Config{}, repo.RepoInfo{ProjectRoot: projectRoot, Slug: "test/fastpath-lockfree"}, "0", nil)
+	runner.conn = connCtx
+	runner.checkImage = func(context.Context) error { return nil }
+
+	ensureDone := make(chan error, 1)
+	go func() { ensureDone <- runner.initialize(context.Background()) }()
+
+	select {
+	case <-createStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ensure caller never reached CreateWithSpec")
+	}
+
+	healthyDone := make(chan error, 1)
+	go func() { healthyDone <- runner.initialize(context.Background()) }()
+
+	select {
+	case err := <-healthyDone:
+		require.NoError(t, err, "a healthy caller must return from initialize()")
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy caller blocked behind the ensure path: the fast path took initMu")
+	}
+
+	close(releaseCreate)
+	require.NoError(t, <-ensureDone, "the ensure caller must finish once released")
 }
 
 func TestPodmanImageExistsErrorPodmanMachineDown(t *testing.T) {

@@ -167,6 +167,10 @@ type TUIModel struct {
 
 	// Debounced render tick: prevents stacking multiple 50ms tick commands
 	renderTickPending bool
+	// lastFlushCost is the wall time the last chatRenderTickMsg flush took.
+	// maybeScheduleRenderTick paces the next tick off it so a flush never
+	// occupies most of the interval it is scheduled on (edict 1189).
+	lastFlushCost time.Duration
 
 	// Progressive session resume state. On sessionSelectedMsg the full chat
 	// rebuild is spread across resumeRebuildBatchMsg ticks (a few messages per
@@ -1764,9 +1768,20 @@ func (m *TUIModel) maybeScheduleRenderTick(chat *ChatComponent) tea.Cmd {
 		if m.config != nil && m.config.UI.TickInterval > 0 {
 			interval = m.config.UI.TickInterval
 		}
-		return tea.Tick(interval, func(time.Time) tea.Msg { return chatRenderTickMsg{} })
+		return tea.Tick(renderTickInterval(interval, m.lastFlushCost), func(time.Time) tea.Msg { return chatRenderTickMsg{} })
 	}
 	return nil
+}
+
+// renderTickInterval is the next render tick's delay: the configured floor,
+// paced by the measured flush cost so a tick never re-arms faster than a flush
+// can be served (edict 1189). With the old cadence a 117 ms median flush ran
+// back to back inside a 100 ms interval and saturated the UI loop.
+func renderTickInterval(floor, lastFlushCost time.Duration) time.Duration {
+	if want := lastFlushCost * 2; want > floor {
+		return want
+	}
+	return floor
 }
 
 func (m *TUIModel) startWaitingForResponse() tea.Cmd {
@@ -3105,7 +3120,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Debounce tick fired — flush every dirty chat. Chunks can land on a
 		// non-active tab, so flushing only Content().Chat misses them.
 		m.renderTickPending = false
+		flushStart := time.Now()
 		m.tabs.FlushDirtyChats()
+		m.lastFlushCost = time.Since(flushStart)
 
 	case court.MinisterInvokingMsg:
 		chat, ok := m.addressedChat(msg.ChannelID, "MinisterInvokingMsg", msg.MinisterID)

@@ -3,6 +3,7 @@ package court
 import (
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -371,8 +372,128 @@ func TestRaceRecipeKeepsRaceAndOpenPGP(t *testing.T) {
 	body := recipeBody(content, "test-race")
 	require.NotEmpty(t, body, "could not extract `test-race` recipe body from Justfile")
 	assert.Contains(t, body, "-race", "`test-race` must pass -race to go test")
-	assert.Contains(t, body, "-tags containers_image_openpgp",
-		"`test-race` must keep the containers_image_openpgp build tag")
+	assert.NotContains(t, body, "containers_image_openpgp",
+		"`test-race` must not repeat the tag — it comes from the top-level GOFLAGS export")
+	assert.Contains(t, content, `go_build_tags := "-tags=containers_image_openpgp"`,
+		"the top-level GOFLAGS export must carry the containers_image_openpgp tag so test-race inherits it")
+}
+
+// TestJustfileGOFLAGSSingleSource guards the single source for the build tag:
+// the Justfile states containers_image_openpgp once, as a top-level GOFLAGS
+// export, and no recipe repeats the flag. An inherited GOFLAGS (the host's
+// -p=2 throttle in .envrc) must survive the export, so the export appends the
+// tag to env("GOFLAGS") rather than replacing it.
+func TestJustfileGOFLAGSSingleSource(t *testing.T) {
+	content := readRootFile(t, "Justfile")
+
+	flagLines := 0
+	for _, line := range strings.Split(content, "\n") {
+		if strings.Contains(line, "-tags") && strings.Contains(line, "containers_image_openpgp") {
+			flagLines++
+		}
+	}
+	assert.Equal(t, 1, flagLines,
+		"the containers_image_openpgp flag must be stated exactly once in the Justfile (the top-level GOFLAGS export)")
+
+	assert.Contains(t, content, `go_build_tags := "-tags=containers_image_openpgp"`,
+		"the Justfile must name the tag once in go_build_tags")
+	var exportLine string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, "export GOFLAGS") {
+			exportLine = line
+			break
+		}
+	}
+	require.NotEmpty(t, exportLine, "the Justfile must export GOFLAGS at the top level")
+	assert.Contains(t, exportLine, `env("GOFLAGS"`,
+		"the GOFLAGS export must preserve an inherited GOFLAGS (the host -p=2 throttle holds)")
+	assert.Contains(t, exportLine, "go_build_tags",
+		"the GOFLAGS export must include the single-source build tag")
+}
+
+// TestJustfileGOFLAGSExportPreservesInherited is the behavioral half of
+// TestJustfileGOFLAGSSingleSource: the static guard only sees that
+// env("GOFLAGS") is mentioned, so an export that reads it and then discards
+// it passes. Evaluate the real Justfile: with no GOFLAGS the value is the
+// openpgp tag; with the host's -p=2 throttle (.envrc:6) inherited, both
+// survive the export.
+func TestJustfileGOFLAGSExportPreservesInherited(t *testing.T) {
+	if _, err := exec.LookPath("just"); err != nil {
+		t.Skip("just not available")
+	}
+	root, err := filepath.Abs("..")
+	require.NoError(t, err)
+
+	eval := func(env []string) string {
+		t.Helper()
+		cmd := exec.Command("just", "--justfile", filepath.Join(root, "Justfile"), "--evaluate", "GOFLAGS")
+		cmd.Dir = root
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "just --evaluate GOFLAGS: %s", out)
+		return strings.TrimSpace(string(out))
+	}
+
+	// Drop any inherited value so the test sets it explicitly.
+	var base []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GOFLAGS=") {
+			continue
+		}
+		base = append(base, kv)
+	}
+
+	assert.Equal(t, "-tags=containers_image_openpgp", eval(base),
+		"with no inherited GOFLAGS, the export must be exactly the single-source tag")
+
+	inherited := eval(append(base, "GOFLAGS=-p=2"))
+	assert.Contains(t, inherited, "-p=2",
+		"an inherited GOFLAGS (the host's -p=2 throttle) must survive the Justfile export")
+	assert.Contains(t, inherited, "-tags=containers_image_openpgp",
+		"the exported GOFLAGS must carry the openpgp tag alongside the inherited value")
+}
+
+// TestShippedArtifactsStayCgoFree guards the cgo/GOOS axis of edict 1191: the
+// shipped-artifact builds keep CGO_ENABLED=0 (and GOOS where they
+// cross-compile) explicitly, nothing pins CGO_ENABLED or GOOS globally (a
+// global CGO_ENABLED=0 kills the -race gate and the SQLite cgo tests; a global
+// GOOS breaks the host build), and the tag literals outside the Justfile
+// (goreleaser) are still present.
+func TestShippedArtifactsStayCgoFree(t *testing.T) {
+	justfile := readRootFile(t, "Justfile")
+
+	harbor := recipeBody(justfile, "hello-harbor")
+	require.NotEmpty(t, harbor, "could not extract `hello-harbor` recipe body from Justfile")
+	assert.Contains(t, harbor, "CGO_ENABLED=0 GOOS=linux go build",
+		"`hello-harbor` must keep building the shipped linux binary cgo-free with GOOS=linux")
+
+	for _, line := range strings.Split(justfile, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "export ") {
+			continue
+		}
+		assert.NotContains(t, trimmed, "CGO_ENABLED",
+			"the Justfile must not export CGO_ENABLED globally (it would kill -race and the SQLite cgo tests): %q", trimmed)
+		assert.NotContains(t, trimmed, "GOOS",
+			"the Justfile must not export GOOS globally (the host build must produce a host binary): %q", trimmed)
+	}
+
+	goreleaser := readRootFile(t, ".goreleaser.yml")
+	assert.Contains(t, goreleaser, "CGO_ENABLED=0",
+		".goreleaser.yml must keep its CGO_ENABLED=0 literal")
+	assert.Contains(t, goreleaser, "containers_image_openpgp",
+		".goreleaser.yml must keep its containers_image_openpgp tag literal")
+}
+
+// TestJustfileHasNoSharedCacheTODO guards the marker removal of edict 1191:
+// the `# TODO: add removel of the shared go's cache` inside `clean-sandbox` is
+// handled by `prune`; the marker must stay gone (the ruling is the edict,
+// which removed it out loud).
+func TestJustfileHasNoSharedCacheTODO(t *testing.T) {
+	body := recipeBody(readRootFile(t, "Justfile"), "clean-sandbox")
+	require.NotEmpty(t, body, "could not extract `clean-sandbox` recipe body from Justfile")
+	assert.NotContains(t, body, "TODO",
+		"the shared-cache TODO marker is handled by `prune`; clean-sandbox must not regain it")
 }
 
 // TestCIUploadsTestArtifactsAlways guards acceptance #5: the CI job uploads
@@ -421,7 +542,7 @@ func TestCIUploadsTestArtifactsAlways(t *testing.T) {
 // The warm-up must never be gated on a cache hit — an `if: cache hit` or
 // `continue-on-error` style condition reintroduces the cold-cache stall it
 // exists to prevent. (Since e1075's follow-up the suite no longer compiles the
-// binary inline, but the warm-up still pays for the standalone e2e build step.)</｜DSML｜ parameter><｜DSML｜ parameter name=
+// binary inline, but the warm-up still pays for the standalone e2e build step.)
 func TestCIBuildCacheWarmupUngated(t *testing.T) {
 	content := readRootFile(t, ".github/workflows/ci.yml")
 	lines := strings.Split(content, "\n")
@@ -459,6 +580,155 @@ func TestCIBuildCacheWarmupUngated(t *testing.T) {
 		"warm-up must be unconditional — never gate it on a cache hit (e1074)")
 	assert.NotContains(t, body, "continue-on-error",
 		"warm-up failures must fail the job, not be swallowed")
+}
+
+// TestPruneRecipe_Invariants guards `just prune`, the one reclaim recipe. Like
+// TestPruneBranches_SafetyInvariants it is a static check over the recipe
+// body: the recipe deletes worktrees, branches, build output and the shared Go
+// cache, so a later edit must not silently drop a guard. The recipe is
+// host-only (it mutates the repository tree), clears the project's .gocache
+// (never the user's), never runs `git clean` and never uses a force flag, and
+// never names a protected path (heaven/, intent/, agent transcripts).
+func TestPruneRecipe_Invariants(t *testing.T) {
+	content := readRootFile(t, "Justfile")
+	body := recipeBody(content, "prune:")
+	require.NotEmpty(t, body, "could not extract `prune:` recipe body from Justfile")
+
+	// Host-only refusal: a sandbox shell must not mutate the host tree.
+	assert.Contains(t, body, "container:-",
+		"`prune` must refuse to run inside the sandbox (checks the container env var)")
+	assert.Contains(t, body, "ERROR: prune must run on the host",
+		"`prune` must say why it refuses in the sandbox")
+	assert.Contains(t, body, "exit 1",
+		"`prune` must fail closed in the sandbox")
+
+	// Delegation: one copy of the file list (clean) and one of the worktree rule.
+	assert.Contains(t, body, "just clean", "`prune` must delegate to `clean` for the shared file list")
+	assert.Contains(t, body, "just prune-branches", "`prune` must delegate to `prune-branches` for the worktree sweep")
+	assert.Contains(t, body, "rm -f asimi_linux", "`prune` must remove asimi_linux")
+	assert.Contains(t, body, "rm -rf dist", "`prune` must remove dist/")
+
+	// The shared cache is the PROJECT's, never the default user cache.
+	assert.Contains(t, body, `cache="${root}/.gocache"`,
+		"`prune` must target the project GOCACHE (<root>/.gocache)")
+	assert.Contains(t, body, `GOCACHE="${cache}" go clean -cache`,
+		"`prune` must clear the project cache with GOCACHE set explicitly")
+	for _, line := range strings.Split(body, "\n") {
+		assert.NotEqual(t, "go clean -cache", strings.TrimSpace(line),
+			"`prune` must never run go clean -cache without the project GOCACHE set")
+	}
+
+	// Never git clean, never a force flag (Li 礼; the shim forbids them).
+	for _, forbidden := range []string{"git clean", "-D ", `-D "`, "--force", "--hard", "--no-verify", "--overwrite-ignore"} {
+		assert.NotContains(t, body, forbidden, "`prune` must not use %s", forbidden)
+	}
+
+	// The protected-path set is never named in a deletion.
+	for _, protected := range []string{"heaven", "intent", "agent/", ".agents"} {
+		assert.NotContains(t, body, protected, "`prune` must never touch protected path %q", protected)
+	}
+
+	// It reports what it reclaimed.
+	assert.Contains(t, body, "echo", "`prune` must report what it reclaimed")
+}
+
+// TestPruneRecipe_ReclaimsAndPreserves exercises `just prune` for real in a
+// throwaway repo: the regenerable output (clean's files, asimi_linux, dist/)
+// and the project .gocache go, while heaven/ (with its tracked file),
+// intent/, agent transcripts and every tracked file stay intact. A static
+// guard cannot prove the deletion set; this can.
+func TestPruneRecipe_ReclaimsAndPreserves(t *testing.T) {
+	if _, err := exec.LookPath("just"); err != nil {
+		t.Skip("just not available")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	root := t.TempDir()
+	runGit(t, root, "init", "-q", "-b", "main")
+	runGit(t, root, "config", "user.email", "test@example.com")
+	runGit(t, root, "config", "user.name", "Test")
+
+	justfile, err := os.ReadFile(filepath.Join(absRootDir(t), "Justfile"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "Justfile"), justfile, 0o644))
+
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+	}
+	// Protected: tracked evidence, docs, transcripts.
+	write("heaven/logs/release-analysis.md", "evidence\n")
+	write("intent/doc.md", "intent\n")
+	write("agent/asimi.txt", "transcript\n")
+	runGit(t, root, "add", "Justfile", "heaven", "intent", "agent")
+	runGit(t, root, "commit", "-q", "-m", "init")
+
+	// Reclaimable: build output, release output, shared cache.
+	write("asimi", "bin\n")
+	write("asimi_linux", "linux bin\n")
+	write("asimi.log", "log\n")
+	write("coverage.out", "cov\n")
+	write("dist/artifact.tar.gz", "dist\n")
+	write(".gocache/ab/entry", "cache\n")
+
+	// Drop the sandbox marker so the host path runs, even inside a sandbox.
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "container=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd := exec.Command("just", "prune")
+	cmd.Dir = root
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "just prune failed:\n%s", out)
+
+	for _, gone := range []string{"asimi", "asimi_linux", "asimi.log", "coverage.out", ".gocache/ab/entry"} {
+		assert.NoFileExists(t, filepath.Join(root, gone), "prune must reclaim %s", gone)
+	}
+	assert.NoDirExists(t, filepath.Join(root, "dist"), "prune must reclaim dist/")
+
+	for rel, want := range map[string]string{
+		"heaven/logs/release-analysis.md": "evidence\n",
+		"intent/doc.md":                   "intent\n",
+		"agent/asimi.txt":                 "transcript\n",
+	} {
+		got, err := os.ReadFile(filepath.Join(root, rel))
+		require.NoError(t, err, "prune must never delete %s", rel)
+		assert.Equal(t, want, string(got), "%s must be intact after prune", rel)
+	}
+
+	status := exec.Command("git", "status", "--porcelain")
+	status.Dir = root
+	statusOut, err := status.CombinedOutput()
+	require.NoError(t, err)
+	for _, line := range strings.Split(strings.TrimSpace(string(statusOut)), "\n") {
+		assert.False(t, strings.HasPrefix(line, " D") || strings.HasPrefix(line, "D "),
+			"a tracked file was deleted by prune: %q", line)
+	}
+
+	// The recipe must refuse inside the sandbox and say why.
+	refuse := exec.Command("just", "prune")
+	refuse.Dir = root
+	refuse.Env = append(append([]string{}, env...), "container=1")
+	refuseOut, err := refuse.CombinedOutput()
+	require.Error(t, err, "prune must fail closed in the sandbox")
+	assert.Contains(t, string(refuseOut), "must run on the host",
+		"prune must say why it refuses in the sandbox")
+}
+
+// absRootDir returns the repository root (tests run with CWD = court/).
+func absRootDir(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs("..")
+	require.NoError(t, err)
+	return root
 }
 
 // dependabotConfig mirrors the subset of .github/dependabot.yml the invariant

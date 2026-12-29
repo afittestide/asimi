@@ -45,6 +45,7 @@ type PodmanRunner struct {
 	msgChan          chan<- Msg
 	fallback         Runner
 	mu               sync.Mutex
+	initMu           sync.Mutex // serializes initialize(): one goroutine ensures the container at a time
 	conn             context.Context
 	establishConn    func(ctx context.Context) (context.Context, error)
 	checkImage       func(ctx context.Context) error
@@ -326,137 +327,171 @@ func (r *PodmanRunner) initialize(ctx context.Context) error {
 		slog.Debug("podman connection re-established")
 	}
 
-	existingRunning := false
-	containerWasAlreadyStarted := false
+	// Fast path: the container this runner already started is still running
+	// and healthy. Every shell command passes here, so it must not take
+	// initMu — serializing it would queue concurrent tool calls behind one
+	// another.
+	if r.fastHealthy(ctx, conn) {
+		return nil
+	}
 
+	// Ensure path: exactly one goroutine reconciles containerStarted with
+	// podman at a time. Two callers that both saw "not started" would each
+	// create a container under the same name; the loser's "remove stale
+	// container" then deleted the winner's container mid-create and the
+	// winner's Start failed with lstat .../overlay-containers/<id>: no such
+	// file or directory (daemon log, 2026-12-22 08:14:54).
+	r.initMu.Lock()
+	defer r.initMu.Unlock()
+	return r.ensureStarted(ctx, conn)
+}
+
+// fastHealthy reports whether the container this runner already started is
+// still running and passes the healthcheck. It never mutates containerStarted:
+// a false result sends the caller to ensureStarted, which serializes recovery.
+func (r *PodmanRunner) fastHealthy(ctx context.Context, conn context.Context) bool {
 	r.mu.Lock()
-	if !r.containerStarted {
-		// Claim the work atomically: no other goroutine will enter this path.
-		r.containerStarted = true
-		r.mu.Unlock()
+	started := r.containerStarted
+	r.mu.Unlock()
+	if !started {
+		return false
+	}
 
-		slog.Debug("ensuring container for this instance", "containerName", r.containerName)
+	inspectData, err := containers.Inspect(conn, r.containerName, nil)
+	if err != nil || !inspectData.State.Running {
+		return false
+	}
+	if err := r.healthcheck(ctx); err != nil {
+		return false
+	}
+	slog.Debug("container already started, skipping checks", "containerName", r.containerName)
+	slog.Info("existing container is healthy", "containerName", r.containerName)
+	slog.Debug("initialization complete")
+	return true
+}
 
-		inspectData, err := containers.Inspect(conn, r.containerName, nil)
-		// A container created under a different authority may not be adopted:
-		// its mounts were baked in at create time, so reusing it would enforce
-		// someone else's grant. Remove it and create a fresh one from THIS
-		// runner's mandate (edict 1036).
-		var recordedLabels map[string]string
-		if err == nil && inspectData.Config != nil {
-			recordedLabels = inspectData.Config.Labels
-		}
-		adoptable := err == nil && r.containerAuthorityMatches(recordedLabels)
-		if err == nil && !adoptable {
-			slog.Info("removing container created under a different authority",
-				"containerName", r.containerName,
-				"ownerLabel", recordedLabels[SandboxLabelOwnerPID],
-				"wantOwner", strconv.Itoa(r.ownerPIDForContainer()))
-			forceTrue := true
-			volumesTrue := true
-			if _, rmErr := containers.Remove(conn, r.containerName, &containers.RemoveOptions{Force: &forceTrue, Volumes: &volumesTrue}); rmErr != nil {
-				r.mu.Lock()
-				r.containerStarted = false
-				r.mu.Unlock()
-				return fmt.Errorf("failed to remove container created under a different authority: %w", rmErr)
+// ensureStarted runs under initMu: it claims the container, adopts or creates
+// one as the authority check allows, and recovers from a stopped, missing or
+// unhealthy container. A reset clears containerStarted and retries the loop
+// rather than recursing, so the claimed flag is never observed in a
+// half-created state by another goroutine.
+func (r *PodmanRunner) ensureStarted(ctx context.Context, conn context.Context) error {
+	for {
+		existingRunning := false
+		containerWasAlreadyStarted := false
+
+		r.mu.Lock()
+		if !r.containerStarted {
+			r.containerStarted = true
+			r.mu.Unlock()
+
+			slog.Debug("ensuring container for this instance", "containerName", r.containerName)
+
+			inspectData, err := containers.Inspect(conn, r.containerName, nil)
+			// A container created under a different authority may not be adopted:
+			// its mounts were baked in at create time, so reusing it would enforce
+			// someone else's grant. Remove it and create a fresh one from THIS
+			// runner's mandate (edict 1036).
+			var recordedLabels map[string]string
+			if err == nil && inspectData.Config != nil {
+				recordedLabels = inspectData.Config.Labels
 			}
-		}
-		if adoptable {
-			if inspectData.State.Running {
-				slog.Debug("container already running", "containerName", r.containerName)
-				existingRunning = true
-				r.sendContainerLaunched(fmt.Sprintf("%d", inspectData.State.Pid))
+			adoptable := err == nil && r.containerAuthorityMatches(recordedLabels)
+			if err == nil && !adoptable {
+				slog.Info("removing container created under a different authority",
+					"containerName", r.containerName,
+					"ownerLabel", recordedLabels[SandboxLabelOwnerPID],
+					"wantOwner", strconv.Itoa(r.ownerPIDForContainer()))
+				forceTrue := true
+				volumesTrue := true
+				if _, rmErr := containers.Remove(conn, r.containerName, &containers.RemoveOptions{Force: &forceTrue, Volumes: &volumesTrue}); rmErr != nil {
+					r.markNotStarted()
+					return fmt.Errorf("failed to remove container created under a different authority: %w", rmErr)
+				}
+			}
+			if adoptable {
+				if inspectData.State.Running {
+					slog.Debug("container already running", "containerName", r.containerName)
+					existingRunning = true
+					r.sendContainerLaunched(fmt.Sprintf("%d", inspectData.State.Pid))
+				} else {
+					slog.Debug("starting existing container", "containerName", r.containerName)
+					if err := containers.Start(conn, r.containerName, nil); err != nil {
+						r.markNotStarted()
+						return fmt.Errorf("failed to start existing container: %w", err)
+					}
+					slog.Debug("existing container started", "containerName", r.containerName)
+					startedInspect, err := containers.Inspect(conn, r.containerName, nil)
+					if err != nil {
+						r.markNotStarted()
+						return fmt.Errorf("failed to inspect started container: %w", err)
+					}
+					r.sendContainerLaunched(fmt.Sprintf("%d", startedInspect.State.Pid))
+				}
 			} else {
-				slog.Debug("starting existing container", "containerName", r.containerName)
-				if err := containers.Start(conn, r.containerName, nil); err != nil {
-					r.mu.Lock()
-					r.containerStarted = false
-					r.mu.Unlock()
-					return fmt.Errorf("failed to start existing container: %w", err)
-				}
-				slog.Debug("existing container started", "containerName", r.containerName)
-				startedInspect, err := containers.Inspect(conn, r.containerName, nil)
+				slog.Debug("container doesn't exist, creating new one", "containerName", r.containerName)
+				containerID, err := r.createContainer(ctx)
 				if err != nil {
-					r.mu.Lock()
-					r.containerStarted = false
-					r.mu.Unlock()
-					return fmt.Errorf("failed to inspect started container: %w", err)
+					r.markNotStarted()
+					return err
 				}
-				r.sendContainerLaunched(fmt.Sprintf("%d", startedInspect.State.Pid))
+				r.sendContainerLaunched(containerID)
 			}
 		} else {
-			slog.Debug("container doesn't exist, creating new one", "containerName", r.containerName)
-			containerID, err := r.createContainer(ctx)
+			r.mu.Unlock()
+
+			inspectData, err := containers.Inspect(conn, r.containerName, nil)
 			if err != nil {
-				r.mu.Lock()
-				r.containerStarted = false
-				r.mu.Unlock()
-				return err
+				slog.Info("container inspect failed, resetting", "error", err)
+				r.markNotStarted()
+				continue
 			}
-			r.sendContainerLaunched(containerID)
-		}
-	} else {
-		r.mu.Unlock()
+			if !inspectData.State.Running {
+				slog.Info("container stopped externally, resetting for re-creation", "containerName", r.containerName)
+				r.markNotStarted()
+				continue
+			}
 
-		// Container may still be starting (another goroutine is creating it).
-		// Retry with backoff to avoid immediately resetting containerStarted.
-		inspectData, err := containers.Inspect(conn, r.containerName, nil)
-		if err != nil {
-			for retry := 0; retry < 5; retry++ {
-				time.Sleep(10 * time.Millisecond)
-				if inspectData, err = containers.Inspect(conn, r.containerName, nil); err == nil {
-					break
+			containerWasAlreadyStarted = true
+			slog.Debug("container already started, skipping checks", "containerName", r.containerName)
+		}
+
+		// Healthcheck: when reusing an already-running container.
+		if existingRunning || containerWasAlreadyStarted {
+			if err := r.healthcheck(ctx); err != nil {
+				slog.Info("container unhealthy, force-killing and recreating", "containerName", r.containerName, "error", err)
+
+				forceTrue := true
+				volumesTrue := true
+				if _, rmErr := containers.Remove(conn, r.containerName, &containers.RemoveOptions{Force: &forceTrue, Volumes: &volumesTrue}); rmErr != nil {
+					return fmt.Errorf("failed to remove unhealthy container: %w", rmErr)
 				}
-			}
-		}
-		if err != nil {
-			slog.Info("container inspect failed, resetting", "error", err)
-			r.mu.Lock()
-			r.containerStarted = false
-			r.mu.Unlock()
-			return r.initialize(ctx)
-		}
-		if !inspectData.State.Running {
-			slog.Info("container stopped externally, resetting for re-creation", "containerName", r.containerName)
-			r.mu.Lock()
-			r.containerStarted = false
-			r.mu.Unlock()
-			return r.initialize(ctx)
-		}
 
-		containerWasAlreadyStarted = true
-		slog.Debug("container already started, skipping checks", "containerName", r.containerName)
-	}
+				r.markNotStarted()
 
-	// Healthcheck: when reusing an already-running container.
-	if existingRunning || containerWasAlreadyStarted {
-		if err := r.healthcheck(ctx); err != nil {
-			slog.Info("container unhealthy, force-killing and recreating", "containerName", r.containerName, "error", err)
-
-			forceTrue := true
-			volumesTrue := true
-			if _, rmErr := containers.Remove(conn, r.containerName, &containers.RemoveOptions{Force: &forceTrue, Volumes: &volumesTrue}); rmErr != nil {
-				return fmt.Errorf("failed to remove unhealthy container: %w", rmErr)
-			}
-
-			r.mu.Lock()
-			r.containerStarted = false
-			r.mu.Unlock()
-
-			if r.msgChan != nil {
-				r.msgChan <- SandboxUnhealthyMsg{
-					Message:       "🔄 Stale container detected and recreated",
-					ContainerName: r.containerName,
+				if r.msgChan != nil {
+					r.msgChan <- SandboxUnhealthyMsg{
+						Message:       "🔄 Stale container detected and recreated",
+						ContainerName: r.containerName,
+					}
 				}
+
+				continue
 			}
-
-			return r.initialize(ctx)
+			slog.Info("existing container is healthy", "containerName", r.containerName)
 		}
-		slog.Info("existing container is healthy", "containerName", r.containerName)
-	}
 
-	slog.Debug("initialization complete")
-	return nil
+		slog.Debug("initialization complete")
+		return nil
+	}
+}
+
+// markNotStarted clears the claimed flag so the next ensureStarted reconciles
+// containerStarted with podman again.
+func (r *PodmanRunner) markNotStarted() {
+	r.mu.Lock()
+	r.containerStarted = false
+	r.mu.Unlock()
 }
 
 // preflightTimeout bounds the whole image check. The local `podman image

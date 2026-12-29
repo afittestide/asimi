@@ -22,6 +22,7 @@ import (
 	gologger "gorm.io/gorm/logger"
 
 	"github.com/afittestide/asimi/court"
+	courtmcp "github.com/afittestide/asimi/court/mcp"
 	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/internal/config"
 	"github.com/afittestide/asimi/internal/repo"
@@ -1238,11 +1239,96 @@ func TestHeadlessSink_HandleRitualStepInfo(t *testing.T) {
 	require.Equal(t, "hello from out step\n", out.String())
 }
 
+// ritualGate is the deterministic, test-controlled gate every member of the
+// TestHeadlessEventMode_* family passes through (edict 1177). It exists
+// because a headless event run must not return while a ritual goroutine it
+// started is still unwinding — and the only way to prove a join without
+// relying on timing is to park the ritual goroutine and see whether the run
+// waits for it.
+//
+// The ritual goroutine enters the gate after delivering its terminal
+// notification (the message the sink exits on) and before it returns, so
+// pre-fix the run returns while the gate is still shut. Post-fix the run's
+// join reaches the parked goroutine, the gate opens, and the run only returns
+// once the goroutine has exited.
+type ritualGate struct {
+	gate    chan struct{}
+	reached chan struct{}
+	exited  chan struct{}
+
+	onceReached sync.Once
+	onceExited  sync.Once
+	onceOpen    sync.Once
+}
+
+func newRitualGate() *ritualGate {
+	return &ritualGate{
+		gate:    make(chan struct{}),
+		reached: make(chan struct{}),
+		exited:  make(chan struct{}),
+	}
+}
+
+// open unblocks the parked ritual goroutine. Idempotent.
+func (g *ritualGate) open() { g.onceOpen.Do(func() { close(g.gate) }) }
+
+// ran reports whether some ritual goroutine of this run reached the gate.
+func (g *ritualGate) ran() bool {
+	select {
+	case <-g.reached:
+		return true
+	default:
+		return false
+	}
+}
+
+// unwindHook parks a ritual goroutine at the gate, after its terminal
+// notification and before it returns.
+func (g *ritualGate) unwindHook() {
+	g.onceReached.Do(func() { close(g.reached) })
+	<-g.gate
+	g.onceExited.Do(func() { close(g.exited) })
+}
+
+// assertJoined is the acceptance check for edict 1177: once the run has
+// returned, no ritual goroutine started by that run may still be unwinding.
+// It is called from runEventHeadless — the shared path of the whole
+// TestHeadlessEventMode_* family — so it covers the family as a unit and
+// enumerates no test name.
+//
+// base is the live-ritual count taken before the run: a run that spawns no
+// ritual goroutine has nothing to prove and passes; one that spawned a ritual
+// must have joined it, so the count may not have grown. The gate's exited
+// channel is the second, positive half: when a ritual goroutine did reach the
+// gate (it parks there after its terminal notification), the run may only
+// return once that goroutine has exited.
+func (g *ritualGate) assertJoined(t *testing.T, base int) {
+	t.Helper()
+	require.LessOrEqual(t, court.LiveRitualGoroutines(), base,
+		"a headless event run returned while a ritual goroutine it started was still unwinding (gate still shut)")
+	if !g.ran() {
+		return
+	}
+	select {
+	case <-g.exited:
+	default:
+		t.Fatal("a headless event run returned before the ritual goroutine exited its unwind")
+	}
+}
+
 // runEventHeadless runs the shared headless path with cli.Event set to raw,
 // capturing stdout and stderr. Sink and event prints target os.Stdout by
 // default, so both are swapped for pipes around the run.
 func runEventHeadless(t *testing.T, raw string) (code int, stdout, stderr string) {
 	t.Helper()
+
+	gate := newRitualGate()
+	base := court.LiveRitualGoroutines()
+	court.SetRitualQuiescenceTestHooks(gate.unwindHook, gate.open)
+	defer func() {
+		gate.open()
+		court.SetRitualQuiescenceTestHooks(nil, nil)
+	}()
 
 	or, ow, err := os.Pipe()
 	require.NoError(t, err)
@@ -1272,10 +1358,73 @@ func runEventHeadless(t *testing.T, raw string) (code int, stdout, stderr string
 	case <-time.After(120 * time.Second):
 		t.Fatal("event headless run timed out")
 	}
+	gate.assertJoined(t, base)
 	ow.Close()
 	ew.Close()
 	wg.Wait()
 	return code, outBuf.String(), errBuf.String()
+}
+
+// TestHeadlessSink_WaitAndJoinReportsExpiredBound pins the other half of the
+// exit contract edict 1177 added: the join is bounded by joinCtx (the run
+// watchdog cancels it), and a bound that expires with a ritual goroutine still
+// unwinding must not be swallowed — it is reported to stderr and turns a
+// would-be exit 0 into 1. The ritual goroutine is parked at the same
+// deterministic gate the family guard uses, so the expired bound is the only
+// thing under test: without the report the sink would exit 0 with a ritual
+// still holding its per-edict lock.
+func TestHeadlessSink_WaitAndJoinReportsExpiredBound(t *testing.T) {
+	db := setupHeadlessCourtDB(t)
+	require.NoError(t, db.AutoMigrate(&court.RitualExecution{}, &court.RitualStepState{}))
+
+	cfg := config.DefaultCourtConfig()
+	c := court.NewCourt(db, cfg, nil, slog.New(slog.DiscardHandler))
+
+	require.NoError(t, c.GetRitualRegistry().Register(&court.RitualDef{
+		Name:  "join-bound-test",
+		Steps: []court.RitualStep{{Name: "echo", Out: "done"}},
+	}))
+
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	var onceReached sync.Once
+	court.SetRitualQuiescenceTestHooks(func() {
+		onceReached.Do(func() { close(reached) })
+		<-release
+	}, nil)
+	defer func() {
+		close(release)
+		court.SetRitualQuiescenceTestHooks(nil, nil)
+		require.NoError(t, c.WaitRitualQuiescence(context.Background()),
+			"the parked ritual goroutine must unwind before the test's DB is removed")
+	}()
+
+	// Enact the ritual the way a real event does: the guard spawns the ritual
+	// goroutine and counts it before it runs.
+	c.DispatchEvent(court.Event{
+		Type:     storage.EventRitualEnacted,
+		EdictKey: c.CourtEdictKey(),
+		Payload:  map[string]interface{}{"ritual_name": "join-bound-test"},
+	})
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ritual goroutine never reached the unwind gate")
+	}
+
+	sink := newHeadlessSink(c)
+	var errOut bytes.Buffer
+	sink.stderr = &errOut
+	sink.finish(0) // a successful sink: the exit code would be 0 without the join report
+
+	// The watchdog's joinCtx is already cancelled: the bound has expired.
+	joinCtx, cancelJoin := context.WithCancel(context.Background())
+	cancelJoin()
+
+	code := sink.waitAndJoin(joinCtx)
+
+	require.Equal(t, 1, code, "an expired join bound must not exit 0 while a ritual goroutine is still unwinding")
+	assert.Contains(t, errOut.String(), "ritual goroutine did not unwind before exit")
 }
 
 func TestHeadlessEventMode_MalformedEvent(t *testing.T) {
@@ -1389,6 +1538,21 @@ func setupIsolatedEventEnv(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("ASIMI_HOME", home)
+	// The headless run dials MCP servers (gopls), whose go list children
+	// default their build cache to $HOME/.cache/go-build — inside the temp
+	// HOME above. t.TempDir's RemoveAll then races those writes and fails
+	// intermittently (edict 13). Pin the Go caches to a directory outside
+	// the temp HOME, mirroring runners.GoCacheEnv's shared-cache approach.
+	cacheDir, err := os.MkdirTemp("", "asimi-gocache-")
+	if err != nil {
+		t.Fatalf("create go cache dir: %v", err)
+	}
+	t.Setenv("GOCACHE", filepath.Join(cacheDir, "gocache"))
+	t.Setenv("GOMODCACHE", filepath.Join(cacheDir, "gomodcache"))
+	t.Cleanup(func() {
+		// Errors ignored: an MCP child may still hold the dir briefly.
+		_ = os.RemoveAll(cacheDir)
+	})
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "")
@@ -1469,6 +1633,34 @@ func TestHeadlessEventMode_PullRequestSynchronizeTriggersReviewContribution(t *t
 	combined := stdout + stderr
 	require.Contains(t, combined, "review-contribution",
 		"the synchronize delivery must enact review-contribution")
+}
+
+// TestHeadlessEventMode_NoHostMCPChildOutlivesTheRun is the acceptance check
+// for edict 1172: the invariant is over the run, not over the test's HOME. A
+// headless event run must not return while a host-spawned MCP child (or its
+// detached descendants — gopls forks `go list` workers and a setsid telemetry
+// child) is still alive.
+//
+// It fails on the pre-fix tree: Bridge.Stop closed only the direct child, so
+// gopls's grandchildren were still running when runEventHeadless returned and
+// still writing into $HOME/.cache/go-build — the CI `TempDir RemoveAll:
+// directory not empty` signature. Moving HOME or GOCACHE around the race does
+// not satisfy this: only finishing the child does.
+func TestHeadlessEventMode_NoHostMCPChildOutlivesTheRun(t *testing.T) {
+	setupIsolatedEventEnv(t)
+
+	raw := `{"provider":"github","event_type":"pull_request","delivery_id":"d-pr-2","received_at":"2026-11-25T15:21:09Z","payload":{"action":"synchronize","number":42,"pull_request":{"number":42,"title":"Bump deps"}}}`
+	_, stdout, stderr := runEventHeadless(t, raw)
+
+	combined := stdout + stderr
+	require.Contains(t, combined, "review-contribution",
+		"the synchronize delivery must enact review-contribution")
+
+	// The run returned: nothing it spawned on the host may still be there.
+	// Scoped to this run's HOME so a sibling test's marked child cannot be
+	// mistaken for this run's breach.
+	require.Empty(t, courtmcp.LiveHostChildrenUnder(os.Getenv("HOME")),
+		"a headless event run returned while a host-spawned MCP child (or a descendant) was still alive")
 }
 
 // TestHeadlessEventMode_PullRequestClosedNoMatch verifies actions outside

@@ -276,9 +276,12 @@ steps:
 
 ### Minister Session Semantics
 
-Ritual Acts dispatched to a minister run in a throwaway session created per step — their conversation history is discarded once the step completes, so large `given:` payloads (diffs, DB dumps) do not leak into any user-facing chat.
+Ritual Acts dispatched to a minister run in a throwaway session created per step.
+Retries share the same session but the session has no persister attached, so its conversation history is discarded once the step completes and large `given:` payloads (diffs, DB dumps) do not leak into any user-facing chat.
 
-`chancellor` is intentionally different: Acts targeting the chancellor run inside its persistent interactive session, so their prompts and outputs become part of the user's chat history. This lets rituals weave context into the ongoing conversation, but it also means anything you put in a chancellor Act will burn user-facing context window. Keep chancellor Acts short — pre-digest heavy data in a `war` (or `judge`) step and pass the summary in via `{{ .priorStep }}`, as in the example above.
+This holds for **every** ministerlor` included: a ritual Act never touches the minister's interactive session, and its prompts and outputs are not added to the user's chat history. A step that is retried keeps its own throwaway session, so the minister retains its conversation from the previous attempt.
+
+To carry a digest from a heavy step into a later step, chain on step output: each step's Act result is published under its `name` as `{{ .stepName }}` (and other steps' results are reachable via `{{ .step_results }}`), as in the example above. Pre-digesting in a `war` (or `judge`) step still keeps each step's prompt smaller and cheaper.
 
 ---
 

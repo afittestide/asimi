@@ -39,7 +39,7 @@ var edictTargetPattern = regexp.MustCompile(`^e([0-9]+)$`)
 // A worktree path outside root is never accepted: the answer degrades to the
 // branch string with no worktree path, mirroring RepoInfo.EffectiveRoot()'s
 // project-root join semantics.
-func Resolve(ctx context.Context, r runners.Runner, root, target string) (ResolvedTarget, error) {
+func Resolve(ctx context.Context, r runners.Runner, channelID, root, target string) (ResolvedTarget, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return ResolvedTarget{}, fmt.Errorf("worktree: empty switch target")
@@ -50,7 +50,7 @@ func Resolve(ctx context.Context, r runners.Runner, root, target string) (Resolv
 
 	switch target {
 	case "main", "master":
-		return ResolvedTarget{Branch: DefaultBranch(ctx, r, root)}, nil
+		return ResolvedTarget{Branch: DefaultBranch(ctx, r, channelID, root)}, nil
 	}
 
 	if m := edictTargetPattern.FindStringSubmatch(target); m != nil {
@@ -69,7 +69,7 @@ func Resolve(ctx context.Context, r runners.Runner, root, target string) (Resolv
 
 	// A plain branch: a linked worktree of the same branch wins, otherwise
 	// the branch string is used as-is with no worktree path.
-	if rel, ok := LinkedWorktreePath(ctx, r, root, target); ok {
+	if rel, ok := LinkedWorktreePath(ctx, r, channelID, root, target); ok {
 		return ResolvedTarget{Branch: target, WorktreeRel: rel, IsWorktree: true}, nil
 	}
 	return ResolvedTarget{Branch: target}, nil
@@ -78,7 +78,7 @@ func Resolve(ctx context.Context, r runners.Runner, root, target string) (Resolv
 // LinkedWorktreePath returns the project-root-relative path of the linked
 // worktree checked out on branch. ok is false when branch has no linked
 // worktree, when the path is the main tree itself, or when git cannot be read.
-func LinkedWorktreePath(ctx context.Context, r runners.Runner, root, branch string) (string, bool) {
+func LinkedWorktreePath(ctx context.Context, r runners.Runner, channelID, root, branch string) (string, bool) {
 	if r == nil || root == "" || branch == "" {
 		return "", false
 	}
@@ -86,6 +86,7 @@ func LinkedWorktreePath(ctx context.Context, r runners.Runner, root, branch stri
 	out, err := r.Run(ctx, runners.Input{
 		Command:        cmd,
 		Description:    "list git worktrees",
+		ChannelID:      channelID,
 		BypassApproval: true,
 	})
 	if err != nil || (out.ExitCode != "" && out.ExitCode != "0") {

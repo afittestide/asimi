@@ -93,6 +93,13 @@ type RitualGuard struct {
 	ritualMu    sync.Mutex
 	ritualLocks map[uint]*sync.Mutex
 	queuedCount atomic.Int32 // number of rituals waiting for any per-edict lock
+	// liveMu guards liveRituals/liveDone: the number of ritual goroutines
+	// startRitual spawned that have not yet returned, and a channel closed
+	// when that count reaches zero — the join WaitRitualQuiescence waits on
+	// (edict 1177).
+	liveMu      sync.Mutex
+	liveRituals int
+	liveDone    chan struct{}
 	// blessedMu guards blessedLocks, the repo-scoped leases that serialize
 	// rituals mutating the repository root (see blessedBranchLock).
 	blessedMu      sync.Mutex
@@ -384,10 +391,12 @@ func (rg *RitualGuard) blessedBranchLock(root string) *sync.Mutex {
 	return l
 }
 
-// ritualRunningFor reports whether edictID has a ritual running or queued. It
-// checks both the in-memory lock (currently held) and the DB (a ritual row in
-// the running state), so a just-starting ritual loaded from recovery is also
-// seen. Used by the flatline sweep to never kill a busy edict's container.
+// ritualRunningFor reports whether edictID has a ritual running: one holding
+// the per-edict in-memory lock, or a ritual row in the running state (so a
+// just-starting ritual loaded from recovery is also seen). It does NOT report
+// a queued ritual — queuedCount is not consulted here, so a ritual waiting for
+// the per-edict lock is invisible to this predicate. Used by the flatline
+// sweep to never kill a busy edict's container.
 func (rg *RitualGuard) ritualRunningFor(edictID uint) bool {
 	if l := rg.edictRitualLock(edictID); !l.TryLock() {
 		return true
@@ -407,10 +416,122 @@ func (rg *RitualGuard) ritualRunningFor(edictID uint) bool {
 	return count > 0
 }
 
+// liveRitualGoroutines counts ritual goroutines spawned by startRitual that
+// have not yet fully returned, across the whole process. Zero after a headless
+// run is the quiescence observable edict 1177 asserts on.
+var liveRitualGoroutines atomic.Int64
+
+// Test seams (edict 1177) let a test force a ritual goroutine to stay live
+// after it delivered its terminal notification, and observe the run starting
+// to join it. Both are unset (nil) in production.
+var (
+	ritualUnwindHookForTest   atomic.Pointer[func()]
+	ritualJoinWaitHookForTest atomic.Pointer[func()]
+)
+
+// SetRitualQuiescenceTestHooks installs the two test seams edict 1177 uses to
+// prove a headless run joins the ritual goroutines it started. onUnwind runs
+// inside a ritual goroutine while it still holds its per-edict lock, after its
+// terminal notification is delivered and before the goroutine returns; it is
+// where a test parks the goroutine on a gate. onJoinWait runs when a caller is
+// about to block in WaitRitualQuiescence, so a test can open the gate once the
+// run has actually started joining. Passing nil clears a hook.
+func SetRitualQuiescenceTestHooks(onUnwind, onJoinWait func()) {
+	if onUnwind == nil {
+		ritualUnwindHookForTest.Store(nil)
+	} else {
+		ritualUnwindHookForTest.Store(&onUnwind)
+	}
+	if onJoinWait == nil {
+		ritualJoinWaitHookForTest.Store(nil)
+	} else {
+		ritualJoinWaitHookForTest.Store(&onJoinWait)
+	}
+}
+
+// LiveRitualGoroutines reports how many ritual goroutines spawned in this
+// process have not yet returned.
+func LiveRitualGoroutines() int { return int(liveRitualGoroutines.Load()) }
+
+// ritualGoroutineDone retires one spawned ritual goroutine and wakes anyone
+// waiting for quiescence when the last one exits.
+func (rg *RitualGuard) ritualGoroutineDone() {
+	liveRitualGoroutines.Add(-1)
+	rg.liveMu.Lock()
+	rg.liveRituals--
+	if rg.liveRituals == 0 && rg.liveDone != nil {
+		close(rg.liveDone)
+		rg.liveDone = nil
+	}
+	rg.liveMu.Unlock()
+}
+
+// WaitRitualQuiescence blocks until no ritual goroutine started by this guard
+// is still running, or ctx is done. A ritual goroutine is counted from before
+// it is spawned until it has fully returned — its per-edict lock released and
+// its last durable write done — so nil means the guard's ritual work has
+// completely unwound (edict 1177). The lock, not the execution row, is the
+// quiescence condition: the row is written pending and flipped to running long
+// before the run unwinds.
+func (rg *RitualGuard) WaitRitualQuiescence(ctx context.Context) error {
+	if rg == nil {
+		return nil
+	}
+	for {
+		rg.liveMu.Lock()
+		if rg.liveRituals == 0 {
+			rg.liveMu.Unlock()
+			return rg.waitRunnerGoroutines(ctx)
+		}
+		if rg.liveDone == nil {
+			rg.liveDone = make(chan struct{})
+		}
+		done := rg.liveDone
+		rg.liveMu.Unlock()
+		if h := ritualJoinWaitHookForTest.Load(); h != nil {
+			(*h)()
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// waitRunnerGoroutines joins the goroutines the ritual runner spawns outside
+// startRitual (report_failure), bounded by ctx: a failed ritual's report
+// writes into the same HOME the run is about to hand back (edict 1177).
+//
+// The waiter goroutine is not joined on the ctx-expiry branch: it is bounded
+// by the goroutines it waits on (it returns as soon as spawnedWG drops to
+// zero), so it lingers only when those runner goroutines are themselves
+// wedged. That is a bounded leak on the timeout path, not an unbounded one.
+func (rg *RitualGuard) waitRunnerGoroutines(ctx context.Context) error {
+	if rg.ritualRunner == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		rg.ritualRunner.spawnedWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // startRitual starts and runs a ritual using the edict's own streaming context.
 // It runs in a goroutine so ritual execution (including blocking waits for
 // zhengming during recovery) cannot stall the event loop. Rituals of the same
 // edict are serialized via that edict's lock; different edicts run concurrently.
+//
+// The goroutine is counted before it is spawned and decremented when it
+// returns (liveRituals), so a caller can join on it with WaitRitualQuiescence
+// even if the goroutine has not yet reached the per-edict lock (edict 1177).
 func (rg *RitualGuard) startRitual(ritualName string, key storage.EdictKey, inputs map[string]string) {
 	if key.ID == storage.EdictIDUnattributable {
 		// One early return so no future caller — live dispatch included — can
@@ -418,7 +539,16 @@ func (rg *RitualGuard) startRitual(ritualName string, key storage.EdictKey, inpu
 		rg.logger.Warn("refusing ritual for unattributable edict", "ritual", ritualName)
 		return
 	}
+	rg.liveMu.Lock()
+	rg.liveRituals++
+	rg.liveMu.Unlock()
+	liveRitualGoroutines.Add(1)
 	go func() {
+		// LIFO defers: the unwind hook (if any) runs while the per-edict lock
+		// is still held, then the lock is released, then the goroutine is
+		// retired — so a zero count implies the lock is free and the run has
+		// fully unwound.
+		defer rg.ritualGoroutineDone()
 		lock := rg.edictRitualLock(key.ID)
 		// Acquire the lock. If held, another ritual of this edict is live, so
 		// this one queues behind it — no stale sweep here (see below).
@@ -443,6 +573,11 @@ func (rg *RitualGuard) startRitual(ritualName string, key storage.EdictKey, inpu
 			rg.queuedCount.Add(-1)
 		}
 		defer lock.Unlock()
+		defer func() {
+			if h := ritualUnwindHookForTest.Load(); h != nil {
+				(*h)()
+			}
+		}()
 		channelID := ritualChannelID(key.ID)
 		ctx := rg.streamingCtx(channelID)
 		exec, err := rg.ritualRunner.Start(ctx, ritualName, key, inputs, rg.notify)

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -1138,6 +1139,342 @@ func TestPruneBranches_SafetyInvariants(t *testing.T) {
 	// half-pruned edict.
 	if wt, br := strings.Index(body, "git worktree remove"), strings.Index(body, "git branch -d"); wt < 0 || br < 0 || wt > br {
 		t.Error("`prune-branches` must remove the worktree before deleting its branch")
+	}
+}
+
+// TestStopSandbox_SafetyInvariants guards `stop-sandbox`, which stops and
+// removes every sandbox container of this project — including ones a live
+// daemon still holds. Like TestPruneBranches_SafetyInvariants it is a static
+// check over the recipe body, but it asserts the SHAPE of the guards rather
+// than the recipe's incidental variable names: the assignments are expanded
+// against a sample project so the invariants read on meaning (the label, the
+// anchored container-name form, the failure flag). The recipe is interim only:
+// the structural remedy for the zombie leak is letter 0008's reaping PID 1.
+func TestStopSandbox_SafetyInvariants(t *testing.T) {
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "Justfile"))
+	if err != nil {
+		t.Fatalf("read Justfile: %v", err)
+	}
+
+	body := recipeBody(string(data), "stop-sandbox:")
+	if body == "" {
+		t.Fatal("could not extract `stop-sandbox` recipe body from Justfile")
+	}
+
+	// The recipe must be host-only: inside the sandbox the user is root, so
+	// project_name resolves as root/<repo> and matches nothing.
+	headerFound := false
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "stop-sandbox:") {
+			headerFound = true
+			if !strings.Contains(line, "host-only") {
+				t.Error("`stop-sandbox` must depend on host-only (project_name is user-scoped on the host)")
+			}
+			break
+		}
+	}
+	if !headerFound {
+		t.Fatal("no `stop-sandbox:` recipe header in Justfile")
+	}
+
+	lines := strings.Split(body, "\n")
+	trims := make([]string, len(lines))
+	for i, l := range lines {
+		trims[i] = strings.TrimSpace(l)
+	}
+
+	// Expand the shell assignments against a sample project (project_name is
+	// sanitized per segment, so daonb/asimi slugs to daonb-asimi). This is what
+	// lets the assertions pin meaning instead of spelling.
+	const sampleProject = "daonb/asimi"
+	assigns := map[string]string{}
+	for _, l := range trims {
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		name, rhs, ok := strings.Cut(l, "=")
+		if !ok || name == "" || strings.ContainsAny(name, " \t$[(") {
+			continue
+		}
+		assigns[name] = strings.Trim(rhs, `"`)
+	}
+	// expand resolves `${name}` and `${name//\//-}` against the recipe's
+	// assignments. Each assignment is expanded once and memoized: expanding
+	// afresh for every referencing name is exponential in the chain length.
+	memo := map[string]string{}
+	expanding := map[string]bool{}
+	var expand func(string) string
+	expand = func(s string) string {
+		s = strings.ReplaceAll(s, "{{project_name}}", sampleProject)
+		for name := range assigns {
+			plain := "${" + name + "}"
+			dash := "${" + name + "//\\//-}"
+			if !strings.Contains(s, plain) && !strings.Contains(s, dash) {
+				continue
+			}
+			val, ok := memo[name]
+			if !ok {
+				if expanding[name] {
+					continue // self-referential assignment: leave the reference
+				}
+				expanding[name] = true
+				val = expand(assigns[name])
+				delete(expanding, name)
+				memo[name] = val
+			}
+			s = strings.ReplaceAll(s, dash, strings.ReplaceAll(val, "/", "-"))
+			s = strings.ReplaceAll(s, plain, val)
+		}
+		return s
+	}
+	expanded := map[string]string{}
+	for name := range assigns {
+		expanded[name] = expand(assigns[name])
+	}
+
+	// Invariant: scoping by the asimi.project label for THIS project's slug.
+	labelVar := ""
+	for name, val := range expanded {
+		if val == "asimi.project=daonb-asimi" {
+			labelVar = name
+		}
+	}
+	if labelVar == "" {
+		t.Error("`stop-sandbox` must scope by the `asimi.project=<slug>` label of this project (for project daonb/asimi that is asimi.project=daonb-asimi)")
+	}
+
+	// Invariant: the name fallback is anchored to the identifier form the
+	// runner mints (`asimi-shell-<slug>-<numeric id>` or `-e<digits>`), so a
+	// sibling project whose slug merely extends ours is rejected.
+	regexVar := ""
+	for name, val := range expanded {
+		if strings.HasPrefix(val, "^") && strings.HasSuffix(val, "$") {
+			regexVar = name
+		}
+	}
+	if regexVar == "" {
+		t.Error("`stop-sandbox` must anchor the container-name match at both ends (a ^...$ regex)")
+	} else if re, err := regexp.Compile(expanded[regexVar]); err != nil {
+		t.Errorf("the container-name regex %q does not compile: %v", expanded[regexVar], err)
+	} else {
+		for _, name := range []string{"asimi-shell-daonb-asimi-1", "asimi-shell-daonb-asimi-e12"} {
+			if !re.MatchString(name) {
+				t.Errorf("the container-name regex %q must match the runner's container name %q", expanded[regexVar], name)
+			}
+		}
+		for _, name := range []string{
+			"asimi-shell-daonb-asimi-cli-e1", // sibling project daonb/asimi-cli
+			"asimi-shell-daonb-asimi-cli-3",
+			"asimi-shell-daonb-asimi-",  // no identifier
+			"asimi-shell-daonb-asimi-e", // identifier is not digits
+			"asimi-shell-daonb-asimi-x",
+			"asimi-shell-daonb-asimi-12x",
+		} {
+			if re.MatchString(name) {
+				t.Errorf("the container-name regex %q must NOT match %q (the remainder after the prefix must be an identifier, not a foreign project name)", expanded[regexVar], name)
+			}
+		}
+	}
+
+	// Two separate `$(podman ps ...)` assignments, each listing ALL containers
+	// (a stopped container still holds its writable layer and volumes), each in
+	// its own command substitution so `set -e` sees a dead podman.
+	psVars := []string{}
+	psRHS := map[string]string{}
+	for _, l := range trims {
+		name, rhs, ok := strings.Cut(l, "=")
+		if !ok || !strings.HasPrefix(rhs, `"$(podman ps`) {
+			continue
+		}
+		psVars = append(psVars, name)
+		psRHS[name] = rhs
+		all := false
+		for _, f := range strings.Fields(rhs) {
+			if f == "-a" || f == "--all" {
+				all = true
+			}
+		}
+		if !all {
+			t.Errorf("the podman listing assigned to %s must pass -a/--all: a stopped container still holds its volumes", name)
+		}
+	}
+	if len(psVars) != 2 {
+		t.Errorf("`stop-sandbox` must run its two listings in two separate `$(podman ps` assignments, found %d; with two commands in one $() set -e does not see the first failure and a dead podman is misread as \"no containers\"", len(psVars))
+	}
+
+	// Invariant (a): the label query selects this project by its slug label.
+	// Invariant (b): the name fallback is constrained to containers with NO
+	// asimi.project label, so a labeled foreign container can never enter
+	// through the name path.
+	labelQuery, nameQuery := "", ""
+	for _, name := range psVars {
+		rhs := psRHS[name]
+		if labelVar != "" && strings.Contains(rhs, "label=") && strings.Contains(rhs, "${"+labelVar+"}") {
+			labelQuery = name
+		}
+		if strings.Contains(rhs, "label!") && strings.Contains(rhs, "asimi.project") {
+			nameQuery = name
+		}
+	}
+	if labelQuery == "" {
+		t.Error("`stop-sandbox` must select this project's containers with a positive asimi.project label filter")
+	}
+	if nameQuery == "" {
+		t.Error("`stop-sandbox` must constrain the name-prefix fallback to containers with no asimi.project label (a negated label! filter)")
+	} else {
+		if labelVar != "" && strings.Contains(psRHS[nameQuery], "label=${"+labelVar+"}") {
+			t.Error("the name fallback must not also admit labeled containers: a labeled foreign container would enter")
+		}
+		if regexVar != "" && !strings.Contains(psRHS[nameQuery], "${"+regexVar+"}") {
+			t.Error("the name fallback must apply the anchored identifier regex to the container name")
+		}
+	}
+
+	// The id list is assembled from the two query results only, on a line that
+	// runs no podman of its own (a further podman there would hide its failure
+	// from set -e).
+	idsVar := ""
+	for _, l := range trims {
+		name, rhs, ok := strings.Cut(l, "=")
+		if !ok || name == "" || strings.ContainsAny(name, " \t$[(") {
+			continue
+		}
+		if strings.Contains(rhs, "podman") || len(psVars) != 2 {
+			continue
+		}
+		if strings.Contains(rhs, "${"+psVars[0]+"}") && strings.Contains(rhs, "${"+psVars[1]+"}") {
+			idsVar = name
+		}
+	}
+	if idsVar == "" {
+		t.Error("`stop-sandbox` must assemble the id list from the two query results on a line that contains no `podman`")
+	}
+
+	// Stop before removing, and remove with --volumes so the container's
+	// anonymous volumes go with it.
+	stopIdx, rmIdx := -1, -1
+	for i, l := range trims {
+		if strings.Contains(l, "podman stop") && stopIdx < 0 {
+			stopIdx = i
+		}
+		if strings.Contains(l, "podman rm") && rmIdx < 0 {
+			rmIdx = i
+		}
+	}
+	if stopIdx < 0 || rmIdx < 0 || stopIdx > rmIdx {
+		t.Fatal("`stop-sandbox` must `podman stop` a container before removing it")
+	}
+	if !strings.Contains(trims[rmIdx], "--volumes") {
+		t.Error("`stop-sandbox` must remove with --volumes so the anonymous volumes go with the container")
+	}
+
+	// A failed podman must never be swallowed.
+	if strings.Contains(body, "|| true") || strings.Contains(body, "|| :") {
+		t.Error("`stop-sandbox` must never swallow a failed podman call")
+	}
+
+	// Failed-stop policy: the failure is recorded in the failure flag, the
+	// removal is still attempted for that container (the stop's branch closes
+	// before the removal), and the sweep continues to the rest.
+	blockEnd := func(from int) int {
+		for i := from; i < len(trims); i++ {
+			if trims[i] == "fi" {
+				return i
+			}
+		}
+		return -1
+	}
+	flagIn := func(from, to int) string {
+		flag := ""
+		if to < 0 {
+			return flag
+		}
+		for _, l := range trims[from:to] {
+			if name, val, ok := strings.Cut(l, "="); ok && val == "1" && name != "" {
+				flag = name
+			}
+		}
+		return flag
+	}
+	stopEnd := blockEnd(stopIdx)
+	if stopEnd < 0 || stopEnd > rmIdx {
+		t.Error("the removal must be attempted even when `podman stop` fails: the stop failure branch must close before `podman rm`")
+	}
+	if !strings.HasPrefix(trims[stopIdx], "if !") && !strings.Contains(trims[stopIdx], "||") {
+		t.Error("`stop-sandbox` must record a failed `podman stop` instead of ignoring it")
+	}
+	stopFlag := flagIn(stopIdx, stopEnd)
+	if stopFlag == "" {
+		t.Error("a failed `podman stop` must be recorded in the failure flag")
+	}
+	rmEnd := blockEnd(rmIdx)
+	rmFlag := flagIn(rmIdx, rmEnd)
+	if rmFlag == "" {
+		t.Error("a failed removal must be recorded in the failure flag, never swallowed")
+	}
+	if stopFlag != "" && rmFlag != "" && stopFlag != rmFlag {
+		t.Errorf("stop and removal failures must share one failure flag (%q vs %q)", stopFlag, rmFlag)
+	}
+
+	// Non-zero exit at the end when the failure flag is set.
+	exitIdx := -1
+	for i, l := range trims {
+		if l == "exit 1" {
+			exitIdx = i
+		}
+	}
+	if exitIdx < 0 {
+		t.Error("`stop-sandbox` must exit non-zero when any stop or removal fails")
+	} else if rmFlag != "" {
+		checked := false
+		for _, l := range trims[:exitIdx] {
+			if strings.HasPrefix(l, "if ") && strings.Contains(l, rmFlag) && !strings.HasPrefix(l, "if !") {
+				checked = true
+			}
+		}
+		if !checked {
+			t.Errorf("the failure flag %q must be tested before `exit 1`", rmFlag)
+		}
+	}
+
+	// The loop iterates the resolved id list, never a re-queried selection.
+	if idsVar != "" && !strings.Contains(body, `done <<<"${`+idsVar+`}"`) {
+		t.Error("`stop-sandbox` must iterate the resolved id list with `done <<<\"${...}\"`, never a re-queried or globbed selection")
+	}
+
+	// An empty selection prints a message and exits 0.
+	emptyIdx := -1
+	for i, l := range trims {
+		if strings.HasPrefix(l, "if [") && strings.Contains(l, "-z") && idsVar != "" && strings.Contains(l, "${"+idsVar+"}") {
+			emptyIdx = i
+			break
+		}
+	}
+	if emptyIdx < 0 {
+		t.Error("`stop-sandbox` must branch on an empty selection")
+	} else {
+		sawMsg, sawExit0 := false, false
+		for _, l := range trims[emptyIdx+1:] {
+			if l == "fi" {
+				break
+			}
+			if msg, ok := strings.CutPrefix(l, "echo "); ok && strings.Trim(msg, `"'`) != "" {
+				sawMsg = true
+			}
+			if l == "exit 0" {
+				sawExit0 = true
+			}
+		}
+		if !sawMsg {
+			t.Error("an empty selection must print a message")
+		}
+		if !sawExit0 {
+			t.Error("an empty selection must exit 0")
+		}
 	}
 }
 

@@ -201,7 +201,7 @@ Inside `work:` steps, `{{ .item }}` is the current item.
 - **Gerund step names** — `forging`, `judging`, `reviewing`, `committing-all`.
 - **One clear task per `act`** — split unrelated work into separate steps.
 - **Ritual-level `max_retries`** — set the retry budget on the ritual, not per step.
-- **Keep chancellor Acts short** — see session semantics below.
+- **Pre-digest heavy data** — pass a heavy `given:` through a `war` / `judge` step and reference the summary via `{{ .stepName }}` so each prompt stays small (see session semantics below).
 - **Validation checklist** before committing a ritual:
   - the file is valid YAML
   - every `on_failure_target` names a real step in the same ritual
@@ -210,14 +210,11 @@ Inside `work:` steps, `{{ .item }}` is the current item.
 ## Minister session semantics
 
 Acts dispatched to a minister run in a **throwaway session** created per step;
-their history is discarded when the step finishes, so large `given:` payloads
-(diffs, dumps) do not leak into user-facing chat.
-
-`chancellor` is the exception: its Acts run inside the **persistent
-interactive session**, so their prompts and outputs become part of the user's
-chat history and consume the user-facing context window. Keep chancellor Acts
-short — pre-digest heavy data in a `strategist` (or `sage`) step and pass the
-summary in via `{{ .priorStep }}`.
+its history is discarded when the step finishes, so large `given:` payloads
+(diffs, dumps) do not leak into user-facing chat. This is true for every
+minister, `chancellor` included — a ritual Act never touches a minister's
+interactive session. A step that is retried reuses its own throwaway session,
+so the minister keeps its conversation from the previous attempt.
 
 ## See also
 

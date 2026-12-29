@@ -206,7 +206,7 @@ ASIMI_LOOPBACK=1 just run
 
 ### Prerequisites
 
-- Go 1.27.4 or higher
+- Go 1.27.5 or higher
 - `just bootstrap`
 
 Builds use `-tags containers_image_openpgp` to avoid linking an OpenPGP library;

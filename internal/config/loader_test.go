@@ -2686,3 +2686,80 @@ permissions = "rwx"
 		})
 	}
 }
+
+// =============================================================================
+// ExpandHome / additional_mounts tilde expansion (e992)
+// =============================================================================
+
+// TestExpandHome pins ExpandHome's own contract: a bare "~" and "~/..." expand
+// under HOME, while "~user/x", a mid-path tilde, and plain paths pass through
+// unchanged. The additional_mounts consumer is covered separately by
+// TestLoadProjectConfig_ExpandsAdditionalMountTilde.
+func TestExpandHome(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{"bare tilde expands to home", "~", tempHome},
+		{"tilde slash path expands under home", "~/secrets", filepath.Join(tempHome, "secrets")},
+		{"absolute path unchanged", "/abs/path", "/abs/path"},
+		{"relative path unchanged", "rel/path", "rel/path"},
+		{"named user form unchanged", "~user/x", "~user/x"},
+		{"mid-path tilde unchanged", "a/~b", "a/~b"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ExpandHome(tt.input)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+// TestExpandHome_OnlyConsultsHomeWhenTildePresent pins the conditional HOME
+// lookup: a leading tilde triggers home resolution and fails when HOME is
+// unresolvable, while a path without one must never consult HOME at all.
+func TestExpandHome_OnlyConsultsHomeWhenTildePresent(t *testing.T) {
+	t.Setenv("HOME", "")
+
+	_, err := ExpandHome("~/secrets")
+	require.Error(t, err, "leading tilde with unresolvable HOME must error")
+
+	got, err := ExpandHome("/abs/path")
+	require.NoError(t, err, "path without leading tilde must not consult HOME")
+	assert.Equal(t, "/abs/path", got)
+}
+
+// TestLoadProjectConfig_TildeMountWithUnresolvableHomeReturnsError pins the
+// failure path: a tilde mount source must never reach a consumer as a literal
+// "~". LoadProjectConfig resolves HOME at the top (loader.go:288), before the
+// mount loop, so with an empty HOME the load fails there rather than in the
+// per-mount expansion; either site satisfies the "home directory" assertion.
+func TestLoadProjectConfig_TildeMountWithUnresolvableHomeReturnsError(t *testing.T) {
+	t.Setenv("HOME", "")
+
+	projectDir := t.TempDir()
+	agentsDir := filepath.Join(projectDir, ".agents")
+	require.NoError(t, os.MkdirAll(agentsDir, 0o755))
+	conf := `[[sandbox.additional_mounts]]
+source = "~/secrets"
+destination = "/secrets"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(agentsDir, "asimi.conf"), []byte(conf), 0o644))
+
+	_, err := LoadProjectConfig(projectDir, false)
+	require.Error(t, err, "unresolvable HOME with a tilde mount source must fail config load")
+	assert.Contains(t, err.Error(), "home directory")
+}
+
+// The rescued e992 test TestLoadProjectConfig_ExpandsTildeInAdditionalMounts is
+// dropped as a duplicate: its behaviour (a "~/" mount source expanded to an
+// absolute host path, a non-tilde source and a container destination left
+// untouched) is already pinned by TestLoadProjectConfig_ExpandsAdditionalMountTilde
+// above. Keeping both would assert the same contract twice with different
+// literals.
