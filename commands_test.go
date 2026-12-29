@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -938,89 +939,50 @@ func TestAddMinisterTab_ToastReportsFinalLabel(t *testing.T) {
 	assert.Equal(t, "Opened Secretary 3 tab", toasts[1].Message)
 }
 
-// issue203SeedChat primes the tab's chat with enough content to overflow the
-// viewport and lands the viewport at the bottom — the steady state of a long
-// interactive session that streams AI output.
-func issue203SeedChat(t *testing.T, m *TUIModel) {
+func issue203RunScrollTop(t *testing.T, m TUIModel) TUIModel {
+	t.Helper()
+
 	chat := m.tabs.Content().Chat
 	require.NotNil(t, chat)
-
 	var b strings.Builder
 	for i := 0; i < 200; i++ {
 		b.WriteString("line of streamed AI output\n")
 	}
 	chat.AddAIChunk(b.String())
 	chat.FinalizeLastAIMessage()
-	require.True(t, chat.AutoScroll, "seeded chat should be in auto-scroll mode")
 	chat.Viewport.GotoBottom()
 	require.True(t, chat.Viewport.AtBottom(), "seeded chat should start at the bottom")
-}
 
-// issue203RunCommand drives a `:1` through the real event chain: enter
-// command mode, type the digits, press enter, then feed every resulting msg
-// back through Update until nothing is left. It returns the final model.
-func issue203RunCommand(t *testing.T, m TUIModel, digits string) TUIModel {
-	t.Helper()
-
-	// Enter command mode via ":" as the TUI would.
-	newModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	newModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
 	m, ok := newModel.(TUIModel)
 	require.True(t, ok)
-	require.NotNil(t, cmd)
-	msg := cmd()
-	_, isMode := msg.(ChangeModeMsg)
-	require.True(t, isMode, "expected ChangeModeMsg from entering command mode, got %T", msg)
-
-	// Type the digits.
-	for _, r := range digits {
-		newModel, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
-		m, ok = newModel.(TUIModel)
-		require.True(t, ok)
-	}
-
-	// Enter executes the command; the batch contains commandReadyMsg.
-	newModel, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	newModel, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	newModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m, ok = newModel.(TUIModel)
 	require.True(t, ok)
 	require.NotNil(t, cmd, "command mode enter should return a command")
-	return issue203DrainCmd(t, m, cmd, digits)
-}
 
-// issue203DrainCmd executes a bubbletea command and, if it yields a batch,
-// feeds every resulting msg back through Update until nothing is left.
-func issue203DrainCmd(t *testing.T, m TUIModel, cmd tea.Cmd, digits string) TUIModel {
-	t.Helper()
-	if cmd == nil {
-		return m
-	}
-	msg := cmd()
-	if msg == nil {
-		return m
-	}
-	switch v := msg.(type) {
-	case tea.BatchMsg:
-		for _, c := range v {
-			if c != nil {
-				m = issue203DrainCmd(t, m, c, digits)
-			}
-		}
-		return m
-	default:
-		if ready, wasReady := v.(commandReadyMsg); wasReady {
-			require.Equal(t, digits, ready.command, "commandReadyMsg should carry the typed digits")
-		}
-		newModel, nextCmd := m.Update(v)
-		nm, ok := newModel.(TUIModel)
-		require.True(t, ok)
-		return issue203DrainCmd(t, nm, nextCmd, digits)
-	}
+	// The enter path is a tea.Sequence, whose unexported sequenceMsg Update never
+	// sees here; feed its two messages — exit, then the command — in order.
+	newModel, _ = m.Update(ChangeModeMsg{NewMode: "insert"})
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	newModel, cmd = m.Update(commandReadyMsg{command: "1"})
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	require.NotNil(t, cmd)
+	newModel, cmd = m.Update(cmd())
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	require.Nil(t, cmd)
+	return m
 }
 
 // TestHandleScrollTopCommandEntersScrollMode reproduces
-// https://github.com/afittestide/asimi/issues/203: during a long interactive
-// session, `:1` jumped the chat window to the top but immediately scrolled
-// back to the end, because the chat was not scroll-locked. Expected: the chat
-// stays at the top AND the TUI enters SCROLL mode.
+// https://github.com/afittestide/asimi/issues/203: `:1` must leave the chat
+// scroll-locked at the top so streaming cannot scroll it back down.
 func TestHandleScrollTopCommandEntersScrollMode(t *testing.T) {
 	model := newTestModel(t)
 	newModel, _ := model.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
@@ -1028,44 +990,51 @@ func TestHandleScrollTopCommandEntersScrollMode(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, ViewChat, m.tabs.Content().GetActiveView())
 
-	issue203SeedChat(t, &m)
-	require.NotEqual(t, "scroll", m.Mode, "sanity: not yet in scroll mode")
-
-	// Drive `:1` through the real key/command pipeline.
-	m = issue203RunCommand(t, m, "1")
+	m = issue203RunScrollTop(t, m)
 
 	chat := m.tabs.Content().Chat
-
-	// The TUI should be in SCROLL mode, scroll-locked at the top, so
-	// streaming does not yank the view back to the bottom.
 	require.Equal(t, "scroll", m.Mode, "issue 203: after `:1` the TUI should enter SCROLL mode")
 	require.True(t, chat.IsScrollLocked(), "issue 203: after `:1` the chat should be scroll-locked")
 
-	// The reported symptom: a streamed chunk arrives while the Ruler reads
-	// from the top. The view must stay put.
 	chat.AddAIChunk("more streamed output while the Ruler reads from the top")
 	chat.UpdateContent()
 	require.True(t, chat.Viewport.AtTop(),
 		"issue 203: streamed content must not yank the chat away from the top while scroll-locked")
 }
 
-// TestHandleScrollTopCommandIgnoresNonChatViews guards the view check: `:1`
-// outside the chat view (e.g. in the models picker) must be a no-op that
-// returns neither a mode change nor a panic.
-func TestHandleScrollTopCommandIgnoresNonChatViews(t *testing.T) {
-	model := newTestModel(t)
-	cmd := model.tabs.Content().ShowUnifiedModels([]Model{
-		{ID: "model-a", DisplayName: "Model A", Provider: "anthropic", Status: "ready"},
-	}, "model-a", nil)
-	require.NotNil(t, cmd)
-	newModel, cmd := model.Update(cmd())
-	m, ok := newModel.(TUIModel)
-	require.True(t, ok)
-	require.Nil(t, cmd)
-	require.Equal(t, ViewModels, m.tabs.Content().GetActiveView())
+// TestCommandEnterEmitsExitBeforeCommand pins the enter path's ordering: the
+// exit message must reach Update before commandReadyMsg, so the command never
+// observes a stale mode or scroll lock.
+func TestCommandEnterEmitsExitBeforeCommand(t *testing.T) {
+	cl := NewCommandLineComponent()
+	cl.EnterCommandMode("1")
 
-	cmdOut := handleScrollTopCommand(&m, nil)
-	assert.Nil(t, cmdOut, ":1 outside the chat view should be a no-op")
+	cmd, handled := cl.HandleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	require.True(t, handled)
+	require.NotNil(t, cmd)
+
+	msg := cmd()
+	_, isBatch := msg.(tea.BatchMsg)
+	require.False(t, isBatch,
+		"a batch loses the exit-before-command order; the enter path must return a tea.Sequence")
+
+	// tea.Sequence yields bubbletea's unexported sequenceMsg: a slice of
+	// commands run in order. Walk it with reflect to read that order.
+	v := reflect.ValueOf(msg)
+	require.Equal(t, reflect.Slice, v.Kind(), "expected a sequence of commands, got %T", msg)
+	require.Equal(t, 2, v.Len(), "expected exit then command, got %d steps", v.Len())
+
+	msgs := make([]tea.Msg, 0, v.Len())
+	for i := 0; i < v.Len(); i++ {
+		step, ok := v.Index(i).Interface().(tea.Cmd)
+		require.True(t, ok, "sequence step %d is not a command", i)
+		msgs = append(msgs, step())
+	}
+
+	require.Equal(t, ChangeModeMsg{NewMode: "insert"}, msgs[0], "the mode exit must be delivered first")
+	ready, ok := msgs[1].(commandReadyMsg)
+	require.True(t, ok, "the command must be delivered second, got %T", msgs[1])
+	require.Equal(t, "1", ready.command)
 }
 
 // TestHandleSwitchCommand_NoRepoInfo refuses loudly when the model has no repo

@@ -588,7 +588,8 @@ func (cl *CommandLineComponent) HandleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 		exitCmd := cl.ExitCommandMode()
 		if cmdText != "" {
 			cl.AddToHistory(cmdText)
-			return tea.Batch(
+			// The command must run after the mode is left, so it cannot observe a stale mode or scroll lock.
+			return tea.Sequence(
 				exitCmd,
 				func() tea.Msg { return commandReadyMsg{command: cmdText} },
 			), true
