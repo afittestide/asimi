@@ -831,7 +831,8 @@ func handleScrollTopCommand(model *TUIModel, args []string) tea.Cmd {
 		return nil
 	}
 	model.tabs.Content().Chat.ScrollToTop()
-	return nil
+	// Scroll mode sets the scroll lock, so streaming cannot pull the view back down.
+	return func() tea.Msg { return ChangeModeMsg{NewMode: "scroll"} }
 }
 
 type updateCheckMsg struct {
