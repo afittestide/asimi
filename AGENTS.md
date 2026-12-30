@@ -5,10 +5,10 @@
 **Write idiomatic Go** - Keep it simple, flat, and direct.
 
 - **Model friendly file structure**: Keep file names specific and module names meaningfull
-- **No wrappers**: Avoid unnecessary abstractions
+- **No wrappers**: Avoid unnecessary abstractions. Before adding a mechanism, search for the existing one and reuse it
 - **No build tags**: Keep builds simple
 - **Short, meaningful names**: Follow Go conventions
-- **Inline comments**: Only for non-trivial code
+- **Inline comments**: Only for non-trivial code. They explain why, never what changed (no "no more X", "now does Y"), git history records changes
 - **Commit message **: start with "fix:", "feat:" or "chore:", follow by short description and end with "e123" for edict 123
 - **Few testfiles**: don't start a new test file if the there's an exisiting file that can host your tests
 
