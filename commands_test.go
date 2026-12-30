@@ -939,7 +939,7 @@ func TestAddMinisterTab_ToastReportsFinalLabel(t *testing.T) {
 	assert.Equal(t, "Opened Secretary 3 tab", toasts[1].Message)
 }
 
-func issue203RunScrollTop(t *testing.T, m TUIModel) TUIModel {
+func runScrollTopCommand(t *testing.T, m TUIModel) TUIModel {
 	t.Helper()
 
 	chat := m.tabs.Content().Chat
@@ -990,16 +990,16 @@ func TestHandleScrollTopCommandEntersScrollMode(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, ViewChat, m.tabs.Content().GetActiveView())
 
-	m = issue203RunScrollTop(t, m)
+	m = runScrollTopCommand(t, m)
 
 	chat := m.tabs.Content().Chat
-	require.Equal(t, "scroll", m.Mode, "issue 203: after `:1` the TUI should enter SCROLL mode")
-	require.True(t, chat.IsScrollLocked(), "issue 203: after `:1` the chat should be scroll-locked")
+	require.Equal(t, "scroll", m.Mode, "after `:1` the TUI should enter SCROLL mode")
+	require.True(t, chat.IsScrollLocked(), "after `:1` the chat should be scroll-locked")
 
 	chat.AddAIChunk("more streamed output while the Ruler reads from the top")
 	chat.UpdateContent()
 	require.True(t, chat.Viewport.AtTop(),
-		"issue 203: streamed content must not yank the chat away from the top while scroll-locked")
+		"streamed content must not yank the chat away from the top while scroll-locked")
 }
 
 // TestCommandEnterEmitsExitBeforeCommand pins the enter path's ordering: the
