@@ -1842,6 +1842,19 @@ func TestStartRitualQueuedWhenLocked(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+
+	// Join the ritual's runner goroutines before returning: the 'started'
+	// notification only proves the run launched — the RitualRunner keeps
+	// executing on its own internal goroutines, whose final DB writes race
+	// t.TempDir's RemoveAll (ENOTEMPTY, see setupEventTestDB). The queued
+	// case is not covered by awaitRitualQuiescence (queuedCount is ignored
+	// by ritualRunningFor), so use the production join here, as the
+	// headless run does (edict 1177).
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rg.WaitRitualQuiescence(ctx); err != nil {
+		t.Fatalf("ritual goroutines did not unwind before TempDir cleanup: %v", err)
+	}
 }
 
 // blockingRunner blocks on the context until it is cancelled, then returns
@@ -2399,7 +2412,9 @@ func mergeWorktreeGuard(t *testing.T, db *gorm.DB) *RitualGuard {
 // Limits: ritualRunningFor does not consult queuedCount, so a queued ritual
 // is not covered; and the lock is acquired inside the spawned goroutine
 // (:422-:426), so a ritual whose goroutine has not yet reached it is
-// vacuously not running — hence the assert-then-barrier order.
+// vacuously not running — hence the assert-then-barrier order. For a queued
+// ritual, call WaitRitualQuiescence (the production join) instead, as
+// TestStartRitualQueuedWhenLocked does.
 func awaitRitualQuiescence(t *testing.T, rg *RitualGuard, edictID uint) {
 	t.Helper()
 	require.Eventually(t, func() bool {
