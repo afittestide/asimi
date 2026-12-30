@@ -590,7 +590,7 @@ When a step exhausts all `max_retries` attempts, the Court invokes the `report_f
 
 ### Judge Tools
 
-- `record_verdict(edict_id, ling_id?, passed, details?)` — Record test results for an edict or specific Ling
+- `record_verdict(edict_id, ling_id?, passed, details?, edict_level?)` — Record test results for an edict or specific Ling. With no pending manifests, `edict_level=true` is required to record an edict-level verdict (for manifest-less rituals); without it nothing is recorded and a diagnostic is returned.
 - `reject_manifest(manifest_id, reason)` — Mark a manifest as rejected with reasoning
 
 ### Chancellor Tools
