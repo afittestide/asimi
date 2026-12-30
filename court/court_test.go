@@ -3222,8 +3222,7 @@ func TestRitualStepShellSystemEdictUsesRoot(t *testing.T) {
 
 // TestCourt_CancelZhengmingDispatch verifies that CancelZhengmingDispatch
 // releases a blocked WaitForZhengming at once: the waiter returns
-// ErrZhengmingDismissed, not a generic context error, and a later answer finds
-// no waiter.
+// ErrZhengmingDismissed, and a later answer finds no waiter.
 func TestCourt_CancelZhengmingDispatch(t *testing.T) {
 	db := setupMinisterTestDB(t)
 	cfg := config.DefaultCourtConfig()

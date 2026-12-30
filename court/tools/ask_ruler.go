@@ -24,7 +24,7 @@ const (
 	AnswerApproveIntent     = "Approve intent"
 	AnswerCancelEdict       = "Cancel edict"
 	AnswerReject            = "Reject"
-	AnswerChat              = "Chat" // Client-side chat option; not a dismissal
+	AnswerChat              = "Chat" // Client-side chat option
 	AnswerApproveAndProceed = "Approve and proceed"
 	AnswerLetMeClarify      = "Let me clarify"
 )

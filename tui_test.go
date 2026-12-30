@@ -12545,7 +12545,7 @@ func TestIntentApprovalZhengming_TUIRoutingScrollingAndConcurrency(t *testing.T)
 		MinisterID: "chancellor",
 	}})
 	updated = mGateDup.(TUIModel)
-	assert.Len(t, updated.pendingConsentGates, 1, "repeat :gates selection must not queue a second copy")
+	assert.Len(t, updated.yesNoQueue, 1, "repeat :gates selection must not queue a second copy")
 }
 
 func TestIntentApprovalZhengming_DismissesWelcomeAndKeepsFocusOnKeypress(t *testing.T) {
@@ -12873,27 +12873,28 @@ func TestIntentGateConsentOnTheCommandLine(t *testing.T) {
 	}
 }
 
-// TestIntentGateQueuedBehindForeignYesNo is the non-preemption half of the
+// TestIntentGateQueuedBehindYesNo is the non-preemption half of the
 // command-line consent queue: a consent gate arriving while another yes/no
-// prompt owns the line is held, answering that foreign prompt never becomes
-// the gate's answer, and the gate is asked once the line is free.
-func TestIntentGateQueuedBehindForeignYesNo(t *testing.T) {
+// prompt owns the line is held, answering that prompt never becomes the
+// gate's answer, and the gate is asked once the line is free.
+func TestIntentGateQueuedBehindYesNo(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 	mc := &mockCourtClient{}
 	model.court = mc
 
-	// A foreign yes/no prompt (the update confirmation) owns the line.
+	// Another yes/no prompt (the update confirmation) owns the line.
 	model.enterYesNoOrAuto("Update available. Update now?", true)
 	require.True(t, model.commandLine.IsInYesNoMode())
 
 	nm, presentCmd := model.handleCustomMessages(intentGate("queued"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
 	assert.Nil(t, presentCmd, "a gate arriving while the line is busy is held, not shown")
-	assert.Empty(t, model.consentGateShowing, "the gate must not preempt the foreign prompt")
-	require.Len(t, model.pendingConsentGates, 1, "the gate must be queued")
+	assert.False(t, model.showingGate(), "the gate must not preempt the prompt showing on the line")
+	require.Len(t, model.yesNoQueue, 1, "the gate must be queued")
+	assert.Equal(t, "queued", model.yesNoQueue[0].requestID)
 
-	// Answer the foreign prompt through the real key path: y then Enter.
+	// Answer the prompt through the real key path: y then Enter.
 	model, _ = pressKey(t, model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	model, cmd := pressKey(t, model, tea.KeyMsg{Type: tea.KeyEnter})
 	require.NotNil(t, cmd)
@@ -12905,10 +12906,10 @@ func TestIntentGateQueuedBehindForeignYesNo(t *testing.T) {
 	}
 
 	assert.Empty(t, mc.getZhengmingResponses(),
-		"the foreign prompt's y must never become consent for the held gate")
+		"the prompt's y must never become consent for the held gate")
 	assert.Empty(t, mc.getDismissedZhengming(), "the held gate must stay open, not be dismissed")
-	assert.Equal(t, "queued", model.consentGateShowing,
-		"the gate is asked once the foreign prompt's answer is handled")
+	assert.True(t, model.showingGate(), "the gate is asked once the prompt's answer is handled")
+	assert.Equal(t, "queued", model.yesNoQueue[0].requestID)
 	require.True(t, model.commandLine.IsInYesNoMode())
 	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 }
@@ -12928,9 +12929,9 @@ func TestIntentGateQueueKeepsOrderAndNeverReplaces(t *testing.T) {
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
 
 	require.True(t, model.commandLine.IsInYesNoMode())
-	assert.Equal(t, "first", model.consentGateShowing,
-		"the head stays the gate whose question the line is showing")
-	assert.Len(t, model.pendingConsentGates, 2, "a second gate queues, never replaces")
+	assert.True(t, model.showingGate(), "the head stays the gate whose question the line is showing")
+	assert.Equal(t, "first", model.yesNoQueue[0].requestID)
+	assert.Len(t, model.yesNoQueue, 2, "a second gate queues, never replaces")
 
 	// A consent gate is still a Ruler request: the toast counts the queued one.
 	toastSeen := false
@@ -12965,7 +12966,8 @@ func TestIntentGateQueueKeepsOrderAndNeverReplaces(t *testing.T) {
 		2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, "first", mc.getZhengmingResponses()[0].requestID,
 		"the answer resolves the head, never the queued gate")
-	assert.Equal(t, "second", model.consentGateShowing, "the queued gate is asked next")
+	assert.True(t, model.showingGate(), "the queued gate is asked next")
+	assert.Equal(t, "second", model.yesNoQueue[0].requestID)
 	assert.True(t, model.commandLine.IsInYesNoMode())
 	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 }
@@ -12999,12 +13001,13 @@ func TestIntentGateHeldWhileLineBusyShownOnIdle(t *testing.T) {
 
 	nm, _ := model.handleCustomMessages(intentGate("held"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-	assert.Empty(t, model.consentGateShowing, "a gate is held while a TUI mode owns the keyboard")
-	require.Len(t, model.pendingConsentGates, 1, "the gate stays queued")
+	assert.False(t, model.showingGate(), "a gate is held while a TUI mode owns the keyboard")
+	require.Len(t, model.yesNoQueue, 1, "the gate stays queued")
 
 	out, _ := model.handleCustomMessages(ChangeModeMsg{NewMode: "insert"})
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
-	assert.Equal(t, "held", model.consentGateShowing, "the held gate is asked once the line is idle")
+	assert.True(t, model.showingGate(), "the held gate is asked once the line is idle")
+	assert.Equal(t, "held", model.yesNoQueue[0].requestID)
 	require.True(t, model.commandLine.IsInYesNoMode())
 	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 }
@@ -13025,8 +13028,8 @@ func TestIntentGateHeldWhileCommandLineBusy(t *testing.T) {
 	nm, presentCmd := model.handleCustomMessages(intentGate("held"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
 	assert.Nil(t, presentCmd, "a gate is held while the command line carries a command")
-	assert.Empty(t, model.consentGateShowing)
-	require.Len(t, model.pendingConsentGates, 1, "the gate stays queued")
+	assert.False(t, model.showingGate())
+	require.Len(t, model.yesNoQueue, 1, "the gate stays queued")
 
 	// An empty Enter leaves command mode; the line is idle, so the gate shows.
 	out, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -13039,14 +13042,15 @@ func TestIntentGateHeldWhileCommandLineBusy(t *testing.T) {
 			}
 		}
 	}
-	assert.Equal(t, "held", model.consentGateShowing, "the held gate is asked once the line is idle")
+	assert.True(t, model.showingGate(), "the held gate is asked once the line is idle")
+	assert.Equal(t, "held", model.yesNoQueue[0].requestID)
 	require.True(t, model.commandLine.IsInYesNoMode())
 	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 }
 
-// TestHandsoffAutoAnswerNeverBecomesConsent proves the handsoff auto-answer in
-// flight is treated as a foreign yes/no: a consent gate arriving before that
-// answer is handled is held, and the auto-answer is never routed to it.
+// TestHandsoffAutoAnswerNeverBecomesConsent proves a consent gate arriving
+// while a handsoff auto-answer is still in flight is held, and the
+// auto-answer is never routed to it.
 func TestHandsoffAutoAnswerNeverBecomesConsent(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
@@ -13065,16 +13069,17 @@ func TestHandsoffAutoAnswerNeverBecomesConsent(t *testing.T) {
 	// held, not shown, because the line already carries an in-flight answer.
 	nm, presentCmd := model.handleCustomMessages(intentGate("g"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-	assert.Nil(t, presentCmd, "a consent gate is held while a foreign answer is in flight")
-	assert.Empty(t, model.consentGateShowing)
-	require.Len(t, model.pendingConsentGates, 1, "the gate stays queued")
+	assert.Nil(t, presentCmd, "a consent gate is held while a yes/no answer is in flight")
+	assert.False(t, model.showingGate())
+	require.Len(t, model.yesNoQueue, 1, "the gate stays queued")
 
-	// The auto-answer resolves the foreign prompt, not the gate.
+	// The auto-answer resolves the prompt showing on the line, not the gate.
 	out, _ := model.handleCustomMessages(msg)
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
 	assert.Empty(t, mc.getZhengmingResponses(), "handsoff must never approve the Ruler's intent")
-	// Once the foreign answer is handled the line is free and the gate is asked.
-	assert.Equal(t, "g", model.consentGateShowing, "the held gate is asked after the foreign answer")
+	// Once the answer is handled the line is free and the gate is asked.
+	assert.True(t, model.showingGate(), "the held gate is asked after the answer is handled")
+	assert.Equal(t, "g", model.yesNoQueue[0].requestID)
 	require.True(t, model.commandLine.IsInYesNoMode())
 	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 }
@@ -13092,20 +13097,20 @@ func TestGateDismissedFromGatesViewRetiresHeldConsentGate(t *testing.T) {
 	model.Mode = "select"
 	nm, _ := model.handleCustomMessages(intentGate("g"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-	require.Len(t, model.pendingConsentGates, 1, "the gate is held while :gates owns the keyboard")
+	require.Len(t, model.yesNoQueue, 1, "the gate is held while :gates owns the keyboard")
 	model.gateAnsweredRequests = map[string]bool{"g": true}
 
 	// Dismissing it there retires it in the TUI too.
 	out, _ := model.handleCustomMessages(gateDismissedMsg{requestID: "g"})
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
-	assert.Empty(t, model.pendingConsentGates, "a dismissed gate leaves the consent queue")
-	assert.Empty(t, model.consentGateShowing)
+	assert.Empty(t, model.yesNoQueue, "a dismissed gate leaves the yes/no queue")
+	assert.False(t, model.showingGate())
 	assert.False(t, model.gateAnsweredRequests["g"], "a dismissed gate must not resume its session")
 
 	// Back in chat the line must not ask about the retired gate.
 	out, _ = model.handleCustomMessages(ChangeModeMsg{NewMode: "insert"})
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
-	assert.Empty(t, model.consentGateShowing)
+	assert.False(t, model.showingGate())
 	assert.False(t, model.commandLine.IsInYesNoMode(),
 		"the line must never ask about a gate the Court has retired")
 }
@@ -13124,15 +13129,15 @@ func TestTriageRetiresHeldConsentGate(t *testing.T) {
 
 	nm, _ := model.handleCustomMessages(intentGate("g"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-	require.Len(t, model.pendingConsentGates, 1)
+	require.Len(t, model.yesNoQueue, 1)
 
 	// The connecting triage pass reports the retirement; the TUI drops the gate.
 	out, _ := model.handleCustomMessages(court.ZhengmingTriageMsg{
 		Retired: 1, Text: "Zhengming triage: 1 retired — edict ascended x1",
 	})
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
-	assert.Empty(t, model.pendingConsentGates, "a triaged-away gate leaves the consent queue")
-	assert.Empty(t, model.consentGateShowing)
+	assert.Empty(t, model.yesNoQueue, "a triaged-away gate leaves the yes/no queue")
+	assert.False(t, model.showingGate())
 	assert.False(t, model.commandLine.IsInYesNoMode(),
 		"the line must not keep asking about a gate the Court retired")
 }
@@ -13158,19 +13163,20 @@ func TestHandsoffCounterHoldsGateUntilEveryAnswerHandled(t *testing.T) {
 
 	nm, presentCmd := model.handleCustomMessages(intentGate("g"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-	assert.Nil(t, presentCmd, "the gate is held while two foreign answers are in flight")
-	require.Len(t, model.pendingConsentGates, 1)
+	assert.Nil(t, presentCmd, "the gate is held while two yes/no answers are in flight")
+	require.Len(t, model.yesNoQueue, 1)
 
 	// First answer handled: one is still in flight, so the gate stays held.
 	out, _ := model.handleCustomMessages(m1)
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
-	assert.Empty(t, model.consentGateShowing,
+	assert.False(t, model.showingGate(),
 		"one handled answer must not free the line while another is in flight")
 
 	// Last answer handled: the line frees and the gate is asked.
 	out, _ = model.handleCustomMessages(m2)
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
-	assert.Equal(t, "g", model.consentGateShowing, "the gate is asked once every answer is handled")
+	assert.True(t, model.showingGate(), "the gate is asked once every answer is handled")
+	assert.Equal(t, "g", model.yesNoQueue[0].requestID)
 	require.True(t, model.commandLine.IsInYesNoMode())
 	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 }
@@ -13197,13 +13203,15 @@ func TestTriageSweepKeepsGateWhenCourtUnreadableOrPending(t *testing.T) {
 
 			nm, _ := model.handleCustomMessages(intentGate("g"))
 			model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-			require.Equal(t, "g", model.consentGateShowing, "test setup: the gate is showing")
+			require.True(t, model.showingGate(), "test setup: the gate is showing")
+			require.Equal(t, "g", model.yesNoQueue[0].requestID)
 
 			out, _ := model.handleCustomMessages(court.ZhengmingTriageMsg{Retired: 1, Text: "triage"})
 			model = func() *TUIModel { u := out.(TUIModel); return &u }()
-			require.Len(t, model.pendingConsentGates, 1,
+			require.Len(t, model.yesNoQueue, 1,
 				"%s must not drop the gate — the Court gave no evidence of retirement", tc.name)
-			assert.Equal(t, "g", model.consentGateShowing, "the gate stays on the line")
+			assert.True(t, model.showingGate(), "the gate stays on the line")
+			assert.Equal(t, "g", model.yesNoQueue[0].requestID)
 			assert.True(t, model.commandLine.IsInYesNoMode(),
 				"the question stays answerable, never silently closed")
 		})
@@ -13224,12 +13232,12 @@ func TestGateDismissFailureKeepsHeldConsentGate(t *testing.T) {
 
 	nm, _ := model.handleCustomMessages(intentGate("g"))
 	model = func() *TUIModel { u := nm.(TUIModel); return &u }()
-	require.Len(t, model.pendingConsentGates, 1)
+	require.Len(t, model.yesNoQueue, 1)
 	model.gateAnsweredRequests = map[string]bool{"g": true}
 
 	out, _ := model.handleCustomMessages(gateDismissedMsg{requestID: "g", err: errors.New("already retired elsewhere")})
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
-	assert.Len(t, model.pendingConsentGates, 1, "a failed dismissal leaves the gate queued")
+	assert.Len(t, model.yesNoQueue, 1, "a failed dismissal leaves the gate queued")
 	assert.True(t, model.gateAnsweredRequests["g"], "a failed dismissal must not clear the resume mark")
 	assert.False(t, model.commandLine.IsInYesNoMode(),
 		"the line stays idle while :gates still owns the keyboard")
@@ -13237,15 +13245,16 @@ func TestGateDismissFailureKeepsHeldConsentGate(t *testing.T) {
 	// Back in chat the gate is still asked — the Court never retired it.
 	out, _ = model.handleCustomMessages(ChangeModeMsg{NewMode: "insert"})
 	model = func() *TUIModel { u := out.(TUIModel); return &u }()
-	assert.Equal(t, "g", model.consentGateShowing, "the still-pending gate is asked on return to chat")
+	assert.True(t, model.showingGate(), "the still-pending gate is asked on return to chat")
+	assert.Equal(t, "g", model.yesNoQueue[0].requestID)
 	require.True(t, model.commandLine.IsInYesNoMode())
 	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion)
 }
 
-// TestDismissedBehavesLikeNoForEveryForeignPrompt proves the dismissed bit is
+// TestDismissedBehavesLikeNoForEveryPrompt proves the dismissed bit is
 // only ever read by the consent gate: every other yes/no prompt treats a
 // dismissal exactly as it has always treated a NO — it starts nothing.
-func TestDismissedBehavesLikeNoForEveryForeignPrompt(t *testing.T) {
+func TestDismissedBehavesLikeNoForEveryPrompt(t *testing.T) {
 	dismissedNo := yesNoResponseMsg{answer: false, dismissed: true}
 
 	t.Run("ritual enact starts nothing", func(t *testing.T) {
@@ -13340,10 +13349,10 @@ func TestDismissedBehavesLikeNoForEveryForeignPrompt(t *testing.T) {
 	})
 }
 
-// TestForeignYesNoDeferredBehindConsentGate proves a foreign yes/no prompt
-// arriving while a consent gate owns the line waits instead of stealing it, so
-// its answer can never be read as consent.
-func TestForeignYesNoDeferredBehindConsentGate(t *testing.T) {
+// TestYesNoHeldBehindConsentGate proves a yes/no prompt arriving while a
+// consent gate owns the line waits instead of stealing it, so its answer can
+// never be read as consent.
+func TestYesNoHeldBehindConsentGate(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 
@@ -13352,12 +13361,14 @@ func TestForeignYesNoDeferredBehindConsentGate(t *testing.T) {
 	require.True(t, model.commandLine.IsInYesNoMode())
 
 	cmd := model.enterYesNoOrAuto("Allow `ls` to run?", true)
-	assert.Nil(t, cmd, "a foreign yes/no must not preempt a consent gate")
+	assert.Nil(t, cmd, "a yes/no prompt must not preempt a consent gate")
 	assert.Equal(t, "Seal edict 7's intent?", model.commandLine.yesNoQuestion,
 		"the consent question keeps the line")
-	require.Len(t, model.deferredYesNo, 1, "the foreign prompt is deferred, not dropped")
+	require.Len(t, model.yesNoQueue, 2, "the prompt is queued behind the gate, not dropped")
+	require.Equal(t, "g", model.yesNoQueue[0].requestID, "the gate keeps the head")
+	require.Equal(t, "", model.yesNoQueue[1].requestID)
 
-	// Dismiss the gate: the deferred prompt is asked once no gate remains.
+	// Dismiss the gate: the held prompt is asked once no gate remains.
 	model, msgs := pressConsentKey(t, model, tea.KeyMsg{Type: tea.KeyEsc})
 	dismissedResp, ok := firstConsentAnswer(msgs)
 	require.True(t, ok, "esc must leave the prompt")
@@ -13376,9 +13387,9 @@ func TestForeignYesNoDeferredBehindConsentGate(t *testing.T) {
 		}
 	}
 	assert.Equal(t, "Allow `ls` to run?", model.commandLine.yesNoQuestion,
-		"the deferred foreign prompt is asked once the consent gate is gone")
+		"the held prompt is asked once the consent gate is gone")
 	assert.True(t, model.commandLine.IsInYesNoMode())
-	assert.Empty(t, model.deferredYesNo)
+	assert.Empty(t, model.yesNoQueue)
 }
 
 // TestIntentGateDismissalClearsResumeRequest proves a dismissed gate opened
@@ -13472,7 +13483,7 @@ func TestIntentGateAnsweredFromGatesResumesSession(t *testing.T) {
 	assert.Equal(t, tools.AnswerApproveIntent, mc.getZhengmingResponses()[0].answer)
 	assert.False(t, model.gateAnsweredRequests["zm-e44"],
 		"answering consumes the resume mark")
-	assert.Empty(t, model.consentGateShowing, "the answered gate leaves the queue")
+	assert.False(t, model.showingGate(), "the answered gate leaves the queue")
 	assert.NotNil(t, model.tabs.TabByTarget("e44"),
 		"answering from :gates resumes the asking session's tab")
 	if chat := model.tabs.ChatByTab("e44"); chat != nil {
