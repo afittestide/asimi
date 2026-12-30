@@ -5225,19 +5225,18 @@ func TestRitualPauseAbort(t *testing.T) {
 	}
 }
 
-// TestRitualPauseNotRunning verifies that PauseRitual returns true when
-// no step is actively running — the pause channel sits ready for the
-// between-step check.
+// TestRitualPauseNotRunning verifies that PauseRitual refuses a channel with no
+// live ritual goroutine: a pause channel without a goroutine is a phantom that
+// :continue could never unblock (it would report a resume that never happens).
 func TestRitualPauseNotRunning(t *testing.T) {
 	db := setupRitualTestDB(t)
 
 	registry := NewRitualRegistry()
 	runner := NewRitualRunner(registry, nil, nil, db, nil, nil, repo.RepoInfo{})
 
-	assert.True(t, runner.PauseRitual("e999"), "PauseRitual should return true when no step is running")
-	assert.False(t, runner.PauseRitual("e999"), "PauseRitual should return false when already paused")
-	assert.True(t, runner.ResumeRitual("e999"), "ResumeRitual should return true when something is paused")
-	assert.False(t, runner.ResumeRitual("e999"), "ResumeRitual should return false when nothing is paused")
+	assert.False(t, runner.PauseRitual("e999"), "PauseRitual must refuse a channel with no live ritual goroutine")
+	assert.Nil(t, runner.pauseChannel("e999"), "no phantom pause channel may be created")
+	assert.False(t, runner.ResumeRitual("e999"), "ResumeRitual returns false when nothing is paused")
 }
 
 // Ported from PR #135 (Nanook contribution): verify cmd_running/cmd_done

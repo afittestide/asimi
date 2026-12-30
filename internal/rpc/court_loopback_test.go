@@ -40,6 +40,9 @@ type fakeCourt struct {
 	clears           []string
 	pauses           []string
 	resumes          []string
+	parks            []string
+	unpauses         []string
+	continueKeys     []storage.EdictKey
 	ensuredWorktrees []uint   // edict IDs passed to EnsureEdictWorktree
 	messages         []string // "target/role/content"
 	ctxFiles         []string // "target/path/content"
@@ -353,6 +356,32 @@ func (f *fakeCourt) ResumeRitual(channelID string) bool {
 	defer f.mu.Unlock()
 	f.resumes = append(f.resumes, channelID)
 	return true
+}
+
+func (f *fakeCourt) ParkRitual(channelID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.parks = append(f.parks, channelID)
+	return true
+}
+
+func (f *fakeCourt) UnpauseRitual(channelID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unpauses = append(f.unpauses, channelID)
+	return true
+}
+
+func (f *fakeCourt) ContinueEdict(key storage.EdictKey) court.ContinueResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.continueKeys = append(f.continueKeys, key)
+	return court.ContinueResult{
+		Status:     court.ContinueResumedExecution,
+		RitualName: "castle-siege",
+		Step:       2,
+		Message:    "resuming castle-siege from step 2",
+	}
 }
 
 func (f *fakeCourt) CancellableStreamCtx(_ string) context.Context {
@@ -704,6 +733,39 @@ func TestCourtRPCLoopback(t *testing.T) {
 	impl.mu.Lock()
 	if len(impl.resumes) != 1 || impl.resumes[0] != "e633" {
 		t.Errorf("resumes = %v", impl.resumes)
+	}
+	impl.mu.Unlock()
+
+	// ParkRitual / UnpauseRitual round-trip: the park gesture and the abort
+	// path's unpause are distinct methods on the wire.
+	if !client.ParkRitual("e633") {
+		t.Error("ParkRitual(e633) = false")
+	}
+	impl.mu.Lock()
+	if len(impl.parks) != 1 || impl.parks[0] != "e633" {
+		t.Errorf("parks = %v", impl.parks)
+	}
+	impl.mu.Unlock()
+
+	if !client.UnpauseRitual("e633") {
+		t.Error("UnpauseRitual(e633) = false")
+	}
+	impl.mu.Lock()
+	if len(impl.unpauses) != 1 || impl.unpauses[0] != "e633" {
+		t.Errorf("unpauses = %v", impl.unpauses)
+	}
+	impl.mu.Unlock()
+
+	// ContinueEdict round-trip: the key crosses the wire and the Court's
+	// ContinueResult (status, ritual name, step, message) comes back intact.
+	res := client.ContinueEdict(storage.EdictKey{ID: 633, Username: "alice", Project: "asimi"})
+	if res.Status != court.ContinueResumedExecution || res.RitualName != "castle-siege" ||
+		res.Step != 2 || res.Message != "resuming castle-siege from step 2" {
+		t.Errorf("ContinueEdict round-trip = %+v", res)
+	}
+	impl.mu.Lock()
+	if len(impl.continueKeys) != 1 || impl.continueKeys[0].ID != 633 {
+		t.Errorf("continueKeys = %v", impl.continueKeys)
 	}
 	impl.mu.Unlock()
 

@@ -135,8 +135,25 @@ type Client interface {
 	// ritual goroutine stays alive, waiting for ResumeRitual.
 	PauseRitual(channelID string) bool
 
-	// ResumeRitual resumes a paused ritual on channelID.
+	// ParkRitual parks the edict's whole work on channelID — the ritual
+	// goroutine keeps its step, the execution persists as parked (surviving a
+	// daemon restart), and the edict's lings are parked too. A repeated park
+	// gesture is a no-op, never an abort.
+	ParkRitual(channelID string) bool
+
+	// ContinueEdict answers :continue for an edict: resume its own in-flight
+	// work or surface what the Ruler is being waited on for. It never answers
+	// a gate, never seals and never starts a ritual of a different name.
+	ContinueEdict(key storage.EdictKey) court.ContinueResult
+
+	// ResumeRitual resumes a paused ritual on channelID as :continue does:
+	// the goroutine continues in place and the edict's parked lings are
+	// re-offered.
 	ResumeRitual(channelID string) bool
+
+	// UnpauseRitual unblocks a paused ritual goroutine on channelID without
+	// re-offering lings or lifting a persisted park — the abort paths' resume.
+	UnpauseRitual(channelID string) bool
 
 	// CancellableStreamCtx mints a context registered under channelID
 	// in the server-side cancel registry. Server-side only — used by

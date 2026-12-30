@@ -527,6 +527,11 @@ const (
 	LingInProgress LingStatus = "in_progress"
 	LingDone       LingStatus = "done"
 	LingBlocked    LingStatus = "blocked"
+	// LingParked marks a ling that was interrupted by a deliberate park
+	// (CTRL-C / Esc on the edict's ritual tab). Ignition re-offers parked lings
+	// alongside pending ones; a ling that failed on its own merits stays
+	// in_progress and is never silently retried by :continue.
+	LingParked LingStatus = "parked"
 )
 
 // Ling represents a sub-task or step in an edict's execution plan

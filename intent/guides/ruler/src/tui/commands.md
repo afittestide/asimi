@@ -13,7 +13,7 @@ This is the authoritative command surface — the same list Asimi shows for
 | Command | Action |
 |---------|--------|
 | `:edicts` | Manage edicts (read, enact, seal, resume, cancel) |
-| `:continue` | Resume a paused ritual on the current tab |
+| `:continue` | Resume the edict's interrupted work, or surface what the Ruler is waited on for |
 | `:abort` | Abort a paused ritual on the current tab |
 
 ## Navigation

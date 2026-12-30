@@ -279,6 +279,22 @@ type ResumeRitualResult struct {
 	Resumed bool `msgpack:"resumed"`
 }
 
+type ParkRitualParams struct {
+	ChannelID string `msgpack:"channel_id"`
+}
+
+type ParkRitualResult struct {
+	Parked bool `msgpack:"parked"`
+}
+
+type ContinueEdictParams struct {
+	Key storage.EdictKey `msgpack:"key"`
+}
+
+type ContinueEdictResult struct {
+	Result court.ContinueResult `msgpack:"result"`
+}
+
 type GetSessionExportParams struct {
 	TabTarget string `msgpack:"tab_target"`
 }

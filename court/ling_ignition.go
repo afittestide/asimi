@@ -2,6 +2,7 @@ package court
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -96,14 +97,74 @@ func (s *Court) TriggerLingIgnition(key storage.EdictKey) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Derive a per-edict cancellable context so a park can stop the whole
+	// edict's ling work — not just the ritual goroutine. The context is
+	// registered before the goroutine starts so a park racing ignition still
+	// finds it; it is cleared when the ignition run ends.
+	runCtx, cancel := context.WithCancelCause(ctx)
+	entry := s.setLingCancel(key.ID, cancel)
 	go func() {
+		defer s.clearLingCancel(key.ID, entry)
 		mu := s.lingIgniteLock(key.ID)
 		mu.Lock()
 		defer mu.Unlock()
-		if err := s.igniteLings(ctx, key); err != nil {
+		if err := s.igniteLings(runCtx, key); err != nil {
 			s.logger.Warn("ling ignition failed", "edict_id", key.ID, "error", err)
 		}
 	}()
+}
+
+// lingCancel is one ling ignition run's cancellation handle. The generation
+// number lets a run clear only its OWN entry: a newer run may already own the
+// edict's slot by the time the old goroutine unwinds.
+type lingCancel struct {
+	gen    uint64
+	cancel context.CancelCauseFunc
+}
+
+// setLingCancel registers the cancel func for an edict's current ignition run,
+// returning the entry (and generation) that owns it.
+func (s *Court) setLingCancel(edictID uint, cancel context.CancelCauseFunc) lingCancel {
+	s.lingCancelMu.Lock()
+	defer s.lingCancelMu.Unlock()
+	if s.lingCancels == nil {
+		s.lingCancels = make(map[uint]lingCancel)
+	}
+	s.lingCancelSeq++
+	entry := lingCancel{gen: s.lingCancelSeq, cancel: cancel}
+	s.lingCancels[edictID] = entry
+	return entry
+}
+
+// clearLingCancel removes the cancel func for an edict's ignition run, but
+// only when it is still the one registered — a newer run owns the entry.
+func (s *Court) clearLingCancel(edictID uint, entry lingCancel) {
+	s.lingCancelMu.Lock()
+	defer s.lingCancelMu.Unlock()
+	if s.lingCancels == nil {
+		return
+	}
+	if cur, ok := s.lingCancels[edictID]; ok && cur.gen == entry.gen {
+		delete(s.lingCancels, edictID)
+	}
+}
+
+// cancelLingIgnition cancels the edict's live ling ignition run, if any,
+// attributing the cancellation to cause so the unwinding ling does not report
+// a failure.
+func (s *Court) cancelLingIgnition(edictID uint, cause error) {
+	if s == nil {
+		return
+	}
+	s.lingCancelMu.Lock()
+	entry, ok := s.lingCancels[edictID]
+	if ok {
+		delete(s.lingCancels, edictID)
+	}
+	s.lingCancelMu.Unlock()
+	if ok {
+		entry.cancel(cause)
+	}
 }
 
 // projectRoot returns the Court's main project root, or "" when unset.
@@ -155,7 +216,10 @@ func (s *Court) igniteLings(ctx context.Context, key storage.EdictKey) error {
 
 	units := make([]dagUnit, 0, len(lings))
 	for _, l := range lings {
-		if l.Status != storage.LingPending {
+		// A parked ling is re-offered alongside pending ones: :continue is
+		// the re-offer, and a unit interrupted by a park must run to
+		// completion or be explicitly left pending for a later :continue.
+		if l.Status != storage.LingPending && l.Status != storage.LingParked {
 			continue // already running or done
 		}
 		units = append(units, dagUnit{
@@ -217,14 +281,28 @@ func (s *Court) runLing(ctx context.Context, key storage.EdictKey, u dagUnit, wt
 		return fmt.Errorf("load ling %s: %w", lingID, err)
 	}
 
+	// The edict was parked before this unit started: leave the ling as it is
+	// (pending, re-offerable by a later :continue) and run nothing.
+	if s.lingParked(ctx) {
+		return errLingParked
+	}
+
 	ministerID := ling.Minister
 	if ministerID == "" {
 		ministerID = defaultLingMinister
 	}
+	// fail attributes an error to the park when the run was cancelled by one,
+	// so the ling stays re-offerable instead of being marked failed.
+	fail := func(err error) {
+		if s.lingParked(ctx) {
+			err = errLingParked
+		}
+		s.failLing(key, lingID, ministerID, err)
+	}
 	minister := s.GetMinister(ministerID)
 	if minister == nil {
 		err := fmt.Errorf("minister %q not found", ministerID)
-		s.failLing(key, lingID, ministerID, err)
+		fail(err)
 		return err
 	}
 
@@ -263,7 +341,7 @@ func (s *Court) runLing(ctx context.Context, key storage.EdictKey, u dagUnit, wt
 
 	runner, err := s.lingRunner(ctx, key.ID, repoInfo)
 	if err != nil {
-		s.failLing(key, lingID, ministerID, err)
+		fail(err)
 		return err
 	}
 
@@ -278,7 +356,7 @@ func (s *Court) runLing(ctx context.Context, key storage.EdictKey, u dagUnit, wt
 
 	session, err := CreateSession(minister, minister.Model(), cfg, s.notify, ritualChannelID(key.ID), key)
 	if err != nil {
-		s.failLing(key, lingID, ministerID, err)
+		fail(err)
 		return err
 	}
 	// Always attribute: every ling session stamps its ling_id and minister_id
@@ -287,13 +365,13 @@ func (s *Court) runLing(ctx context.Context, key storage.EdictKey, u dagUnit, wt
 	session.SetLingAttribution(lingID, ministerID)
 	session.SetPersister(s.persister)
 	if _, err := session.AskWithStreaming(ctx, ling.Description, nil); err != nil {
-		s.failLing(key, lingID, ministerID, err)
+		fail(err)
 		return err
 	}
 
 	// Commit the ling's own paths on the edict branch before marking it done.
 	if err := s.commitLing(ctx, key, ling, wtRoot, before); err != nil {
-		s.failLing(key, lingID, ministerID, err)
+		fail(err)
 		return err
 	}
 
@@ -301,7 +379,7 @@ func (s *Court) runLing(ctx context.Context, key storage.EdictKey, u dagUnit, wt
 	if err := s.db.Model(&storage.Ling{}).
 		Where("ling_id = ? AND username = ? AND project = ?", lingID, key.Username, key.Project).
 		Update("status", storage.LingDone).Error; err != nil {
-		s.failLing(key, lingID, ministerID, err)
+		fail(err)
 		return err
 	}
 	s.PublishEvent(key, storage.EventLingCompleted, storage.JSON{
@@ -485,7 +563,45 @@ func (s *Court) sweepLingWorktrees(ctx context.Context, edictID uint) {
 	}
 }
 
+// errLingParked is the cancellation cause attached when a park stops an
+// edict's ling ignition. It marks the interruption as deliberate, so the
+// unwinding ling is left parked rather than reported failed.
+var errLingParked = errors.New("ling interrupted by park")
+
+// lingParked reports whether ctx carries the park cancellation cause: the
+// edict was deliberately parked while this ling's ignition run was live.
+func (s *Court) lingParked(ctx context.Context) bool {
+	return ctx != nil && errors.Is(context.Cause(ctx), errLingParked)
+}
+
+// failLing reports a ling's failure. A ling that was actually running (it had
+// reached in_progress) is marked LingBlocked — failed on its own merits,
+// awaiting the Ruler's decision — so a later park cannot mistake it for live
+// work and :continue never silently retries it. If the failure was the park's
+// cancellation, the ling is marked LingParked instead so a later :continue
+// re-offers it. A ling that never started (a missing minister, a worktree
+// failure) keeps its pending status for a later retry. A deliberately parked
+// ling is not a failure and reports nothing.
 func (s *Court) failLing(key storage.EdictKey, lingID, ministerID string, err error) {
+	var ling storage.Ling
+	loaded := s.db.First(&ling, "ling_id = ?", lingID).Error == nil
+	if loaded && ling.Status == storage.LingParked {
+		s.logger.Info("ling parked, not failed", "ling_id", lingID, "edict_id", key.ID)
+		return
+	}
+	if loaded && errors.Is(err, errLingParked) {
+		s.db.Model(&storage.Ling{}).
+			Where("ling_id = ? AND username = ? AND project = ?", lingID, key.Username, key.Project).
+			Update("status", storage.LingParked)
+		return
+	}
+	if loaded && ling.Status == storage.LingInProgress {
+		if uerr := s.db.Model(&storage.Ling{}).
+			Where("ling_id = ? AND username = ? AND project = ?", lingID, key.Username, key.Project).
+			Update("status", storage.LingBlocked).Error; uerr != nil {
+			s.logger.Warn("failed to mark ling blocked", "ling_id", lingID, "error", uerr)
+		}
+	}
 	s.PublishEvent(key, storage.EventLingFailed, storage.JSON{
 		"ling_id":  lingID,
 		"minister": ministerID,
