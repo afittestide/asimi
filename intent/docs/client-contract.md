@@ -112,11 +112,13 @@ half-heard.
 
 A gate is a question the Court cannot proceed without. Its class comes from its
 declared `kind` — never from an option's position, never from the question's
-wording. A consent gate is answered in two deliberate steps — choose `y` or `n`, then
-Enter — with the pending choice visible before it is committed. A bare Enter
-cannot answer it, and the refusal is legible. A prompt the Court retired
-(dismissed) is never an answer and must never be rendered as the Ruler having
-spoken, nor as a cancellation.
+wording. A consent gate is answered in two deliberate steps: an arming choice —
+approve or cancel — that is visible, then a separate deliberate commit. A
+commit with nothing armed must not answer it, and the refusal must be legible.
+A prompt the Court retired (dismissed) is never an answer and must never be
+rendered as the Ruler having spoken, nor as a cancellation. How a client arms,
+commits, and dismisses is that client's to define — see
+[tui-architecture.md](tui-architecture.md) for how the TUI implements it.
 
 ### 1.8 Power passes only through the mandate
 
@@ -286,7 +288,7 @@ A gate's class is its declared `kind`, never an option's position:
 
 | `kind` | Purpose | Auto-answerable |
 |---|---|---|
-| `intent_approval` | The Ruler's consent to an intent, asked on the command line as a yes/no question. | **Never.** |
+| `intent_approval` | The Ruler's consent to an intent, asked deliberately in two steps: an arming choice (approve or cancel), then a separate commit. (§5.3) | **Never.** |
 | `edict_suggestion` | A proposed new edict. | by declared rule |
 | `edict_replacement` | A proposed replacement edict. | by declared rule |
 | `proposal` | A general proposal (e.g. tool classification). | by declared rule |
@@ -373,11 +375,14 @@ Gates are the Ruler's sovereignty made operational. Four rules are normative.
 1. **Class comes from `kind`.** Never from option index, never from wording. A
    `.kind`-blind client once turned a bare Enter into a Ruler seal (e1138).
 2. **Consent requires a deliberate answer.** An intent-approval gate is
-   answered in two steps: a pending choice — `y` to approve, `n` to cancel —
-   then Enter commits it. The pending choice MUST be visible before Enter
-   commits. A bare Enter MUST NOT answer the gate, and the refusal MUST be
-   legible. Dismissal (`Esc`/`ctrl+c`) is never an answer and MUST NOT map to
-   cancellation.
+   answered in two steps: an arming choice — approve or cancel — then a
+   separate deliberate commit. The arming choice MUST be visible before it is
+   committed. A commit with nothing armed MUST NOT answer the gate, and the
+   refusal MUST be legible. Dismissal is never an answer and MUST NOT map to
+   cancellation. How a client arms, commits, and dismisses is that client's to
+   define; the TUI's bindings (`y`/`n`, Enter, `Esc`/`ctrl+c`) are described in
+   [tui-architecture.md](tui-architecture.md) — one implementation is not the
+   definition.
 3. **"Chat" is a client-side option on non-deliberate gates.** A client
    appends a *Chat* option to every non-deliberate question at render time; it
    is not on the wire. Choosing it arms the next typed prompt as that gate's
@@ -428,7 +433,7 @@ the plugins.
 - [ ] Drop chunks for cancelled streams. (§1.5)
 - [ ] Distinguish a replayed terminal ritual event (stale execution identity)
       from the live tab's result. (§4.6)
-- [ ] Render gates by `kind`; refuse bare Enter on every deliberate gate — a deliberate y/n then Enter, with a legible refusal. (§5.3)
+- [ ] Render gates by `kind`; answer every deliberate gate in two steps — a visible arming choice, then a separate commit; a bare commit must not answer, and the refusal must be legible. (§5.3)
 - [ ] Serve the approval and editor requests. (§4.8)
 - [ ] On reconnect, compare instance identity before resubmitting a prompt.
       (§5.2)
