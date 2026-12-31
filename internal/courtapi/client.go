@@ -115,7 +115,9 @@ type Client interface {
 	//
 	// Deprecated: use SetContext. ConfigureModel only works in the
 	// same process because it takes a bifrost.LLMProvider pointer.
-	ConfigureModel(client court.LLMProvider, config *court.SessionConfig, repoInfo repo.RepoInfo)
+	// Returns an error when a minister's `model:` names an unconfigured
+	// provider (edict 34).
+	ConfigureModel(client court.LLMProvider, config *court.SessionConfig, repoInfo repo.RepoInfo) error
 
 	// Snapshots for the court debug view.
 	TakeSnapshot() court.Snapshot

@@ -165,6 +165,7 @@ roster:
 | `out` | string | Output format template |
 | `on_failure` | string | Action on failure: `retry`, `goto`, `zhengming` |
 | `on_failure_target` | string | Target step name for `goto` |
+| `model` | string | Pins this step to its own `<provider>/<model>` (e.g. `anthropic/claude-sonnet-5-5`), split on the first slash because some model IDs contain slashes. Wins over the minister's `model` in `ministers.yaml`, which in turn wins over the configured provider/model |
 | `effort` | string | Reasoning effort for this step: `low`, `medium`, or `high`. Only set when the step declares an `effort:` key; a step with no `effort:` key inherits the user-configured default (from `[llm] reasoning_effort` / `--reasoning-effort` / `ASIMI_REASONING_EFFORT`, or the provider default if unset). Forwarded as `reasoning_effort` to providers that support it (e.g. Fireworks Kimi K2). |
 
 ---

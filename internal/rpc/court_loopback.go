@@ -46,11 +46,11 @@ func (l *LoopbackCourt) GetMinister(id string) court.Minister {
 // ConfigureModel delegates to the local court. The LLM provider
 // cannot cross a wire; this method stays in-process until bifrost
 // initialisation moves to the daemon side.
-func (l *LoopbackCourt) ConfigureModel(client court.LLMProvider, config *court.SessionConfig, repoInfo repo.RepoInfo) {
+func (l *LoopbackCourt) ConfigureModel(client court.LLMProvider, config *court.SessionConfig, repoInfo repo.RepoInfo) error {
 	if l.Local == nil {
-		return
+		return nil
 	}
-	l.Local.ConfigureModel(client, config, repoInfo)
+	return l.Local.ConfigureModel(client, config, repoInfo)
 }
 
 // CancellableStreamCtx is server-side machinery; the TUI never calls

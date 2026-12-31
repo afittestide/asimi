@@ -23,6 +23,7 @@ import (
 	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/internal"
 	"github.com/afittestide/asimi/internal/config"
+	"github.com/afittestide/asimi/internal/ministers"
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/internal/utils"
@@ -2436,6 +2437,19 @@ func (r *RitualRunner) executeMinisterStep(ctx context.Context, exec *RitualExec
 	// rather than forcing a hard-coded "medium".
 	if step.Effort != "" {
 		actSession.ReasoningEffort = step.Effort
+	}
+
+	// Same precedence shape for `model:` (edict 34, issue #229): the session
+	// was created with the minister's config — the configured model, or the
+	// minister's own `model:` when its def pins one (ConfigureModel applies
+	// that above the configured model). A step that declares its own
+	// `model:` wins over both.
+	if step.Model != "" {
+		m, err := ministers.SplitMinisterModel(step.Model)
+		if err != nil {
+			return "", fmt.Errorf("step %q: %w", step.Name, err)
+		}
+		actSession.UpdateModel(m.Provider, m.Model)
 	}
 
 	// Load court history into the scratchpad for this step.

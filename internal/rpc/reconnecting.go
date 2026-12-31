@@ -346,10 +346,11 @@ func (rc *ReconnectingClient) GetMinister(id string) court.Minister {
 	return nil
 }
 
-func (rc *ReconnectingClient) ConfigureModel(client court.LLMProvider, config *court.SessionConfig, repoInfo repo.RepoInfo) {
+func (rc *ReconnectingClient) ConfigureModel(client court.LLMProvider, config *court.SessionConfig, repoInfo repo.RepoInfo) error {
 	if rc.local != nil {
-		rc.local.ConfigureModel(client, config, repoInfo)
+		return rc.local.ConfigureModel(client, config, repoInfo)
 	}
+	return nil
 }
 
 func (rc *ReconnectingClient) CancellableStreamCtx(channelID string) context.Context {

@@ -275,6 +275,13 @@ func (s *Court) runLing(ctx context.Context, key storage.EdictKey, u dagUnit, wt
 		clone.Runner = runner
 		cfg = &clone
 	}
+	// A minister whose def pins a `model:` runs on it — the def sits above
+	// the configured model (edict 34). Wired here, not just in ConfigureModel,
+	// because ling sessions are built from the court-level sessionCfg, not
+	// the minister's own config.
+	if def, ok := s.ministerDefs[ministerID]; ok {
+		cfg = MinisterModelConfig(&def, cfg)
+	}
 
 	session, err := CreateSession(minister, minister.Model(), cfg, s.notify, ritualChannelID(key.ID), key)
 	if err != nil {

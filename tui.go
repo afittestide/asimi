@@ -625,7 +625,9 @@ func (m *TUIModel) SetSession(session *court.Session) {
 						return false
 					}(),
 				}
-				m.court.ConfigureModel(model, cfg, repoInfo)
+				if err := m.court.ConfigureModel(model, cfg, repoInfo); err != nil {
+					slog.Error("failed to configure court model", "error", err)
+				}
 			}
 		}
 	} else {

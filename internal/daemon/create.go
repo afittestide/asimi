@@ -175,7 +175,9 @@ func reconfigureModel(ctx context.Context, ct *court.Court, hp types.SetContextP
 		RepoInfo: repoInfo,
 	}
 
-	ct.ConfigureModel(bifrostClient, sessionCfg, repoInfo)
+	if err := ct.ConfigureModel(bifrostClient, sessionCfg, repoInfo); err != nil {
+		return err
+	}
 
 	return nil
 }
