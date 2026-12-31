@@ -784,15 +784,26 @@ func (m *MinisterBase) sendResult(task *Task, result Result) {
 	}
 }
 
-// streamTask creates a session (or reuses existing) and streams the task through the LLM.
+// streamTask creates a session (or reuses the task's existing session) and
+// streams the task through the LLM.
 // This is the unified version used by all ministers via MinisterBase.
-// excludeTools is a list of tool names to exclude from the session (e.g. consult_minister to prevent recursion).
-// TODO: Too many params. Maybe we need a `Task` type?
-func (m *MinisterBase) streamTask(ctx context.Context, work string, key storage.EdictKey, scratchpad string, notify internal.NotifyFunc, existingSession *Session, channelID string, excludeTools []string) (*Session, string, error) {
+// task.ExcludeTools lists tool names to exclude from the session (e.g. consult_minister to prevent recursion).
+func (m *MinisterBase) streamTask(ctx context.Context, task Task) (*Session, string, error) {
+	// streamTask's fallbacks: raw Tasks from direct test callers rely on them.
+	notify := task.Notify
+	if notify == nil {
+		notify = m.notify
+	}
+	channelID := task.ChannelID
+	if channelID == "" && task.Session != nil {
+		channelID = task.Session.ChannelID()
+	}
+
 	var session *Session
 	var output string
 	var err error
 
+	existingSession := task.Session
 	if existingSession != nil {
 		// Reuse existing session for multi-turn conversation
 		session = existingSession
@@ -804,10 +815,10 @@ func (m *MinisterBase) streamTask(ctx context.Context, work string, key storage.
 			sessionChannelID = m.ministerID
 		}
 		session.SetNotify(notify, sessionChannelID)
-		if scratchpad != "" {
-			session.SetScratchpad(scratchpad)
+		if task.Scratchpad != "" {
+			session.SetScratchpad(task.Scratchpad)
 		}
-		output, err = session.AskWithStreaming(ctx, work, nil)
+		output, err = session.AskWithStreaming(ctx, task.Work, nil)
 		if err != nil {
 			return session, "", err
 		}
@@ -821,15 +832,15 @@ func (m *MinisterBase) streamTask(ctx context.Context, work string, key storage.
 		cfg := m.config
 		m.configMu.RUnlock()
 		session, err = CreateSessionWithOpts(m.self, client, cfg, notify, CreateSessionOpts{
-			EdictKey:     key,
+			EdictKey:     task.EdictKey,
 			ChannelID:    channelID,
-			Scratchpad:   scratchpad,
-			ExcludeTools: excludeTools,
+			Scratchpad:   task.Scratchpad,
+			ExcludeTools: task.ExcludeTools,
 		})
 		if err != nil {
 			return nil, "", fmt.Errorf("failed to create %s session: %w", m.ministerID, err)
 		}
-		output, err = session.AskWithStreaming(ctx, work, nil)
+		output, err = session.AskWithStreaming(ctx, task.Work, nil)
 		if err != nil {
 			return session, "", err
 		}
@@ -881,7 +892,7 @@ func (m *MinisterBase) processTask(ctx context.Context, task *Task) {
 
 	if m.Model() != nil {
 		notify(StreamStartMsg{ChannelID: channelID, EdictID: task.EdictKey.ID})
-		session, output, taskErr = m.streamTask(ctx, task.Work, task.EdictKey, task.Scratchpad, notify, task.Session, task.ChannelID, task.ExcludeTools)
+		session, output, taskErr = m.streamTask(ctx, *task)
 		notify(StreamDoneMsg{ChannelID: channelID})
 	} else if m.taskFallback != nil {
 		sealed, taskErr = m.taskFallback(ctx, task)

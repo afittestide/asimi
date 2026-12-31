@@ -2383,7 +2383,7 @@ func TestStreamTask_RitualTaskCreatesOwnSession(t *testing.T) {
 	interactiveMsgCount := len(interactiveSession.Messages())
 
 	// Call streamTask with existingSession=nil (ritual task scenario)
-	session, _, err := base.streamTask(ctx, "ritual work", storage.EdictKey{ID: 42, Username: "testuser", Project: "testproject"}, "# scratch", func(any) {}, nil, "chancellor", nil)
+	session, _, err := base.streamTask(ctx, Task{EdictKey: storage.EdictKey{ID: 42, Username: "testuser", Project: "testproject"}, Work: "ritual work", Scratchpad: "# scratch", Notify: func(any) {}, ChannelID: "chancellor"})
 	require.NoError(t, err)
 
 	// The returned session must NOT be the interactive session
@@ -2410,10 +2410,96 @@ func TestStreamTask_ExistingSessionStillReused(t *testing.T) {
 	existing, err := CreateSession(sage, mockLLM, &SessionConfig{LLM: config.LLMConfig{Provider: "test", Model: "test"}}, func(any) {}, "chancellor")
 	require.NoError(t, err)
 
-	session, _, err := base.streamTask(ctx, "more work", storage.EdictKey{ID: 1, Username: "testuser", Project: "testproject"}, "", func(any) {}, existing, "chancellor", nil)
+	session, _, err := base.streamTask(ctx, Task{EdictKey: storage.EdictKey{ID: 1, Username: "testuser", Project: "testproject"}, Work: "more work", Notify: func(any) {}, Session: existing, ChannelID: "chancellor"})
 	require.NoError(t, err)
 
 	assert.Equal(t, existing, session, "existing session should be reused")
+}
+
+// TestStreamTask_NilNotifyFallsBackToMinisterNotify verifies that when
+// task.Notify is nil, streamTask falls back to the minister's notify
+// (m.notify) instead of panicking on a nil function call.
+func TestStreamTask_NilNotifyFallsBackToMinisterNotify(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	ctx := context.Background()
+
+	mockLLM := mocks.NewLLMProvider()
+	base := NewMinisterBase(db, nil, nil, "testuser", "testproject", nil)
+	base.ministerID = "chancellor"
+	sage := NewChancellor(base)
+	sage.SetMinisterConfig(mockLLM, &SessionConfig{LLM: config.LLMConfig{Provider: "test", Model: "test"}}, repo.RepoInfo{})
+
+	// Set the minister-level notify; the task carries Notify=nil and must
+	// fall back to this one.
+	var mu sync.Mutex
+	var chunkCount int
+	sage.SetNotify(func(msg any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if _, ok := msg.(StreamChunkMsg); ok {
+			chunkCount++
+		}
+	})
+
+	// Notify intentionally nil: streamTask must substitute m.notify.
+	session, _, err := base.streamTask(ctx, Task{
+		EdictKey:  storage.EdictKey{ID: 1, Username: "testuser", Project: "testproject"},
+		Work:      "fallback notify",
+		ChannelID: "chancellor",
+	})
+	require.NoError(t, err)
+	assert.NotNil(t, session)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Positive(t, chunkCount, "m.notify should have received StreamChunkMsgs, proving the nil-Notify fallback to m.notify")
+}
+
+// TestStreamTask_EmptyChannelIDInheritsFromExistingSession verifies that when
+// task.ChannelID is empty and an existing session is provided, streamTask
+// reuses the session's ChannelID for routing stream messages (rather than
+// clobbering it or routing to the minister default).
+func TestStreamTask_EmptyChannelIDInheritsFromExistingSession(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	ctx := context.Background()
+
+	mockLLM := mocks.NewLLMProvider()
+	base := NewMinisterBase(db, nil, nil, "testuser", "testproject", nil)
+	base.ministerID = "chancellor"
+	sage := NewChancellor(base)
+	sage.SetMinisterConfig(mockLLM, &SessionConfig{LLM: config.LLMConfig{Provider: "test", Model: "test"}}, repo.RepoInfo{})
+
+	var mu sync.Mutex
+	var routedIDs []string
+	sage.SetNotify(func(msg any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if m, ok := msg.(StreamChunkMsg); ok {
+			routedIDs = append(routedIDs, m.ChannelID)
+		}
+	})
+
+	// Existing session with its own channel, distinct from ministerID.
+	existing, err := CreateSession(sage, mockLLM, &SessionConfig{LLM: config.LLMConfig{Provider: "test", Model: "test"}}, func(any) {}, "judge")
+	require.NoError(t, err)
+
+	// Notify and ChannelID intentionally zero: streamTask must fall back to
+	// m.notify for delivery and inherit "judge" from the existing session for
+	// routing.
+	session, _, err := base.streamTask(ctx, Task{
+		EdictKey: storage.EdictKey{ID: 1, Username: "testuser", Project: "testproject"},
+		Work:     "inherit channel",
+		Session:  existing,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, existing, session, "existing session should be reused")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotEmpty(t, routedIDs, "should have received at least one StreamChunkMsg")
+	for i, id := range routedIDs {
+		assert.Equal(t, "judge", id, "StreamChunkMsg[%d] should be routed to the session's ChannelID='judge', got '%s'", i, id)
+	}
 }
 
 // TestRunLoop_SlowPromptDoesNotBlockTaskDispatch verifies that a slow prompt
