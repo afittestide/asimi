@@ -124,14 +124,11 @@ type RitualGuard struct {
 	flatlineRunners func(context.Context)
 
 	// Zhengming functions injected by Court
-	waitForZhengming func(ctx context.Context, requestID string) (string, error)
-	requestZhengming func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error)
 	deliverZhengming func(answer ZhengmingAnswer) bool
 
-	// recoveryMu blocks event-driven rituals during recovery prompts
-	recoveryMu       sync.RWMutex
-	recoveryComplete bool
-	recoveryDone     chan struct{}
+	// notices is the raise-time abnormal-state sink. Producers post here when
+	// they learn of an abnormality; the secretary's per-turn hook reads it.
+	notices *noticeSink
 }
 
 // RitualGuardOpts configures a new RitualGuard.
@@ -177,10 +174,8 @@ func NewRitualGuard(opts RitualGuardOpts) *RitualGuard {
 		streamingCtx:     opts.StreamingCtx,
 		cancelRitual:     opts.CancelRitual,
 		version:          opts.Version,
-		waitForZhengming: opts.WaitForZhengming,
-		requestZhengming: opts.RequestZhengming,
-		recoveryDone:     make(chan struct{}),
 		deliverZhengming: opts.DeliverZhengming,
+		notices:          newNoticeSink(),
 		flatlineRunners:  opts.FlatlineRunners,
 	}
 
@@ -198,11 +193,6 @@ func NewRitualGuard(opts RitualGuardOpts) *RitualGuard {
 	rg.ritualRunner.waitZhengming = opts.WaitForZhengming
 	rg.ritualRunner.requestZhengming = opts.RequestZhengming
 	rg.ritualRunner.updateDraftIntent = opts.UpdateDraftIntent
-	// A completed ritual may supersede a pending abort prompt; retire it then,
-	// not only at boot (e1010).
-	rg.ritualRunner.SetRitualCompletedHook(func() {
-		rg.retireSupersededAbortPrompts(context.Background())
-	})
 
 	return rg
 }
@@ -229,38 +219,6 @@ func (rg *RitualGuard) Tasks() chan<- *Task {
 }
 
 // --- Event lifecycle ---
-
-func (rg *RitualGuard) markRecoveryComplete() {
-	rg.recoveryMu.Lock()
-	defer rg.recoveryMu.Unlock()
-	if !rg.recoveryComplete {
-		rg.recoveryComplete = true
-		if rg.recoveryDone != nil {
-			close(rg.recoveryDone)
-		}
-	}
-}
-
-// WaitForRecovery blocks until startup recovery completes (so event-driven
-// rituals will not be skipped by DispatchEvent) or ctx is cancelled.
-func (rg *RitualGuard) WaitForRecovery(ctx context.Context) error {
-	if rg == nil {
-		return nil
-	}
-	rg.recoveryMu.RLock()
-	if rg.recoveryComplete || rg.recoveryDone == nil {
-		rg.recoveryMu.RUnlock()
-		return nil
-	}
-	done := rg.recoveryDone
-	rg.recoveryMu.RUnlock()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
 
 // MatchingRituals returns the names of rituals whose triggers match eventType and payload.
 func (rg *RitualGuard) MatchingRituals(eventType storage.CourtEvent, payload storage.JSON) []string {
@@ -851,6 +809,11 @@ func (rg *RitualGuard) DispatchEvent(event Event) {
 	// Send notification for significant events
 	rg.notifyEvent(event)
 
+	// Raise-time notice: the Court learns here that a ritual died or completed.
+	// This is also the drain-replay path, so a persisted failure replayed after
+	// a restart is posted here — that is the carrier for --event runs.
+	rg.postEventNotice(event)
+
 	// Handle ritual enactment (from chancellor's enact_ritual tool)
 	if event.Type == storage.EventRitualEnacted {
 		ritualName, _ := event.Payload["ritual_name"].(string)
@@ -863,18 +826,8 @@ func (rg *RitualGuard) DispatchEvent(event Event) {
 		rg.startRitual(ritualName, event.EdictKey, inputs)
 		return
 	}
-	// Trigger event-driven rituals (skip if recovery prompts are in progress)
+	// Trigger event-driven rituals
 	eventPayload := storage.JSON(event.Payload)
-	rg.recoveryMu.RLock()
-	recoveryComplete := rg.recoveryComplete
-	rg.recoveryMu.RUnlock()
-	if !recoveryComplete {
-		rituals := rg.ritualRegistry.GetByEventAndPayload(string(event.Type), eventPayload)
-		if len(rituals) > 0 {
-			rg.logger.Debug("skipping event-driven rituals during recovery prompts", "event", event.Type)
-		}
-		return
-	}
 	if rg.ritualRegistry != nil && rg.ritualRunner != nil {
 		rituals := rg.ritualRegistry.GetByEventAndPayload(string(event.Type), eventPayload)
 		sourceRitual, _ := event.Payload["ritual"].(string)
@@ -893,6 +846,55 @@ func (rg *RitualGuard) DispatchEvent(event Event) {
 			inputs["edict_id"] = fmt.Sprint(event.EdictKey.ID)
 			rg.startRitual(ritual.Name, event.EdictKey, inputs)
 		}
+	}
+}
+
+// postEventNotice raises or clears a notice line from a dispatched event.
+// It reads only the event payload — no ledger query.
+func (rg *RitualGuard) postEventNotice(event Event) {
+	ritual, _ := event.Payload["ritual"].(string)
+	execID, _ := event.Payload["execution_id"].(string)
+	if ritual == "" && execID == "" {
+		return
+	}
+	scope := ""
+	if ritual != "" {
+		scope = ritualNoticeScope(event.EdictKey.ID, ritual)
+	}
+
+	switch event.Type {
+	case storage.EventRitualFailed, storage.EventRitualAborted:
+		if execID == "" {
+			return
+		}
+		// The single owner of "this abort no longer stands": a line is never
+		// posted for a failure the Court has already answered.
+		var exec *RitualExecution
+		var found RitualExecution
+		if rg.db != nil {
+			if err := rg.db.First(&found, "id = ? AND username = ? AND project = ?",
+				execID, event.EdictKey.Username, event.EdictKey.Project).Error; err == nil {
+				exec = &found
+			}
+		}
+		if reason, superseded := rg.supersedingCause(event.EdictKey, exec); superseded {
+			rg.logger.Info("skipping notice for superseded execution",
+				"execution_id", execID, "reason", reason)
+			return
+		}
+		what := "failed"
+		if event.Type == storage.EventRitualAborted {
+			what = "aborted"
+		}
+		line := fmt.Sprintf("- e%d %s %s (exec %s)", event.EdictKey.ID, ritual, what, execID)
+		if step, _ := event.Payload["step"].(string); step != "" {
+			line = fmt.Sprintf("- e%d %s %s at step %s (exec %s)", event.EdictKey.ID, ritual, what, step, execID)
+		}
+		rg.notices.addScopedNotice("exec:"+execID, scope, line)
+	case storage.EventRitualCompleted:
+		// The edict's ritual now stands: clear the notices its dead
+		// predecessors left behind.
+		rg.notices.clearScope(scope)
 	}
 }
 
@@ -1332,8 +1334,10 @@ func (rg *RitualGuard) abortRitual(ctx context.Context, exec *RitualExecution, r
 func (rg *RitualGuard) Run(ctx context.Context) {
 	rg.logger.Info("ritual guard started (channel mode)")
 
-	// Start aborted ritual recovery in background so event loop can process zhengming answers
-	go rg.promptForAbortedRituals(ctx)
+	// Reconcile dead executions synchronously before the event loop: the scan
+	// writes the deterministic facts (auto-complete) and posts notices for the
+	// rest. It never blocks on a human answer.
+	rg.reconcileAbortedRituals(ctx)
 
 	// Create ticker for stale ritual scan every 2 minutes. The same tick also
 	// sweeps idle per-edict containers (flatline), so no new goroutine is

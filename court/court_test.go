@@ -9345,3 +9345,51 @@ func setupEdictWorktreeCourt(t *testing.T, dir string) {
 	runGit(t, dir, "add", ".gitignore")
 	runGit(t, dir, "commit", "-q", "-m", "ignore worktrees")
 }
+
+// TestCourt_Start_WiresSecretaryNoticePreprocessor proves the carrier is
+// actually installed by the Court lifecycle: after Start, the secretary's
+// promptPreprocessor prepends the notice block, and the block reflects a
+// notice posted after startup (the per-turn property Scratchpad baking
+// cannot provide). Without this wiring the sink has no reader on the turn
+// path and the report never reaches the Ruler.
+func TestCourt_Start_WiresSecretaryNoticePreprocessor(t *testing.T) {
+	db := setupCourtTestDB(t)
+	cfg := config.DefaultCourtConfig()
+	s := NewCourt(db, cfg, nil, nil)
+	require.NotNil(t, s)
+
+	require.NoError(t, s.Start(context.Background()))
+	t.Cleanup(func() { s.Stop() })
+
+	sec := s.GetMinister("secretary")
+	require.NotNil(t, sec, "secretary must exist")
+	impl, ok := sec.(*ministerImpl)
+	require.True(t, ok, "secretary must be a ministerImpl")
+	require.NotNil(t, impl.promptPreprocessor,
+		"Court.Start must install the notice preprocessor on the secretary")
+
+	// Nothing posted yet: the prompt passes through unchanged.
+	if got := impl.promptPreprocessor(storage.EdictKey{ID: 1}, "hello"); got != "hello" {
+		t.Errorf("preprocessor with empty sink = %q, want the message unchanged", got)
+	}
+
+	// A notice posted after startup must appear on the very next turn.
+	require.NotNil(t, s.noticeSink(), "Court must expose its guard's notice sink")
+	s.noticeSink().AddNotice("incident:xyz", "- incident xyz (high): db down")
+	got := impl.promptPreprocessor(storage.EdictKey{ID: 1}, "hello")
+	if !strings.Contains(got, "--- Court Notices ---") ||
+		!strings.Contains(got, "incident xyz (high): db down") ||
+		!strings.Contains(got, "hello") {
+		t.Errorf("preprocessor = %q, want the notice block prepended to the message", got)
+	}
+}
+
+// TestCourt_noticeSink_NilGuardIsNil pins the accessor guard: a bare Court
+// (created before the guard, as some tests do) must report a nil sink rather
+// than panic, so buildToolRegistry can register tools without one.
+func TestCourt_noticeSink_NilGuardIsNil(t *testing.T) {
+	s := &Court{}
+	if got := s.noticeSink(); got != nil {
+		t.Errorf("noticeSink() = %v, want nil without a ritual guard", got)
+	}
+}

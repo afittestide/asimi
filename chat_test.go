@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/afittestide/asimi/court"
@@ -1625,6 +1627,13 @@ func TestShellCommandResult_CleanedBeforePrefixAndRawHistoryRaw(t *testing.T) {
 // renderUncachedContent reproduces the pre-cache UpdateContent body verbatim,
 // including the indent pass inline, and returns the assembled content. It is
 // the oracle the cached path's viewport must match exactly.
+//
+// The oracle is FROZEN at the padded post-join form (edict 1189):
+// lipgloss.JoinVertical(lipgloss.Left, ...) pads every line to the widest
+// view. The production join no longer pads (branch (a) of edict 1189), so the
+// comparison strips per-line trailing padding from the oracle — see
+// stripLinePadding and oracleViewOf. Never rewrite this to call the new join:
+// that would validate the fast path only against itself.
 func renderUncachedContent(c *ChatComponent) string {
 	var messageViews []string
 	for msgIdx, msg := range c.Messages {
@@ -1668,13 +1677,70 @@ func renderUncachedContent(c *ChatComponent) string {
 // uncachedView renders the oracle content through a copy of the component's
 // viewport (same width/height and scroll behaviour), yielding the exact view a
 // cache-free UpdateContent would have produced.
+//
+// The oracle is the frozen padded JoinVertical form; production joins with a
+// bare newline (branch (a), edict 1189) and keeps each line's own width. The
+// viewport re-pads every line to its content width on render, so the padding
+// difference cannot change the view — trimming the oracle's trailing padding
+// expressess the chosen branch's expected diff without changing what the ruler
+// sees. The exact line-for-line comparison against the padded oracle is
+// assertOraclePaddedForm, used by the criterion-4 test.
 func uncachedView(c *ChatComponent) string {
 	vp := c.Viewport
-	vp.SetContent(renderUncachedContent(c))
+	vp.SetContent(stripLinePadding(renderUncachedContent(c)))
 	if c.AutoScroll && !c.UserScrolled {
 		vp.GotoBottom()
 	}
 	return vp.View()
+}
+
+// stripLinePadding trims per-line trailing spaces from a rendered transcript.
+// Used only for viewport-level comparisons: the viewport re-pads every line to
+// its content width, so the trailing padding the padded oracle join wrote is
+// invisible there.
+func stripLinePadding(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(line, " ")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// assertOraclePaddedForm checks that got is exactly the frozen padded oracle
+// with the join's per-line trailing padding removed and nothing else different
+// (branch (a) of edict 1189).
+//
+// The join padded every line to the widest line of the assembled content, so
+// the check runs in the padded direction: re-padding each line of got to the
+// widest line of got must reproduce the oracle's line byte-for-byte. That
+// makes the comparison unambiguous — trailing spaces that belong to the line
+// itself (a table cell's padding) are part of got, and only the spaces needed
+// to reach the widest width are added back.
+func assertOraclePaddedForm(t *testing.T, oracle, got, what string) {
+	t.Helper()
+	oracleLines := strings.Split(oracle, "\n")
+	gotLines := strings.Split(got, "\n")
+	require.Equal(t, len(oracleLines), len(gotLines),
+		"%s: the unpadded transcript must have the same lines as the padded oracle", what)
+
+	widest := 0
+	for _, line := range gotLines {
+		if w := lipgloss.Width(line); w > widest {
+			widest = w
+		}
+	}
+	paddedLines := 0
+	for i, line := range gotLines {
+		pad := widest - lipgloss.Width(line)
+		if pad > 0 {
+			paddedLines++
+		}
+		want := line + strings.Repeat(" ", pad)
+		require.Equal(t, oracleLines[i], want,
+			"%s: line %d must be the oracle line with only the join's padding removed", what, i)
+	}
+	assert.Positive(t, paddedLines,
+		"%s: the fixture must contain lines shorter than the widest, so the padding difference is exercised", what)
 }
 
 // renderDelta returns how many message bodies the last UpdateContent rendered.
@@ -1996,7 +2062,7 @@ func fullViewportContent(chat *ChatComponent) string {
 func fullUncachedView(chat *ChatComponent) string {
 	vp := chat.Viewport
 	vp.Height = 100000
-	vp.SetContent(renderUncachedContent(chat))
+	vp.SetContent(stripLinePadding(renderUncachedContent(chat)))
 	vp.SetYOffset(0)
 	return vp.View()
 }
@@ -2099,4 +2165,358 @@ func TestUpdateContent_FullTranscriptEquivalenceIgnoresViewportClip(t *testing.T
 	chat.UpdateContent()
 	assert.Equal(t, fullUncachedView(chat), fullViewportContent(chat),
 		"an edit above the fold must still invalidate its cached entry")
+}
+
+// ===== Edict 1189: transcript join, chunk buffer, cache key =====
+//
+// The padding branch chosen is (a) — drop the padding. The transcript join is
+// a bare newline join that measures no line widths and pads no line, so each
+// line keeps its own width. The frozen oracle stays the padded JoinVertical
+// form; the comparison strips the per-line trailing padding it added.
+
+// viewportLinesForTest returns the viewport's own lines, one per element,
+// without the view's width padding: a zero-width viewport emits each line
+// verbatim, and a one-line-high viewport yields a single line per offset.
+// This is how the line-width shape of the joined content is observed.
+func viewportLinesForTest(chat *ChatComponent, indices []int) []string {
+	vp := chat.Viewport
+	vp.Width = 0
+	vp.Height = 1
+	out := make([]string, len(indices))
+	for i, idx := range indices {
+		vp.SetYOffset(idx)
+		out[i] = vp.View()
+	}
+	return out
+}
+
+// TestUpdateContent_JoinDoesNotPadLines covers acceptance criterion 1 for
+// branch (a): the rendered lines keep their own widths and carry no trailing
+// padding. A regression to the padded join makes every line as wide as the
+// widest one, which this test detects on the rendered output.
+func TestUpdateContent_JoinDoesNotPadLines(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+	chat.AppendStringMessage("short")
+	chat.AppendStringMessage("a considerably longer line than the first")
+	chat.AppendStringMessage("mid")
+	chat.UpdateContent()
+
+	require.Equal(t, 3, chat.Viewport.TotalLineCount())
+	lines := viewportLinesForTest(chat, []int{0, 1, 2})
+	assert.Equal(t, "short", lines[0], "a short line must keep its own width, not be padded to the widest")
+	assert.Equal(t, "a considerably longer line than the first", lines[1])
+	assert.Equal(t, "mid", lines[2], "a short line must keep its own width, not be padded to the widest")
+	assert.NotEqual(t, lipgloss.Width(lines[0]), lipgloss.Width(lines[1]),
+		"lines of different content must not all be padded to one width")
+
+	// The full-width viewport frame still pads visually to the viewport width,
+	// so what the ruler sees is unchanged.
+	frame := strings.Split(chat.Viewport.View(), "\n")
+	require.Greater(t, len(frame), 1)
+	assert.Equal(t, chat.Viewport.Width, lipgloss.Width(frame[0]),
+		"the visible frame still spans the viewport width")
+}
+
+// TestUpdateContent_JoinedLinesMatchFrozenOracleWithoutPadding covers
+// acceptance criterion 4: the joined content equals the frozen padded oracle
+// with exactly per-line trailing padding stripped, and nothing else differs.
+func TestUpdateContent_JoinedLinesMatchFrozenOracleWithoutPadding(t *testing.T) {
+	chat := NewChatComponent(80, 20, true)
+	buildRepresentativeChat(chat)
+
+	check := func(what string) {
+		t.Helper()
+		idx := make([]int, chat.Viewport.TotalLineCount())
+		for i := range idx {
+			idx[i] = i
+		}
+		got := strings.Join(viewportLinesForTest(chat, idx), "\n")
+		assertOraclePaddedForm(t, renderUncachedContent(chat), got, what)
+	}
+
+	check("initial render")
+	chat.AddAIChunkOwned(" more streamed text", "ling-a", "forge")
+	chat.UpdateContent()
+	check("after a streamed chunk")
+	chat.AppendShellProgress("git status", "a third line\n")
+	check("after shell progress")
+	chat.SetSize(40, 20)
+	check("at a narrow width")
+	chat.SetSize(110, 20)
+	check("at a wide width")
+}
+
+// buildLiveShapedChat fills a chat with a transcript of the live session's
+// shape (session 64a8f73e038906c9: 1055 messages, ~1.9 MB, longest 42 KB,
+// ~25.6k rendered lines) so the steady-state flush cost can be measured
+// against the tick interval.
+func buildLiveShapedChat(width int) *ChatComponent {
+	chat := NewChatComponent(width, 40, false)
+	chat.Clear()
+	line := strings.Repeat("a", 72) + "\n"
+	for i := 0; i < 1055; i++ {
+		if i == 500 {
+			chat.AppendStringMessage(strings.Repeat(line, 500)) // the 42 KB message
+			continue
+		}
+		chat.AppendStringMessage(strings.Repeat(line, 24))
+	}
+	chat.UpdateContent()
+	return chat
+}
+
+// TestStreamedSession_FlushStaysBelowTickInterval covers acceptance criterion
+// 5: a streamed session shaped like the live one — a ~1.9 MB transcript and a
+// 60 KB AI message growing by chunks — flushes well below the 100 ms tick
+// interval, and the tick cadence never re-arms faster than a flush completes.
+func TestStreamedSession_FlushStaysBelowTickInterval(t *testing.T) {
+	chat := buildLiveShapedChat(120)
+	require.Greater(t, chat.Viewport.TotalLineCount(), 20_000,
+		"the fixture must have the live transcript's ~25k rendered lines")
+
+	const tickInterval = 100 * time.Millisecond
+	// A streamed chunk with word boundaries; 60 KB arrives as 256 chunks.
+	chunk := strings.Repeat("token ", 48) // 288 B
+	chat.AddAIChunkOwned(chunk, "ling-a", "forge")
+	chat.UpdateContent()
+
+	const streamBytes = 60 * 1024
+	flushes := streamBytes / len(chunk)
+	var total, worst time.Duration
+	for i := 0; i < flushes; i++ {
+		chat.AddAIChunkOwned(chunk, "ling-a", "forge")
+		start := time.Now()
+		chat.UpdateContent()
+		d := time.Since(start)
+		total += d
+		if d > worst {
+			worst = d
+		}
+	}
+	mean := total / time.Duration(flushes)
+
+	require.GreaterOrEqual(t, len(chat.Messages[len(chat.Messages)-1].Content), streamBytes,
+		"the streamed message must have grown to ~60 KB")
+	assert.Less(t, mean, tickInterval,
+		"the steady-state flush must stay below the 100 ms tick interval (mean %v)", mean)
+	// The cadence the tick handler derives from the measured flush: a tick
+	// never re-arms faster than a flush completes.
+	pace := renderTickInterval(tickInterval, mean)
+	assert.GreaterOrEqual(t, pace, mean,
+		"the next tick (paced at %v) must not re-arm faster than the flush (%v) that preceded it", pace, mean)
+
+	t.Logf("live-shaped transcript: %d messages, %d lines; %d flushes of %d B: mean %v, worst %v, paced tick %v",
+		len(chat.Messages), chat.Viewport.TotalLineCount(), flushes, len(chunk), mean, worst, pace)
+}
+
+// TestStreamedSession_StreamGarbageIsBounded covers the GC half of acceptance
+// criterion 5: a 5 s stream at 64 KB/s into the live-shaped transcript must
+// stay in the order of the measured 212 MB / 11 GCs, not today's 3112 MB /
+// 188 GCs. Measured with runtime.MemStats TotalAlloc and NumGC.
+func TestStreamedSession_StreamGarbageIsBounded(t *testing.T) {
+	chat := buildLiveShapedChat(120)
+	chunk := strings.Repeat("token ", 13) // 78 B
+	chat.AddAIChunkOwned(chunk, "ling-a", "forge")
+	chat.UpdateContent()
+
+	const totalBytes = 5 * 64 * 1024 // 5 s at 64 KB/s
+	const flushes = 50               // one flush per 100 ms tick
+	perFlush := totalBytes / flushes
+	n := perFlush / len(chunk)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for f := 0; f < flushes; f++ {
+		for i := 0; i < n; i++ {
+			chat.AddAIChunkOwned(chunk, "ling-a", "forge")
+		}
+		chat.UpdateContent()
+	}
+	runtime.ReadMemStats(&after)
+	allocMB := float64(after.TotalAlloc-before.TotalAlloc) / 1e6
+	gcRuns := after.NumGC - before.NumGC
+	t.Logf("5 s stream at 64 KB/s: %.0f MB allocated, %d GC runs (before: 3112 MB / 188 GCs)", allocMB, gcRuns)
+
+	require.GreaterOrEqual(t, len(chat.Messages[len(chat.Messages)-1].Content), totalBytes-len(chunk),
+		"the streamed message must have grown by ~320 KB")
+	assert.Less(t, allocMB, 1000.0,
+		"a 5 s 64 KB/s stream must not allocate like the quadratic path (3112 MB)")
+	assert.Less(t, gcRuns, uint32(60),
+		"a 5 s 64 KB/s stream must not saturate the GC (188 GC runs before)")
+}
+
+// TestAddAIChunkOwned_BufferIsNotQuadratic covers acceptance criterion 2:
+// 4000 × 32 B chunks into a streaming message must not reallocate the
+// accumulated content. Measured in bytes via runtime.MemStats TotalAlloc: the
+// quadratic string concat allocates ~269 MB for the same 125 KB; the growable
+// buffer stays far below 1 MB. Copying a streaming ChatMessage by value and a
+// zero-value ChatMessage must not panic.
+func TestAddAIChunkOwned_BufferIsNotQuadratic(t *testing.T) {
+	const chunks = 4000
+
+	// One 32-byte chunk: 4000 of them yield 128 KB.
+	chunk := strings.Repeat("x", 32)
+
+	measure := func(t *testing.T, drive func(*ChatComponent)) uint64 {
+		t.Helper()
+		chat := NewChatComponent(80, 20, false)
+		chat.Clear()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		drive(chat)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+
+	ai := measure(t, func(chat *ChatComponent) {
+		for i := 0; i < chunks; i++ {
+			chat.AddAIChunkOwned(chunk, "ling-a", "forge")
+		}
+	})
+	thinking := measure(t, func(chat *ChatComponent) {
+		for i := 0; i < chunks; i++ {
+			chat.AddThinkingChunkOwned(chunk, "ling-a", "forge")
+		}
+	})
+	// Criterion 2: ≤ ~1 MB for the same 125 KB (today's quadratic concat is
+	// ~269 MB). Measured 514,896 B, so 1 MiB leaves 2× headroom without
+	// admitting a regression back toward the quadratic path.
+	const limit = 1 << 20
+	assert.LessOrEqual(t, ai, uint64(limit),
+		"AddAIChunkOwned must not reallocate the stream per chunk (got %d bytes for %d KB)", ai, chunks*len(chunk)/1024)
+	assert.LessOrEqual(t, thinking, uint64(limit),
+		"AddThinkingChunkOwned must not reallocate the stream per chunk (got %d bytes)", thinking)
+
+	// Value-copy safety: a streaming message holds a pointer buffer, so
+	// copying it by value (as range loops and append do) must not panic, and
+	// the zero-value ChatMessage must remain usable without a constructor.
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+	for i := 0; i < 10; i++ {
+		chat.AddAIChunkOwned(chunk, "ling-a", "forge")
+	}
+	var copied ChatMessage
+	require.NotPanics(t, func() { copied = chat.Messages[0] })
+	assert.Equal(t, chat.Messages[0].Content, copied.Content)
+	require.Len(t, chat.Messages, 1)
+	// Append must not panic even though it reallocates the slice copying the
+	// streaming message (which holds the pointer buffer).
+	require.NotPanics(t, func() {
+		chat.Messages = append(chat.Messages, ChatMessage{Content: "next", Type: MessageTypeSystem})
+	})
+	var zero ChatMessage
+	require.NotPanics(t, func() {
+		zero.appendContent("chunk")
+	})
+	assert.Equal(t, "chunk", zero.Content, "a zero-value ChatMessage must be usable without a constructor")
+}
+
+// TestChunkPathsKeepContentKeyHonest covers acceptance criterion 3: all five
+// chunk paths change messageBodyKey, the render cache never serves a stale
+// body for the changed message, and Content stays a readable string.
+func TestChunkPathsKeepContentKeyHonest(t *testing.T) {
+	type path struct {
+		name  string
+		drive func(chat *ChatComponent, chunk string)
+	}
+	paths := []path{
+		{"AddAIChunk", func(chat *ChatComponent, chunk string) { chat.AddAIChunk(chunk) }},
+		{"AddAIChunkOwned", func(chat *ChatComponent, chunk string) { chat.AddAIChunkOwned(chunk, "ling-a", "forge") }},
+		{"AddThinkingChunk", func(chat *ChatComponent, chunk string) { chat.AddThinkingChunk(chunk) }},
+		{"AddThinkingChunkOwned", func(chat *ChatComponent, chunk string) { chat.AddThinkingChunkOwned(chunk, "ling-a", "forge") }},
+		{"AppendShellProgress", func(chat *ChatComponent, chunk string) { chat.AppendShellProgress("cmd", chunk) }},
+	}
+
+	for _, p := range paths {
+		t.Run(p.name, func(t *testing.T) {
+			chat := NewChatComponent(80, 20, false)
+			chat.Clear()
+
+			p.drive(chat, "first-")
+			chat.UpdateContent()
+			require.Len(t, chat.Messages, 1)
+			idx := len(chat.Messages) - 1
+			beforeKey := chat.messageBodyKey(chat.Messages[idx], themeGeneration.Load())
+			beforeContent := chat.Messages[idx].Content
+			beforeView := chat.Viewport.View()
+
+			p.drive(chat, "second-chunk")
+			afterKey := chat.messageBodyKey(chat.Messages[idx], themeGeneration.Load())
+			assert.NotEqual(t, beforeKey, afterKey,
+				"%s must change the message body key", p.name)
+			assert.Equal(t, beforeContent+"second-chunk", chat.Messages[idx].Content,
+				"%s must keep Content a readable string carrying the streamed text", p.name)
+
+			chat.UpdateContent()
+			view := chat.Viewport.View()
+			assert.NotEqual(t, beforeView, view,
+				"%s must not serve a stale cached body", p.name)
+			assert.Contains(t, view, "second-chunk",
+				"%s: the appended text must render", p.name)
+		})
+	}
+}
+
+// TestContentWritePath_ReplaceThenAppendHasNoStaleBuffer covers the seam in
+// the single Content setter path: a message streamed through the growable
+// buffer, then replaced (as finalizeAIMessage and the tool-call handlers do),
+// then streamed again must carry exactly the replacement plus the new chunk —
+// the buffer must never resurrect the pre-replacement bytes.
+func TestContentWritePath_ReplaceThenAppendHasNoStaleBuffer(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+
+	// Two appends so the message actually holds a live growable buffer.
+	chat.AddAIChunkOwned("streamed-prefix-", "ling-a", "forge")
+	chat.AddAIChunkOwned("that-is-long", "ling-a", "forge")
+	require.Len(t, chat.Messages, 1)
+	m := &chat.Messages[0]
+	require.Equal(t, "streamed-prefix-that-is-long", m.Content)
+	require.NotNil(t, m.buf, "a streamed message must hold its growable buffer")
+
+	m.setContent("short")
+	assert.Equal(t, "short", m.Content, "setContent must replace the content")
+	assert.Nil(t, m.buf, "setContent must drop the streaming buffer")
+
+	m.appendContent("-chunk")
+	assert.Equal(t, "short-chunk", m.Content,
+		"an append after a replace must start from the replacement, not the stale buffer")
+
+	// The same seam through the public chunk paths: the AI stream is finalized
+	// (a replace), then another chunk arrives for the same owner.
+	chat.AddAIChunkOwned("finished ", "ling-a", "forge")
+	chat.AddAIChunkOwned("body", "ling-a", "forge")
+	finalizeAIMessage(&chat.Messages[len(chat.Messages)-1])
+	chat.AddAIChunkOwned(" tail", "ling-a", "forge")
+	last := chat.Messages[len(chat.Messages)-1]
+	assert.NotContains(t, last.Content, "finished bodyfinished",
+		"the finalized body must not be duplicated by a stale buffer")
+}
+
+// TestContentWritePath_ValueCopySharesNoStaleBytes: ChatMessage is copied by
+// value all over the hot flush, so a copied streaming message shares the
+// pointer-held buffer. Appending through the copy must never make the original
+// read (or append onto) the copy's bytes — the length guard in writeContent
+// rebuilds from Content when the buffer has moved on.
+func TestContentWritePath_ValueCopySharesNoStaleBytes(t *testing.T) {
+	chat := NewChatComponent(80, 20, false)
+	chat.Clear()
+	chat.AddAIChunkOwned("hello", "ling-a", "forge")
+	chat.AddAIChunkOwned(" world", "ling-a", "forge")
+	require.Len(t, chat.Messages, 1)
+	require.NotNil(t, chat.Messages[0].buf, "the streamed message must hold its growable buffer")
+
+	copied := chat.Messages[0]
+	copied.appendContent("!")
+	assert.Equal(t, "hello world!", copied.Content)
+
+	// The original's Content must be untouched, and its next append must not
+	// continue the copy's private suffix.
+	require.Equal(t, "hello world", chat.Messages[0].Content,
+		"appending through a value copy must not change the original's Content")
+	chat.Messages[0].appendContent("?")
+	assert.Equal(t, "hello world?", chat.Messages[0].Content,
+		"the original's buffer must be rebuilt from its own Content after a copy diverged")
 }

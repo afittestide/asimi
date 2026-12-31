@@ -1071,10 +1071,9 @@ func (r *RitualRunner) getInfrastructureTemplates(ctx context.Context, exec *Rit
 	// (toml rejects duplicates, just rejects malformed recipes), so we do the
 	// boilerplate substitution deterministically here.
 	//
-	// Slug precedence: injected projectSlug from config (set explicitly by the user
-	// via the :init prompt or the project's asimi.conf) → git remote slug →
-	// "local" as a last-ditch fallback. The config value is the source of truth
-	// because the user may have set it before any git remote was configured.
+	// Slug precedence: the resolver's project slug from the checkout →
+	// git remote slug → "local" as a last-ditch fallback. Scope is derived
+	// from the checkout, never from a committed [court] project (edict 1005).
 	r.cfgMu.RLock()
 	slug := r.projectSlug
 	r.cfgMu.RUnlock()
@@ -1088,8 +1087,6 @@ func (r *RitualRunner) getInfrastructureTemplates(ctx context.Context, exec *Rit
 		fmt.Sprintf(`PROJECT_NAME := "%s"`, slug), 1)
 	asimiConf := strings.Replace(config.DefaultConfContent(), `image_name = ""`,
 		fmt.Sprintf(`image_name = "localhost/asimi/sandbox/%s:latest"`, slug), 1)
-	asimiConf = strings.Replace(asimiConf, `project = ""`,
-		fmt.Sprintf(`project = "%s"`, slug), 1)
 
 	// Write embedded templates to project root.
 	// All paths are prefixed with ProjectRoot via filepath.Join so os.Stat and

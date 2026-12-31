@@ -608,3 +608,35 @@ func toolProjectRoot(tool Tool) string {
 	}
 	return ""
 }
+
+// TestRegisterExtraTools_CreateIncidentCarriesNoticeSink proves the incident
+// producer is actually wired in production registration: registerExtraTools
+// must hand opts.NoticeSink to CreateIncidentTool, so a create_incident call
+// posts a notice line and resolve_incident clears it (e1149 acceptance 4).
+// Without the threading, the tool runs with a nil sink and silently posts
+// nothing.
+func TestRegisterExtraTools_CreateIncidentCarriesNoticeSink(t *testing.T) {
+	sink := newRecordingNoticeSink()
+	r := NewToolRegistry()
+	RegisterBuiltinTools(r, ToolRegistrationOpts{
+		Ctx:        testCtx(),
+		NoticeSink: sink,
+	})
+
+	var createTool Tool
+	for _, tool := range r.ExtraTools("secretary", []string{"create_incident", "resolve_incident"}) {
+		if tool.Name() == "create_incident" {
+			createTool = tool
+		}
+	}
+	if createTool == nil {
+		t.Fatal("create_incident extra tool not registered")
+	}
+	ct, ok := createTool.(CreateIncidentTool)
+	if !ok {
+		t.Fatalf("create_incident resolved to %T, want CreateIncidentTool", createTool)
+	}
+	if ct.Notices == nil {
+		t.Fatal("create_incident was registered with a nil NoticeSink: production registration must thread opts.NoticeSink")
+	}
+}

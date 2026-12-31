@@ -615,6 +615,7 @@ func (s *Court) buildToolRegistry() *tools.ToolRegistry {
 		RitualLauncher:     ritualLauncher,
 		LingIgniter:        s,
 		MinisterIDs:        ministerIDs,
+		NoticeSink:         s.noticeSink(),
 		// The Court implements tools.ZhengmingDisposer so a minister can close
 		// a superseded prompt without direct SQL (e1010).
 		ZhengmingDisposer: s,
@@ -770,6 +771,22 @@ func (s *Court) Start(ctx context.Context) error {
 					return "None loaded\n"
 				}
 				return s.GetRitualRegistry().Summaries()
+			})
+		}
+		// The abnormal-state notice block rides the per-prompt hook, not the
+		// Scratchpad: the Scratchpad is rendered once at session creation and
+		// would be stale on a resumed session — precisely when a notice matters.
+		if base, ok := ch.(interface {
+			SetPromptPreprocessor(func(storage.EdictKey, string) string)
+		}); ok {
+			base.SetPromptPreprocessor(func(_ storage.EdictKey, message string) string {
+				if s.ritualGuard == nil {
+					return message
+				}
+				if block := s.ritualGuard.notices.noticeBlock(); block != "" {
+					return block + "\n\n" + message
+				}
+				return message
 			})
 		}
 	}
@@ -1422,20 +1439,21 @@ func CreateEdictForTestWithSession(db *gorm.DB, intent, sessionID string) (*stor
 	return &edict, nil
 }
 
+// noticeSink returns the Court's raise-time notice sink, or nil when there is
+// no ritual guard (a bare Court in tests).
+func (s *Court) noticeSink() tools.NoticeSink {
+	if s == nil || s.ritualGuard == nil || s.ritualGuard.notices == nil {
+		return nil
+	}
+	return s.ritualGuard.notices
+}
+
 // PublishEvent delegates to RitualGuard.
 func (s *Court) PublishEvent(key storage.EdictKey, eventType storage.CourtEvent, payload storage.JSON) uint {
 	if s == nil || s.ritualGuard == nil {
 		return key.ID
 	}
 	return s.ritualGuard.PublishEvent(key, eventType, payload)
-}
-
-// WaitForRecovery blocks until startup recovery completes or ctx is cancelled.
-func (s *Court) WaitForRecovery(ctx context.Context) error {
-	if s == nil || s.ritualGuard == nil {
-		return nil
-	}
-	return s.ritualGuard.WaitForRecovery(ctx)
 }
 
 // WaitRitualQuiescence blocks until every ritual goroutine this Court started

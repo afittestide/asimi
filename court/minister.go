@@ -715,6 +715,14 @@ func (m *MinisterBase) SetRitualSummaries(fn func() string) {
 	m.getRitualSummaries = fn
 }
 
+// SetPromptPreprocessor sets the hook that transforms a prompt message before
+// streaming. The Court sets it on the secretary to prepend the abnormal-state
+// notice block on every turn (not in the system prompt, which is frozen at
+// session creation and stale on a resumed session).
+func (m *MinisterBase) SetPromptPreprocessor(fn func(key storage.EdictKey, message string) string) {
+	m.promptPreprocessor = fn
+}
+
 // SetSkills sets the skills hook injected by the Court.
 // fn receives a minister ID and returns a formatted skills index string
 // (empty string when no skills match that minister).

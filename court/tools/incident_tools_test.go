@@ -356,3 +356,62 @@ func TestGetIncidentTool_NotFound(t *testing.T) {
 		t.Error("expected error for nonexistent incident")
 	}
 }
+
+// recordingNoticeSink captures posted notices so the incident tools' producer
+// calls can be asserted without a live Court.
+type recordingNoticeSink struct {
+	added   map[string]string
+	cleared []string
+}
+
+func newRecordingNoticeSink() *recordingNoticeSink {
+	return &recordingNoticeSink{added: make(map[string]string)}
+}
+
+func (s *recordingNoticeSink) AddNotice(key, line string) {
+	s.added[key] = line
+}
+
+func (s *recordingNoticeSink) ClearNotice(key string) {
+	s.cleared = append(s.cleared, key)
+}
+
+// TestIncidentTools_PostAndClearNotice covers acceptance 4: create_incident
+// posts a notice keyed by the incident id carrying severity, and
+// resolve_incident clears it.
+func TestIncidentTools_PostAndClearNotice(t *testing.T) {
+	db := setupIncidentTestDB(t)
+	ctx := context.Background()
+	sink := newRecordingNoticeSink()
+
+	createTool := CreateIncidentTool{
+		Ctx:     ToolContext{DB: db, Username: "testuser", Project: "testproject"},
+		Notices: sink,
+	}
+	if _, err := createTool.Call(ctx, `{"description":"db down","severity":"high"}`); err != nil {
+		t.Fatalf("CreateIncident failed: %v", err)
+	}
+
+	var incident storage.Incident
+	if err := db.First(&incident).Error; err != nil {
+		t.Fatalf("failed to query incident: %v", err)
+	}
+	line, ok := sink.added["incident:"+incident.IncidentID]
+	if !ok {
+		t.Fatalf("create_incident must post under incident:<id>, got %v", sink.added)
+	}
+	if !strings.Contains(line, incident.IncidentID) || !strings.Contains(line, "high") {
+		t.Errorf("notice line = %q, want it to name the id and severity", line)
+	}
+
+	resolveTool := ResolveIncidentTool{
+		Ctx:     ToolContext{DB: db, Username: "testuser", Project: "testproject"},
+		Notices: sink,
+	}
+	if _, err := resolveTool.Call(ctx, `{"incident_id":"`+incident.IncidentID+`","resolution":"restarted"}`); err != nil {
+		t.Fatalf("ResolveIncident failed: %v", err)
+	}
+	if len(sink.cleared) != 1 || sink.cleared[0] != "incident:"+incident.IncidentID {
+		t.Errorf("cleared = %v, want [incident:%s]", sink.cleared, incident.IncidentID)
+	}
+}

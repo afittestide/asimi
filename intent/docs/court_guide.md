@@ -966,14 +966,14 @@ The `Session` also enforces **write protection** — a file must be read via `re
 
 ### Court Settings
 
-Configured in `internal/config/types.go` under `CourtConfig`, set via `.agents/asimi.toml`:
+Configured in `internal/config/types.go` under `CourtConfig`, set via `.agents/asimi.conf`:
 
 ```toml
 [court]
-poll_interval = "5s"             # Ritual Guard polling interval (default: 5s)
 step_idle_timeout = "5m"         # Max silence before aborting a step (default: 5m)
 runner_flatline_timeout = "15m"  # Stop/remove idle per-edict containers (default: 15m; 0 disables)
 max_parallel_lings = 3           # Concurrent lings per edict (default: 3; 0 disables ignition)
+output_limit = 500               # Chars of heavy output fields kept in summary mode (default: 500)
 ```
 
 `step_idle_timeout` is an **idle** timer, not a wall-clock deadline: it resets

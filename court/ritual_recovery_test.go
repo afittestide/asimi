@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/storage"
-	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -20,7 +18,17 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// --- Test helpers for promptForAbortedRituals tests ---
+// testWriter is a simple io.Writer that captures log messages
+type testWriter struct {
+	messages *[]string
+}
+
+func (w *testWriter) Write(p []byte) (n int, err error) {
+	*w.messages = append(*w.messages, string(p))
+	return len(p), nil
+}
+
+// --- Test helpers for ritual reconciliation tests ---
 
 // setupRecoveryTestDB creates a test database with all tables needed for recovery tests.
 func setupRecoveryTestDB(t *testing.T) *gorm.DB {
@@ -60,65 +68,20 @@ func setupRecoveryTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-// mockZhengmingMinister implements Minister plus the zhengming interfaces
-// for use in promptForAbortedRituals tests.
-type mockZhengmingMinister struct {
-	requestZhengmingFn func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error)
-	waitForZhengmingFn func(ctx context.Context, requestID string) (string, error)
-	MinisterBase
-	id string
-}
-
-// newMockZhengmingMinister creates a mock minister with optional zhengming function overrides.
-func newMockZhengmingMinister(requestFn func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error), waitFn func(ctx context.Context, requestID string) (string, error)) *mockZhengmingMinister {
-	return &mockZhengmingMinister{
-		MinisterBase:       MinisterBase{logger: slog.Default()},
-		id:                 "secretary",
-		requestZhengmingFn: requestFn,
-		waitForZhengmingFn: waitFn,
-	}
-}
-
-func (m *mockZhengmingMinister) ID() string              { return m.id }
-func (m *mockZhengmingMinister) SystemPrompt() string    { return "" }
-func (m *mockZhengmingMinister) Tools() []Tool           { return nil }
-func (m *mockZhengmingMinister) Run(ctx context.Context) { <-ctx.Done() }
-
-func (m *mockZhengmingMinister) RequestZhengming(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-	if m.requestZhengmingFn != nil {
-		return m.requestZhengmingFn(ctx, key, questions, priority, callerMinisterID)
-	}
-	return "req-1", nil
-}
-
-func (m *mockZhengmingMinister) WaitForZhengming(ctx context.Context, requestID string) (string, error) {
-	if m.waitForZhengmingFn != nil {
-		return m.waitForZhengmingFn(ctx, requestID)
-	}
-	return "", nil
-}
-
-// newTestRitualGuard creates a RitualGuard wired for promptForAbortedRituals tests.
-func newTestRitualGuard(t *testing.T, db *gorm.DB, getMinister func(id string) Minister, chancellor *mockZhengmingMinister) *RitualGuard {
+// newTestRitualGuard creates a RitualGuard for reconciliation tests.
+func newTestRitualGuard(t *testing.T, db *gorm.DB) *RitualGuard {
 	t.Helper()
 	base := NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil)
-	opts := RitualGuardOpts{
+	return NewRitualGuard(RitualGuardOpts{
 		Base:         base,
-		GetMinister:  getMinister,
 		StreamingCtx: func(string) context.Context { return context.Background() },
-	}
-	if chancellor != nil {
-		opts.RequestZhengming = chancellor.RequestZhengming
-		opts.WaitForZhengming = chancellor.WaitForZhengming
-	}
-	rg := NewRitualGuard(opts)
-	return rg
+	})
 }
 
 // --- Recovery detection tests (RitualRunner.Start) ---
 
 // TestRitualRecoveryDetection tests that aborted executions are detected
-// but Start() starts fresh (zhengming now lives in promptForAbortedRituals).
+// but Start() starts fresh: the startup scan reports it instead of asking.
 func TestRitualRecoveryDetection(t *testing.T) {
 	db := setupRitualTestDB(t)
 
@@ -409,7 +372,7 @@ func TestRitualRecoveryAllStepsComplete(t *testing.T) {
 }
 
 // TestRitualRecoveryWithRetry tests that Start() starts fresh for aborted state
-// even when steps have retries (zhengming now lives in promptForAbortedRituals).
+// even when steps have retries.
 func TestRitualRecoveryWithRetry(t *testing.T) {
 	db := setupRitualTestDB(t)
 
@@ -808,7 +771,7 @@ func TestRitualRecoveryRecoveringMarksCompleted(t *testing.T) {
 	}
 }
 
-// --- skipZhengmingPrompt / RitualStateRecovering tests ---
+// --- legacy RitualStateRecovering / RitualStateDismissed read-only tests ---
 
 // TestSkipZhengmingPrompt_RecoveringState verifies that when a previous execution
 // has state "recovering", the ritual runner skips the zhengming prompt and
@@ -855,23 +818,9 @@ func TestSkipZhengmingPrompt_RecoveringState(t *testing.T) {
 		t.Fatalf("failed to register ritual: %v", err)
 	}
 
-	zhengmingCalled := false
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			zhengmingCalled = true
-			return "req-should-not-be-called", nil
-		},
-		nil,
-	)
-
 	runner := NewRitualRunner(
 		registry,
-		func(id string) Minister {
-			if id == "secretary" {
-				return chancellor
-			}
-			return nil
-		},
+		nil,
 		nil,
 		db,
 		nil,
@@ -890,9 +839,6 @@ func TestSkipZhengmingPrompt_RecoveringState(t *testing.T) {
 	}
 	if exec.CurrentStep != 1 {
 		t.Errorf("expected CurrentStep to be 1, got %d", exec.CurrentStep)
-	}
-	if zhengmingCalled {
-		t.Error("expected RequestZhengming NOT to be called when previous state is 'recovering'")
 	}
 }
 
@@ -970,1227 +916,396 @@ func TestRitualStart_DismissedStateStartsFresh(t *testing.T) {
 	}
 }
 
-// --- promptForAbortedRituals tests ---
+// --- Startup reconciliation: report, don't ask (e1149) ---
 
-// TestPromptForAbortedRituals_NoAbortedRituals verifies that promptForAbortedRituals
-// returns immediately when there are no aborted rituals.
-func TestPromptForAbortedRituals_NoAbortedRituals(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	rg := newTestRitualGuard(t, db, nil, nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	rg.recoveryMu.RLock()
-	if !rg.recoveryComplete {
-		t.Error("expected recoveryComplete to be true after promptForAbortedRituals returns")
+// reconcileFixture creates an edict plus a dead execution on it.
+func reconcileFixture(t *testing.T, db *gorm.DB, intent, execID, ritual string, state RitualState, step int) storage.Edict {
+	t.Helper()
+	edict := storage.Edict{Intent: intent, Username: "testuser", Project: "testproject"}
+	if err := db.Create(&edict).Error; err != nil {
+		t.Fatalf("create edict: %v", err)
 	}
-	rg.recoveryMu.RUnlock()
+	exec := &RitualExecution{
+		ID: execID, RitualName: ritual, EdictID: edict.ID,
+		Username: "testuser", Project: "testproject", State: state, CurrentStep: step,
+	}
+	if err := db.Create(exec).Error; err != nil {
+		t.Fatalf("create execution: %v", err)
+	}
+	return edict
 }
 
-// TestPromptForAbortedRituals_NilDB verifies that promptForAbortedRituals
-// returns safely when db is nil.
-func TestPromptForAbortedRituals_NilDB(t *testing.T) {
+// TestReconcileAbortedRituals_ReportsUnresolvedExecution covers acceptance 3:
+// a dead execution on an open edict is posted as a notice line naming the
+// edict, ritual, incomplete step and execution.
+func TestReconcileAbortedRituals_ReportsUnresolvedExecution(t *testing.T) {
+	db := setupRecoveryTestDB(t)
+	edict := reconcileFixture(t, db, "report me", "exec-unresolved", "swift-strike", RitualStateAborted, 3)
+	for i, status := range []string{"completed", "completed", "completed", "pending"} {
+		if err := db.Create(&RitualStepState{
+			ExecutionID: "exec-unresolved", StepIndex: i, Name: fmt.Sprintf("step%d", i), Status: status,
+		}).Error; err != nil {
+			t.Fatalf("create step state: %v", err)
+		}
+	}
+
+	rg := newTestRitualGuard(t, db)
+	rg.reconcileAbortedRituals(context.Background())
+
+	block := rg.notices.noticeBlock()
+	if !strings.Contains(block, "e"+fmt.Sprint(edict.ID)) ||
+		!strings.Contains(block, "swift-strike") ||
+		!strings.Contains(block, "step 3") ||
+		!strings.Contains(block, "exec-unresolved") {
+		t.Errorf("notice block = %q, want it to name edict, ritual, step and execution", block)
+	}
+
+	// The notice cannot gate: no zhengming row exists, and the edict's derived
+	// status is not blocked (seal_service counts pending zhengming).
+	var pending int64
+	if err := db.Model(&storage.Zhengming{}).Where("edict_id = ?", edict.ID).Count(&pending).Error; err != nil {
+		t.Fatalf("count zhengming: %v", err)
+	}
+	if pending != 0 {
+		t.Errorf("zhengming rows = %d, want 0: a notice writes no prompt", pending)
+	}
+	sealSvc := storage.NewSealService(db)
+	if err := sealSvc.GrantSeal(edict.Key(), "ruler", "intent", storage.JSON{}); err != nil {
+		t.Fatalf("grant ruler intent seal: %v", err)
+	}
+	status, err := sealSvc.GetEdictStatus(edict.Key())
+	if err != nil {
+		t.Fatalf("get edict status: %v", err)
+	}
+	if status == storage.EdictBlocked {
+		t.Errorf("status = %q, want not blocked: a notice must never block an edict", status)
+	}
+}
+
+// TestReconcileAbortedRituals_SkipsSealedCancelledSupersededAndRecorded covers
+// acceptance 3: only unresolved, non-superseded executions are posted.
+func TestReconcileAbortedRituals_SkipsSealedCancelledSupersededAndRecorded(t *testing.T) {
+	db := setupRecoveryTestDB(t)
+	rg := newTestRitualGuard(t, db)
+
+	// Sealed edict → auto-completed, no notice.
+	sealed := reconcileFixture(t, db, "sealed", "exec-sealed", "swift-strike", RitualStateAborted, 1)
+	if err := db.Create(&storage.Seal{
+		SealID: "seal-ruler", EdictID: sealed.ID, Username: "testuser", Project: "testproject",
+		MinisterID: "ruler", Realm: "earth", SealedAt: time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("create seal: %v", err)
+	}
+
+	// Cancelled edict → auto-completed, no notice.
+	cancelled := reconcileFixture(t, db, "cancelled", "exec-cancelled", "swift-strike", RitualStateFailed, 1)
+	if err := db.Model(&storage.Edict{}).Where("id = ?", cancelled.ID).Update("cancelled_at", time.Now()).Error; err != nil {
+		t.Fatalf("cancel edict: %v", err)
+	}
+
+	// Superseded by a later completed execution of the same ritual → no notice.
+	superseded := reconcileFixture(t, db, "superseded", "exec-old", "swift-strike", RitualStateAborted, 1)
+	base := time.Now().Add(-time.Minute)
+	db.Model(&RitualExecution{}).Where("id = ?", "exec-old").Update("created_at", base)
+	if err := db.Create(&RitualExecution{
+		ID: "exec-new", RitualName: "swift-strike", EdictID: superseded.ID,
+		Username: "testuser", Project: "testproject", State: RitualStateCompleted,
+		CreatedAt: base.Add(time.Minute),
+	}).Error; err != nil {
+		t.Fatalf("create later execution: %v", err)
+	}
+
+	// A dismissed or recovering row is a recorded Court decision → no notice.
+	reconcileFixture(t, db, "dismissed", "exec-dismissed", "swift-strike", RitualStateDismissed, 1)
+	reconcileFixture(t, db, "recovering", "exec-recovering", "swift-strike", RitualStateRecovering, 1)
+
+	// A different ritual's completion does not silence this ritual's notice.
+	other := reconcileFixture(t, db, "other ritual", "exec-other", "swift-strike", RitualStateAborted, 2)
+	base2 := time.Now().Add(-time.Minute)
+	db.Model(&RitualExecution{}).Where("id = ?", "exec-other").Update("created_at", base2)
+	if err := db.Create(&RitualExecution{
+		ID: "exec-other-done", RitualName: "other-ritual", EdictID: other.ID,
+		Username: "testuser", Project: "testproject", State: RitualStateCompleted,
+		CreatedAt: base2.Add(time.Minute),
+	}).Error; err != nil {
+		t.Fatalf("create other execution: %v", err)
+	}
+
+	// edict_id = 0 is excluded.
+	if err := db.Create(&RitualExecution{
+		ID: "exec-zero", RitualName: "swift-strike", EdictID: 0,
+		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
+	}).Error; err != nil {
+		t.Fatalf("create zero-edict execution: %v", err)
+	}
+
+	// Another (username, project) is excluded.
+	foreign := storage.Edict{Intent: "foreign", Username: "other", Project: "testproject"}
+	if err := db.Create(&foreign).Error; err != nil {
+		t.Fatalf("create foreign edict: %v", err)
+	}
+	if err := db.Create(&RitualExecution{
+		ID: "exec-foreign", RitualName: "swift-strike", EdictID: foreign.ID,
+		Username: "other", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
+	}).Error; err != nil {
+		t.Fatalf("create foreign execution: %v", err)
+	}
+
+	rg.reconcileAbortedRituals(context.Background())
+
+	block := rg.notices.noticeBlock()
+	for _, want := range []string{"exec-other"} {
+		if !strings.Contains(block, want) {
+			t.Errorf("notice block = %q, want it to contain %q", block, want)
+		}
+	}
+	for _, unwanted := range []string{"exec-sealed", "exec-cancelled", "exec-old", "exec-dismissed", "exec-recovering", "exec-zero", "exec-foreign", "exec-other-done"} {
+		if strings.Contains(block, unwanted) {
+			t.Errorf("notice block = %q, must not contain %q", block, unwanted)
+		}
+	}
+
+	// A live (ruler, intent) seal is not ascension: the aborted execution is
+	// still posted, not auto-completed.
+	intentEdict := reconcileFixture(t, db, "intent seal only", "exec-intent-only", "swift-strike", RitualStateAborted, 1)
+	if err := db.Create(&storage.Seal{
+		SealID: "seal-intent", EdictID: intentEdict.ID, Username: "testuser", Project: "testproject",
+		MinisterID: "ruler", Realm: "intent", SealedAt: time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("create intent seal: %v", err)
+	}
+
+	rg.reconcileAbortedRituals(context.Background())
+
+	if !strings.Contains(rg.notices.noticeBlock(), "exec-intent-only") {
+		t.Errorf("notice block = %q, want the intent-seal-only execution reported", rg.notices.noticeBlock())
+	}
+	var intentExec RitualExecution
+	if err := db.First(&intentExec, "id = ?", "exec-intent-only").Error; err != nil {
+		t.Fatalf("reload intent execution: %v", err)
+	}
+	if intentExec.State == RitualStateCompleted {
+		t.Error("a (ruler, intent) seal must not auto-complete an aborted ritual")
+	}
+
+	// Sealed/cancelled rows moved to completed.
+	for _, id := range []string{"exec-sealed", "exec-cancelled"} {
+		var exec RitualExecution
+		if err := db.First(&exec, "id = ?", id).Error; err != nil {
+			t.Fatalf("reload %s: %v", id, err)
+		}
+		if exec.State != RitualStateCompleted {
+			t.Errorf("%s state = %q, want completed", id, exec.State)
+		}
+	}
+}
+
+// TestReconcileAbortedRituals_EmptySinkRendersNothing covers acceptance 6.
+func TestReconcileAbortedRituals_EmptySinkRendersNothing(t *testing.T) {
+	db := setupRecoveryTestDB(t)
+	rg := newTestRitualGuard(t, db)
+	rg.reconcileAbortedRituals(context.Background())
+	if block := rg.notices.noticeBlock(); block != "" {
+		t.Errorf("noticeBlock() = %q, want empty", block)
+	}
+}
+
+// TestNoticeSink_RenderingAndCap covers acceptance 6: nine notices render as
+// eight lines plus "+1 more".
+func TestNoticeSink_RenderingAndCap(t *testing.T) {
+	s := newNoticeSink()
+	if got := s.noticeBlock(); got != "" {
+		t.Errorf("empty sink block = %q, want empty", got)
+	}
+	for i := 0; i < noticeCap+1; i++ {
+		s.addNotice(fmt.Sprintf("k%d", i), fmt.Sprintf("- line %d", i))
+	}
+	block := s.noticeBlock()
+	if !strings.HasPrefix(block, "--- Court Notices ---") ||
+		!strings.HasSuffix(block, "--- End of Court Notices ---") {
+		t.Errorf("block = %q, want header and footer", block)
+	}
+	lines := strings.Split(block, "\n")
+	count := 0
+	for _, l := range lines {
+		if strings.HasPrefix(l, "- line ") {
+			count++
+		}
+	}
+	if count != noticeCap {
+		t.Errorf("line count = %d, want %d", count, noticeCap)
+	}
+	if !strings.Contains(block, "+1 more") {
+		t.Errorf("block = %q, want \u002b1 more", block)
+	}
+	// The oldest line was dropped.
+	if strings.Contains(block, "- line 0") {
+		t.Errorf("block = %q, oldest line should be dropped", block)
+	}
+	if !strings.Contains(block, fmt.Sprintf("- line %d", noticeCap)) {
+		t.Errorf("block = %q, newest line should be held", block)
+	}
+}
+
+// TestNoticeSink_AddClearAndGuards covers the tools.NoticeSink surface
+// (AddNotice/ClearNotice), the keyed replace, and the empty/nil guards so a
+// producer can post, replace, and resolve without a panic or a stray line.
+func TestNoticeSink_AddClearAndGuards(t *testing.T) {
+	s := newNoticeSink()
+
+	// AddNotice implements the tools.NoticeSink producer entry point.
+	s.AddNotice("incident:abc", "- incident abc (high): db down")
+	if got := s.noticeBlock(); !strings.Contains(got, "incident abc (high): db down") {
+		t.Fatalf("AddNotice did not post its line, block = %q", got)
+	}
+
+	// Same key replaces, never duplicates.
+	s.AddNotice("incident:abc", "- incident abc (high): db down again")
+	block := s.noticeBlock()
+	if strings.Count(block, "- incident abc") != 1 {
+		t.Errorf("keyed replace duplicated the line: %q", block)
+	}
+	if !strings.Contains(block, "db down again") {
+		t.Errorf("keyed replace did not update the line: %q", block)
+	}
+
+	// ClearNotice removes only the named line.
+	s.AddNotice("exec:e1", "- e1 swift-strike aborted (exec e1)")
+	s.ClearNotice("incident:abc")
+	block = s.noticeBlock()
+	if strings.Contains(block, "incident abc") {
+		t.Errorf("ClearNotice left the line behind: %q", block)
+	}
+	if !strings.Contains(block, "exec e1") {
+		t.Errorf("ClearNotice removed an unrelated line: %q", block)
+	}
+	// Clearing an absent key is a no-op, not a panic or a mutation.
+	s.ClearNotice("no-such-key")
+	if got := s.noticeBlock(); got != block {
+		t.Errorf("clearing an absent key changed the block: %q", got)
+	}
+
+	// Empty key/line are ignored and clearScope("") is a no-op.
+	s.addScopedNotice("", "scope", "- ignored")
+	s.addNotice("k", "")
+	s.clearScope("")
+	if strings.Contains(s.noticeBlock(), "- ignored") {
+		t.Errorf("empty key/line must be ignored, block = %q", s.noticeBlock())
+	}
+
+	// Nil-receiver guards: no panic, no output.
+	var nilSink *noticeSink
+	nilSink.addScopedNotice("k", "scope", "- line")
+	nilSink.clearNotice("k")
+	nilSink.clearScope("scope")
+	if got := nilSink.noticeBlock(); got != "" {
+		t.Errorf("nil sink noticeBlock() = %q, want empty", got)
+	}
+}
+
+// TestSupersedingCause_EdictCausesAndNilExec pins the single owner of "this
+// abort no longer stands" on every cause: cancelled, sealed, and the nil-exec
+// (pruned row) case that decides on the edict alone.
+func TestSupersedingCause_EdictCausesAndNilExec(t *testing.T) {
+	t.Run("cancelled edict supersedes", func(t *testing.T) {
+		db := setupRecoveryTestDB(t)
+		rg := newTestRitualGuard(t, db)
+		edict := reconcileFixture(t, db, "cancel me", "exec-cancel", "swift-strike", RitualStateAborted, 1)
+		if err := db.Model(&storage.Edict{}).Where("id = ?", edict.ID).Update("cancelled_at", time.Now()).Error; err != nil {
+			t.Fatalf("cancel edict: %v", err)
+		}
+		var exec RitualExecution
+		if err := db.First(&exec, "id = ?", "exec-cancel").Error; err != nil {
+			t.Fatalf("reload exec: %v", err)
+		}
+		reason, superseded := rg.supersedingCause(edict.Key(), &exec)
+		if !superseded || !strings.Contains(reason, "cancelled") {
+			t.Errorf("supersedingCause = (%q, %v), want cancelled", reason, superseded)
+		}
+	})
+
+	t.Run("live ruler earth seal supersedes", func(t *testing.T) {
+		db := setupRecoveryTestDB(t)
+		rg := newTestRitualGuard(t, db)
+		edict := reconcileFixture(t, db, "seal me", "exec-seal", "swift-strike", RitualStateAborted, 1)
+		if err := db.Create(&storage.Seal{
+			SealID: "seal-earth", EdictID: edict.ID, Username: "testuser", Project: "testproject",
+			MinisterID: "ruler", Realm: "earth", SealedAt: time.Now(),
+		}).Error; err != nil {
+			t.Fatalf("create seal: %v", err)
+		}
+		reason, superseded := rg.supersedingCause(edict.Key(), nil)
+		if !superseded || !strings.Contains(reason, "sealed") {
+			t.Errorf("supersedingCause(nil exec) = (%q, %v), want sealed from the edict alone", reason, superseded)
+		}
+	})
+
+	t.Run("open edict with pruned exec row is not superseded", func(t *testing.T) {
+		db := setupRecoveryTestDB(t)
+		rg := newTestRitualGuard(t, db)
+		edict := reconcileFixture(t, db, "still open", "exec-open", "swift-strike", RitualStateAborted, 1)
+		if reason, superseded := rg.supersedingCause(edict.Key(), nil); superseded {
+			t.Errorf("supersedingCause(nil exec) = (%q, true), want not superseded", reason)
+		}
+	})
+}
+
+// TestReconcileAbortedRituals_NilDBIsNoop pins the nil-db guard: a bare guard
+// with no database must not panic or post.
+func TestReconcileAbortedRituals_NilDBIsNoop(t *testing.T) {
 	base := NewMinisterBase(nil, nil, slog.Default(), "testuser", "testproject", nil)
-	rg := &RitualGuard{
-		MinisterBase: base,
-		getMinister:  nil,
+	rg := NewRitualGuard(RitualGuardOpts{
+		Base:         base,
+		StreamingCtx: func(string) context.Context { return context.Background() },
+	})
+	rg.reconcileAbortedRituals(context.Background())
+	if got := rg.notices.noticeBlock(); got != "" {
+		t.Errorf("nil-db reconcile posted %q, want nothing", got)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	rg.recoveryMu.RLock()
-	if !rg.recoveryComplete {
-		t.Error("expected recoveryComplete to be true even with nil db")
-	}
-	rg.recoveryMu.RUnlock()
 }
 
-// TestPromptForAbortedRituals_NilGetMinister verifies that promptForAbortedRituals
-// returns safely when getMinister is nil.
-func TestPromptForAbortedRituals_NilGetMinister(t *testing.T) {
+// TestReconcileAbortedRituals_StaleRulerSealIsNotAscension: a ruler earth seal
+// invalidated by an intent change (stale_at set) is not ascension, so the dead
+// execution is reported, not auto-completed — the stale_at IS NULL predicate
+// must hold on the notice path too.
+func TestReconcileAbortedRituals_StaleRulerSealIsNotAscension(t *testing.T) {
 	db := setupRecoveryTestDB(t)
-	rg := newTestRitualGuard(t, db, nil, nil)
-
-	abortedExec := &RitualExecution{
-		ID:          "aborted-nil-minister",
-		RitualName:  "test-ritual",
-		EdictID:     1,
-		Username:    "testuser",
-		Project:     "testproject",
-		State:       RitualStateAborted,
-		CurrentStep: 0,
+	rg := newTestRitualGuard(t, db)
+	edict := reconcileFixture(t, db, "stale seal", "exec-stale", "swift-strike", RitualStateAborted, 1)
+	sealSvc := storage.NewSealService(db)
+	if err := sealSvc.GrantSeal(edict.Key(), "ruler", "earth", storage.JSON{}); err != nil {
+		t.Fatalf("grant ruler earth seal: %v", err)
 	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
+	if err := sealSvc.InvalidateSeals(edict.Key()); err != nil {
+		t.Fatalf("invalidate seals: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	rg.reconcileAbortedRituals(context.Background())
 
-	rg.promptForAbortedRituals(ctx)
-
-	rg.recoveryMu.RLock()
-	if !rg.recoveryComplete {
-		t.Error("expected recoveryComplete to be true even with nil getMinister")
+	if block := rg.notices.noticeBlock(); !strings.Contains(block, "exec-stale") {
+		t.Errorf("notice block = %q, want the stale-sealed execution reported", block)
 	}
-	rg.recoveryMu.RUnlock()
-}
-
-// TestPromptForAbortedRituals_AutoCompleteSealedEdict verifies that aborted
-// rituals for sealed edicts are auto-completed without prompting.
-func TestPromptForAbortedRituals_AutoCompleteSealedEdict(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test sealed edict", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	seal := storage.Seal{
-		SealID: "seal-1", EdictID: edict.ID, Username: "testuser",
-		Project: "testproject", MinisterID: "ruler", Realm: "earth", SealedAt: time.Now(),
-	}
-	if err := db.Create(&seal).Error; err != nil {
-		t.Fatalf("failed to create seal: %v", err)
-	}
-
-	abortedExec := &RitualExecution{
-		ID: "aborted-sealed-edict", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	// Even though we don't need the chancellor for auto-completion,
-	// getMinister must be non-nil for promptForAbortedRituals to proceed past the nil check.
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
 	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", "aborted-sealed-edict").Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
+	if err := db.First(&exec, "id = ?", "exec-stale").Error; err != nil {
+		t.Fatalf("reload exec: %v", err)
 	}
-	if exec.State != RitualStateCompleted {
-		t.Errorf("expected state %s, got %s", RitualStateCompleted, exec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_AutoCompleteCancelledEdict verifies that aborted
-// rituals for cancelled edicts are auto-completed without prompting.
-func TestPromptForAbortedRituals_AutoCompleteCancelledEdict(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	now := time.Now()
-	edict := storage.Edict{Intent: "Test cancelled edict", Username: "testuser", Project: "testproject", CancelledAt: &now}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExec := &RitualExecution{
-		ID: "aborted-cancelled-edict", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateFailed, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", "aborted-cancelled-edict").Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateCompleted {
-		t.Errorf("expected state %s, got %s", RitualStateCompleted, exec.State)
+	if exec.State == RitualStateCompleted {
+		t.Error("a stale ruler seal must not auto-complete a dead execution")
 	}
 }
 
-// TestPromptForAbortedRituals_RecoverAnswer verifies that answering "Recover from step N"
-// sets the ritual state to "recovering" and updates CurrentStep.
-func TestPromptForAbortedRituals_RecoverAnswer(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test recover answer", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-recover-answer"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 2,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "completed", Message: "completed"})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 1, Name: "step1", Status: "pending", Message: ""})
-
-	var requestedQuestions storage.ZhengmingQuestions
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			requestedQuestions = questions
-			return "req-recover", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Recover from step 1", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	if len(requestedQuestions) != 1 {
-		t.Fatalf("expected 1 question, got %d", len(requestedQuestions))
-	}
-	if !strings.Contains(requestedQuestions[0].Text, "aborted at step 1") {
-		t.Errorf("expected question text to mention step 1, got %q", requestedQuestions[0].Text)
-	}
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", abortedExecID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateRecovering {
-		t.Errorf("expected state %s, got %s", RitualStateRecovering, exec.State)
-	}
-	if exec.CurrentStep != 1 {
-		t.Errorf("expected CurrentStep to be 1, got %d", exec.CurrentStep)
-	}
-}
-
-// TestPromptForAbortedRituals_MarkAsCompletedAnswer verifies that answering
-// "Mark as completed" sets the ritual state to completed.
-func TestPromptForAbortedRituals_MarkAsCompletedAnswer(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test mark completed", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-mark-completed"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "completed", Message: "ok"})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 1, Name: "step1", Status: "pending", Message: ""})
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "req-mark", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Mark as completed", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", abortedExecID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateCompleted {
-		t.Errorf("expected state %s, got %s", RitualStateCompleted, exec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_PassAnswer verifies that answering "Pass"
-// sets the ritual state to dismissed.
-func TestPromptForAbortedRituals_PassAnswer(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test pass answer", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-pass-answer"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "completed", Message: "ok"})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 1, Name: "step1", Status: "pending", Message: ""})
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "req-pass", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", abortedExecID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateDismissed {
-		t.Errorf("expected state %s, got %s", RitualStateDismissed, exec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_ChancellorNil verifies that
-// promptForAbortedRituals returns gracefully when the chancellor is nil.
-func TestPromptForAbortedRituals_ChancellorNil(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test nil chancellor", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-nil-chancellor"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		return nil // chancellor not available
-	}, nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", abortedExecID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateAborted {
-		t.Errorf("expected state %s, got %s", RitualStateAborted, exec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_RequestZhengmingFails verifies that
-// promptForAbortedRituals continues when RequestZhengming returns an error.
-func TestPromptForAbortedRituals_RequestZhengmingFails(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test req fail", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-req-fail"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "", fmt.Errorf("zhengming unavailable")
-		},
-		nil,
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", abortedExecID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateAborted {
-		t.Errorf("expected state %s, got %s", RitualStateAborted, exec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_ContextCancelled verifies that
-// promptForAbortedRituals respects context cancellation.
-func TestPromptForAbortedRituals_ContextCancelled(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test ctx cancel", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	aborted1 := &RitualExecution{
-		ID: "aborted-ctx-1", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	aborted2 := &RitualExecution{
-		ID: "aborted-ctx-2", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	db.Save(aborted1)
-	db.Save(aborted2)
-
-	var mu sync.Mutex
-	chancellorCallCount := 0
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			mu.Lock()
-			chancellorCallCount++
-			mu.Unlock()
-			return "req-1", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			<-ctx.Done()
-			return "", ctx.Err()
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	done := make(chan struct{})
-	go func() {
-		rg.promptForAbortedRituals(ctx)
-		close(done)
-	}()
-
-	time.Sleep(300 * time.Millisecond)
-	cancel()
-
-	select {
-	case <-done:
-		// success
-	case <-time.After(5 * time.Second):
-		t.Fatal("promptForAbortedRituals did not return after context cancellation")
-	}
-
-	mu.Lock()
-	if chancellorCallCount > 1 {
-		t.Errorf("expected at most 1 zhengming call before cancellation, got %d", chancellorCallCount)
-	}
-	mu.Unlock()
-}
-
-// TestPromptForAbortedRituals_IncompleteStepDetection verifies that
-// promptForAbortedRituals correctly identifies the first incomplete step
-// based on step states (empty message, retries, or error messages).
-func TestPromptForAbortedRituals_IncompleteStepDetection(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test step detection", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-step-detect"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 3,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	// Step 0: completed. Step 1: has retry (incomplete). Step 2: context canceled (incomplete).
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "completed", Message: "ok"})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 1, Name: "step1", Status: "failed", Message: "failed", RetryCount: 2})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 2, Name: "step2", Status: "completed", Message: "context canceled"})
-
-	var capturedStepIdx int
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			for _, opt := range questions[0].Options {
-				if strings.HasPrefix(opt, "Recover from step ") {
-					if _, err := fmt.Sscanf(opt, "Recover from step %d", &capturedStepIdx); err != nil {
-						continue
-					}
-				}
-			}
-			return "req-step", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return fmt.Sprintf("Recover from step %d", capturedStepIdx), nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	if capturedStepIdx != 1 {
-		t.Errorf("expected incomplete step at index 1 (retry count), got %d", capturedStepIdx)
-	}
-}
-
-// TestPromptForAbortedRituals_EdictDescriptionTruncation verifies that
-// long edict descriptions are truncated to 60 chars in the zhengming prompt.
-func TestPromptForAbortedRituals_EdictDescriptionTruncation(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	longIntent := strings.Repeat("a", 100)
-	edict := storage.Edict{Intent: longIntent, Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-desc-trunc"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "pending", Message: ""})
-
-	var capturedText string
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			capturedText = questions[0].Text
-			return "req-trunc", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	if !strings.Contains(capturedText, "...") {
-		t.Errorf("expected truncated description with '...' in question text, got %q", capturedText)
-	}
-}
-
-// TestPromptForAbortedRituals_UsesSummaryOverIntent verifies that
-// promptForAbortedRituals prefers edict.Summary over edict.Intent.
-func TestPromptForAbortedRituals_UsesSummaryOverIntent(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{
-		Intent: "This is the long intent text that should be ignored", Summary: "Short summary",
-		Username: "testuser", Project: "testproject",
-	}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-summary-preferred"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "pending", Message: ""})
-
-	var capturedText string
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			capturedText = questions[0].Text
-			return "req-summary", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	if !strings.Contains(capturedText, "Short summary") {
-		t.Errorf("expected question to contain edict Summary 'Short summary', got %q", capturedText)
-	}
-}
-
-// TestPromptForAbortedRituals_StoppedStateIncluded verifies that stopped rituals
-// are also included in the aborted rituals query.
-func TestPromptForAbortedRituals_StoppedStateIncluded(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test stopped state", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	stoppedExec := &RitualExecution{
-		ID: "stopped-ritual-1", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateStopped, CurrentStep: 1,
-	}
-	if err := db.Save(stoppedExec).Error; err != nil {
-		t.Fatalf("failed to create stopped ritual: %v", err)
-	}
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "req-stopped", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Mark as completed", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", "stopped-ritual-1").Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateCompleted {
-		t.Errorf("expected state %s, got %s", RitualStateCompleted, exec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_FailedStateIncluded verifies that failed rituals
-// are also included in the aborted rituals query.
-func TestPromptForAbortedRituals_FailedStateIncluded(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test failed state", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	failedExec := &RitualExecution{
-		ID: "failed-ritual-1", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateFailed, CurrentStep: 1,
-	}
-	if err := db.Save(failedExec).Error; err != nil {
-		t.Fatalf("failed to create failed ritual: %v", err)
-	}
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "req-failed", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Mark as completed", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", "failed-ritual-1").Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateCompleted {
-		t.Errorf("expected state %s, got %s", RitualStateCompleted, exec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_LimitFive verifies that at most 5 aborted
-// rituals are prompted at a time.
-func TestPromptForAbortedRituals_LimitFive(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test limit 5", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	for i := 0; i < 7; i++ {
-		exec := &RitualExecution{
-			ID: fmt.Sprintf("aborted-limit-%d", i), RitualName: fmt.Sprintf("test-ritual-%d", i),
-			EdictID: edict.ID, Username: "testuser", Project: "testproject",
-			State: RitualStateAborted, CurrentStep: 1,
-		}
-		if err := db.Save(exec).Error; err != nil {
-			t.Fatalf("failed to create aborted ritual %d: %v", i, err)
-		}
-	}
-
-	var mu sync.Mutex
-	promptCount := 0
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			mu.Lock()
-			promptCount++
-			mu.Unlock()
-			return fmt.Sprintf("req-%d", promptCount), nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	mu.Lock()
-	if promptCount > 5 {
-		t.Errorf("expected at most 5 zhengming prompts, got %d", promptCount)
-	}
-	mu.Unlock()
-}
-
-// TestPromptForAbortedRituals_RecoveryCompleteOnReturn verifies that
-// recoveryComplete is always set to true after promptForAbortedRituals returns.
-func TestPromptForAbortedRituals_RecoveryCompleteOnReturn(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test recovery complete", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExec := &RitualExecution{
-		ID: "aborted-recovery-complete", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "req-1", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	rg.recoveryMu.RLock()
-	if !rg.recoveryComplete {
-		t.Error("expected recoveryComplete to be true after promptForAbortedRituals returns")
-	}
-	rg.recoveryMu.RUnlock()
-}
-
-// TestPromptForAbortedRituals_ZeroEdictIDExcluded verifies that rituals
-// with edict_id = 0 are excluded from the recovery prompt.
-func TestPromptForAbortedRituals_ZeroEdictIDExcluded(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	abortedExec := &RitualExecution{
-		ID: "aborted-zero-edict", RitualName: "test-ritual", EdictID: 0,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	zhengmingCalled := false
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			zhengmingCalled = true
-			return "req-zero", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	if zhengmingCalled {
-		t.Error("expected RequestZhengming NOT to be called for ritual with edict_id=0")
-	}
-}
-
-// TestPromptForAbortedRituals_WaitForZhengmingFails verifies that
-// promptForAbortedRituals continues when WaitForZhengming returns an error.
-func TestPromptForAbortedRituals_WaitForZhengmingFails(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test wait fail", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-wait-fail"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "req-wait-fail", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "", fmt.Errorf("zhengming wait failed")
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", abortedExecID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateAborted {
-		t.Errorf("expected state %s, got %s", RitualStateAborted, exec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_EmptyMessageStepIncomplete verifies that
-// steps with empty messages are detected as incomplete.
-func TestPromptForAbortedRituals_EmptyMessageStepIncomplete(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test empty msg", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-empty-msg"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 3,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	// Step 0 and 1 completed, step 2 has empty message (never executed)
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "completed", Message: "ok"})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 1, Name: "step1", Status: "completed", Message: "ok"})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 2, Name: "step2", Status: "pending", Message: ""})
-
-	var capturedStepIdx int
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			for _, opt := range questions[0].Options {
-				if strings.HasPrefix(opt, "Recover from step ") {
-					if _, err := fmt.Sscanf(opt, "Recover from step %d", &capturedStepIdx); err != nil {
-						continue
-					}
-				}
-			}
-			return "req-empty", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	if capturedStepIdx != 2 {
-		t.Errorf("expected incomplete step at index 2 (empty message), got %d", capturedStepIdx)
-	}
-}
-
-// TestPromptForAbortedRituals_AbortedMessageStepIncomplete verifies that
-// steps with "aborted" in their message are detected as incomplete.
-func TestPromptForAbortedRituals_AbortedMessageStepIncomplete(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test aborted msg", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-aborted-msg"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	// Step 0 completed, step 1 has "aborted" message
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "completed", Message: "ok"})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 1, Name: "step1", Status: "completed", Message: "step was aborted mid-execution"})
-
-	var capturedStepIdx int
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			for _, opt := range questions[0].Options {
-				if strings.HasPrefix(opt, "Recover from step ") {
-					if _, err := fmt.Sscanf(opt, "Recover from step %d", &capturedStepIdx); err != nil {
-						continue
-					}
-				}
-			}
-			return "req-abort-msg", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	if capturedStepIdx != 1 {
-		t.Errorf("expected incomplete step at index 1 (aborted message), got %d", capturedStepIdx)
-	}
-}
-
-// testWriter is a simple io.Writer that captures log messages
-type testWriter struct {
-	messages *[]string
-}
-
-func (w *testWriter) Write(p []byte) (n int, err error) {
-	*w.messages = append(*w.messages, string(p))
-	return len(p), nil
-}
-
-// TestPromptForAbortedRituals_OtherProjectExcluded verifies that aborted
-// rituals belonging to a different project are not included in the query results.
-func TestPromptForAbortedRituals_OtherProjectExcluded(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	// Create edict and aborted ritual for the current user/project
-	localEdict := storage.Edict{Intent: "Local edict", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&localEdict).Error; err != nil {
-		t.Fatalf("failed to create local edict: %v", err)
-	}
-	localExec := &RitualExecution{
-		ID: "aborted-local", RitualName: "test-ritual", EdictID: localEdict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(localExec).Error; err != nil {
-		t.Fatalf("failed to create local aborted ritual: %v", err)
-	}
-
-	// Create edict and aborted ritual for a different project
-	otherEdict := storage.Edict{Intent: "Other project edict", Username: "testuser", Project: "other-project"}
-	if err := db.Create(&otherEdict).Error; err != nil {
-		t.Fatalf("failed to create other-project edict: %v", err)
-	}
-	otherExec := &RitualExecution{
-		ID: "aborted-other-project", RitualName: "test-ritual", EdictID: otherEdict.ID,
-		Username: "testuser", Project: "other-project", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(otherExec).Error; err != nil {
-		t.Fatalf("failed to create other-project aborted ritual: %v", err)
-	}
-
-	// Create edict and aborted ritual for a different username
-	otherUserEdict := storage.Edict{Intent: "Other user edict", Username: "otheruser", Project: "testproject"}
-	if err := db.Create(&otherUserEdict).Error; err != nil {
-		t.Fatalf("failed to create other-user edict: %v", err)
-	}
-	otherUserExec := &RitualExecution{
-		ID: "aborted-other-user", RitualName: "test-ritual", EdictID: otherUserEdict.ID,
-		Username: "otheruser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(otherUserExec).Error; err != nil {
-		t.Fatalf("failed to create other-user aborted ritual: %v", err)
-	}
-
-	zhengmingCalled := false
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			zhengmingCalled = true
-			// Verify the key belongs to our user/project
-			if key.Username != "testuser" || key.Project != "testproject" {
-				t.Errorf("zhengming called for wrong user/project: %s/%s", key.Username, key.Project)
-			}
-			return "req-1", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Mark as completed", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	// The local ritual should be prompted and completed
-	if !zhengmingCalled {
-		t.Error("expected RequestZhengming to be called for local aborted ritual")
-	}
-
-	var localResult RitualExecution
-	if err := db.First(&localResult, "id = ?", "aborted-local").Error; err != nil {
-		t.Fatalf("failed to find local ritual: %v", err)
-	}
-	if localResult.State != RitualStateCompleted {
-		t.Errorf("expected local ritual state %s, got %s", RitualStateCompleted, localResult.State)
-	}
-
-	// The other-project ritual should remain untouched
-	var otherResult RitualExecution
-	if err := db.First(&otherResult, "id = ?", "aborted-other-project").Error; err != nil {
-		t.Fatalf("failed to find other-project ritual: %v", err)
-	}
-	if otherResult.State != RitualStateAborted {
-		t.Errorf("expected other-project ritual state to remain %s, got %s", RitualStateAborted, otherResult.State)
-	}
-
-	// The other-user ritual should remain untouched
-	var otherUserResult RitualExecution
-	if err := db.First(&otherUserResult, "id = ?", "aborted-other-user").Error; err != nil {
-		t.Fatalf("failed to find other-user ritual: %v", err)
-	}
-	if otherUserResult.State != RitualStateAborted {
-		t.Errorf("expected other-user ritual state to remain %s, got %s", RitualStateAborted, otherUserResult.State)
-	}
-}
-
-// TestPromptForAbortedRituals_DismissedStateSkipped verifies that
-// rituals in dismissed state are not re-prompted in the per-ritual loop.
-func TestPromptForAbortedRituals_DismissedStateSkipped(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test dismissed skip", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	// Create a dismissed ritual
-	dismissedExec := &RitualExecution{
-		ID: "dismissed-skip", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateDismissed, CurrentStep: 1,
-	}
-	if err := db.Save(dismissedExec).Error; err != nil {
-		t.Fatalf("failed to create dismissed ritual: %v", err)
-	}
-
-	zhengmingCalled := false
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			zhengmingCalled = true
-			return "req-dismissed-skip", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Pass", nil
-		},
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	if zhengmingCalled {
-		t.Error("expected RequestZhengming NOT to be called for dismissed ritual")
-	}
-
-	// Verify the state remains dismissed
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", "dismissed-skip").Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateDismissed {
-		t.Errorf("expected state %s, got %s", RitualStateDismissed, exec.State)
-	}
-}
-
-// --- Bug fix tests for edict 567 ---
-
-// TestRecoverFromPreviousExec_Step0MarksCompleted verifies that when the
-// previous "recovering" execution has firstIncompleteStep == 0 (no steps
-// to preserve), the previous execution is still marked as completed,
-// preventing zombie state.
-func TestRecoverFromPreviousExec_Step0MarksCompleted(t *testing.T) {
+// TestRitualRecoveryRecoveringStep0StartsFresh: a legacy "recovering" row whose
+// first incomplete step is 0 must still be marked completed and the new run
+// starts fresh — the read branch kept when the recovering writer was deleted.
+func TestRitualRecoveryRecoveringStep0StartsFresh(t *testing.T) {
 	db := setupRitualTestDB(t)
-
 	if err := db.AutoMigrate(&storage.Edict{}); err != nil {
 		t.Fatalf("failed to migrate edict table: %v", err)
 	}
-
-	edict := storage.Edict{Intent: "Test step0 zombie", Username: "testuser", Project: "testproject"}
+	edict := storage.Edict{Intent: "step0 zombie", Username: "testuser", Project: "testproject"}
 	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
+		t.Fatalf("create edict: %v", err)
 	}
-	edictKey := edict.Key()
-
 	ritual := &RitualDef{
 		Name: "test-step0-zombie",
 		Steps: []RitualStep{
@@ -2198,872 +1313,40 @@ func TestRecoverFromPreviousExec_Step0MarksCompleted(t *testing.T) {
 			{Name: "step2", Minister: "judge", Act: "Do step 2"},
 		},
 	}
-
-	// Create a previous "recovering" execution where step 0 is incomplete
-	recoveringExecID := "ritual-recovering-step0"
-	err := db.Create(&RitualExecution{
-		ID:          recoveringExecID,
-		RitualName:  "test-step0-zombie",
-		EdictID:     edict.ID,
-		Username:    "testuser",
-		Project:     "testproject",
-		CurrentStep: 0,
-		State:       RitualStateRecovering,
-		Data:        storage.JSON{"inputs": map[string]interface{}{"edict_id": edict.ID}},
-	}).Error
-	if err != nil {
-		t.Fatalf("failed to create recovering execution: %v", err)
+	const recoveringExecID = "ritual-recovering-step0"
+	if err := db.Create(&RitualExecution{
+		ID: recoveringExecID, RitualName: "test-step0-zombie", EdictID: edict.ID,
+		Username: "testuser", Project: "testproject", CurrentStep: 0,
+		State: RitualStateRecovering,
+		Data:  storage.JSON{"inputs": map[string]interface{}{"edict_id": edict.ID}},
+	}).Error; err != nil {
+		t.Fatalf("create recovering execution: %v", err)
 	}
-
-	// Step 0 has pending status → firstIncompleteStep == 0
-	db.Create(&RitualStepState{
-		ExecutionID: recoveringExecID,
-		StepIndex:   0,
-		Name:        "step1",
-		Status:      "pending",
-		Message:     "",
-		RetryCount:  0,
-	})
-
+	if err := db.Create(&RitualStepState{
+		ExecutionID: recoveringExecID, StepIndex: 0, Name: "step1", Status: "pending",
+	}).Error; err != nil {
+		t.Fatalf("create step state: %v", err)
+	}
 	registry := NewRitualRegistry()
 	if err := registry.Register(ritual); err != nil {
-		t.Fatalf("failed to register ritual: %v", err)
+		t.Fatalf("register ritual: %v", err)
 	}
-
-	runner := NewRitualRunner(
-		registry, nil, nil, db, nil, slog.Default(), repo.RepoInfo{},
-	)
-
-	ctx := context.Background()
-	exec, err := runner.Start(ctx, "test-step0-zombie", edictKey, map[string]string{}, nil)
+	runner := NewRitualRunner(registry, nil, nil, db, nil, slog.Default(), repo.RepoInfo{})
+	exec, err := runner.Start(context.Background(), "test-step0-zombie", edict.Key(), map[string]string{}, nil)
 	if err != nil {
-		t.Fatalf("failed to start ritual: %v", err)
+		t.Fatalf("start ritual: %v", err)
 	}
-
-	// Fresh start: no recovery mode
 	if exec.RecoveryMode {
-		t.Error("expected RecoveryMode to be false when firstIncompleteStep == 0")
+		t.Error("firstIncompleteStep == 0 must start fresh, not in recovery mode")
 	}
 	if exec.CurrentStep != 0 {
-		t.Errorf("expected CurrentStep 0, got %d", exec.CurrentStep)
+		t.Errorf("CurrentStep = %d, want 0", exec.CurrentStep)
 	}
-
-	// Key assertion: previous "recovering" execution must be marked completed
-	var prevExec RitualExecution
-	if err := db.First(&prevExec, "id = ?", recoveringExecID).Error; err != nil {
-		t.Fatalf("failed to query previous execution: %v", err)
+	var prev RitualExecution
+	if err := db.First(&prev, "id = ?", recoveringExecID).Error; err != nil {
+		t.Fatalf("reload previous execution: %v", err)
 	}
-	if prevExec.State != RitualStateCompleted {
-		t.Errorf("expected previous execution state %q, got %q (zombie state)",
-			RitualStateCompleted, prevExec.State)
-	}
-}
-
-// TestPromptForAbortedRituals_RecoverRetriggersRitual verifies that when the
-// user chooses "Recover from step N", promptForAbortedRituals calls
-// startRitual to re-launch the ritual after setting the recovering state.
-func TestPromptForAbortedRituals_RecoverRetriggersRitual(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test retrigger", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-retrigger"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "test-retrigger", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 2,
-		Data: storage.JSON{"inputs": map[string]interface{}{"key1": "val1", "key2": "42"}},
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "step0", Status: "completed", Message: "completed"})
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 1, Name: "step1", Status: "pending", Message: ""})
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "req-retrigger", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Recover from step 1", nil
-		},
-	)
-
-	// We need a RitualGuard with a registered ritual so startRitual can find it.
-	ritual := &RitualDef{
-		Name: "test-retrigger",
-		Steps: []RitualStep{
-			{Name: "step0", Minister: "forge", Act: "Do step 0"},
-			{Name: "step1", Minister: "forge", Act: "Do step 1"},
-		},
-	}
-
-	base := NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil)
-	rg := NewRitualGuard(RitualGuardOpts{
-		Base: base,
-		GetMinister: func(id string) Minister {
-			if id == "secretary" {
-				return chancellor
-			}
-			return nil
-		},
-		StreamingCtx:     func(string) context.Context { return context.Background() },
-		RequestZhengming: chancellor.RequestZhengming,
-		WaitForZhengming: chancellor.WaitForZhengming,
-	})
-	rg.ritualRegistry.Register(ritual)
-	// Set a no-op notify so startRitual doesn't panic on failure
-	rg.SetNotify(func(msg interface{}) {})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rg.promptForAbortedRituals(ctx)
-
-	// Verify the exec state was set to recovering
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", abortedExecID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State != RitualStateRecovering {
-		t.Errorf("expected state %s, got %s", RitualStateRecovering, exec.State)
-	}
-
-	// Give the goroutine from startRitual time to run
-	// It will call Start() which calls recoverFromPreviousExec, which should
-	// find the "recovering" state, mark it completed, and resume from step 1.
-	// Wait for the ritual to be processed.
-	time.Sleep(200 * time.Millisecond)
-
-	// The previous "recovering" execution should now be completed (recovered)
-	var execAfter RitualExecution
-	if err := db.First(&execAfter, "id = ?", abortedExecID).Error; err != nil {
-		t.Fatalf("failed to find ritual after: %v", err)
-	}
-	if execAfter.State != RitualStateCompleted {
-		t.Errorf("expected state %s after recovery, got %s (ritual may not have been re-triggered)",
-			RitualStateCompleted, execAfter.State)
-	}
-}
-
-// TestPromptForAbortedRituals_DraftingRecoverySuppliesKind verifies that a
-// drafting execution saved before kind became required (inputs = {edict_id}
-// only) is re-triggered with a kind from the edict's own row, so boot-time
-// recovery continues the work instead of dying on "required input kind not
-// provided". The kind comes from the edict's own row.
-func TestPromptForAbortedRituals_DraftingRecoverySuppliesKind(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Draft", Username: "testuser", Project: "testproject", Kind: storage.EdictKindCastle}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-drafting-kind"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: draftingRitual, EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-		Data: storage.JSON{"inputs": map[string]interface{}{"edict_id": fmt.Sprintf("%d", edict.ID)}},
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-	db.Save(&RitualStepState{ExecutionID: abortedExecID, StepIndex: 0, Name: "drafting", Status: "pending"})
-
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			return "req-drafting-kind", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			return "Recover from step 0", nil
-		},
-	)
-
-	// The drafting ritual requires kind; without it Start rejects the
-	// re-trigger, so the row never reaches recovering's completion.
-	builtins, err := LoadEmbeddedRituals()
-	if err != nil {
-		t.Fatalf("load builtins: %v", err)
-	}
-	base := NewMinisterBase(db, nil, slog.Default(), "testuser", "testproject", nil)
-	rg := NewRitualGuard(RitualGuardOpts{
-		Base: base,
-		GetMinister: func(id string) Minister {
-			if id == "secretary" {
-				return chancellor
-			}
-			return nil
-		},
-		StreamingCtx:     func(string) context.Context { return context.Background() },
-		RequestZhengming: chancellor.RequestZhengming,
-		WaitForZhengming: chancellor.WaitForZhengming,
-	})
-	for _, r := range builtins {
-		rg.ritualRegistry.Register(r)
-	}
-	rg.SetNotify(func(msg interface{}) {})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rg.promptForAbortedRituals(ctx)
-
-	// startRitual runs asynchronously; wait for the re-triggered row.
-	var reTriggered []RitualExecution
-	require.Eventually(t, func() bool {
-		if err := db.Where("edict_id = ? AND ritual_name = ? AND id <> ?", edict.ID, draftingRitual, abortedExecID).
-			Find(&reTriggered).Error; err != nil {
-			return false
-		}
-		return len(reTriggered) > 0
-	}, 2*time.Second, 10*time.Millisecond,
-		"expected a re-triggered drafting execution (the required kind must have been supplied)")
-
-	inputs, _ := reTriggered[0].Data["inputs"].(map[string]interface{})
-	if got := fmt.Sprintf("%v", inputs["kind"]); got != "castle" {
-		t.Errorf("re-triggered drafting input kind = %q, want castle", got)
-	}
-}
-
-// TestPromptForAbortedRituals_StaleSealsNotAutoCompleted verifies that an
-// aborted ritual on an edict whose seals are all stale is NOT auto-completed
-// — it should remain pending for re-execution because the seal chain is broken
-// (edict 714).
-func TestPromptForAbortedRituals_StaleSealsNotAutoCompleted(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Test stale-sealed edict", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	key := storage.EdictKey{ID: edict.ID, Username: "testuser", Project: "testproject"}
-	sealSvc := storage.NewSealService(db)
-
-	// Grant a ruler seal, then invalidate it (simulating intent change)
-	if err := sealSvc.GrantSeal(key, "ruler", "earth", storage.JSON{}); err != nil {
-		t.Fatalf("failed to grant ruler seal: %v", err)
-	}
-	if err := sealSvc.InvalidateSeals(key); err != nil {
-		t.Fatalf("failed to invalidate seals: %v", err)
-	}
-
-	abortedExec := &RitualExecution{
-		ID: "aborted-stale-sealed", RitualName: "test-ritual", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 1,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	rg.promptForAbortedRituals(ctx)
-
-	var exec RitualExecution
-	if err := db.First(&exec, "id = ?", "aborted-stale-sealed").Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if exec.State == RitualStateCompleted {
-		t.Error("aborted ritual with stale seals should NOT be auto-completed — it should remain pending for re-execution")
-	}
-}
-
-// TestPromptForAbortedRituals_SuppressesDuplicatePrompt covers edict 968: the
-// abort prompt is raised at most once per execution. A PENDING zhengming that
-// already carries the execution's marker suppresses a second prompt.
-func TestPromptForAbortedRituals_SuppressesDuplicatePrompt(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Duplicate prompt suppression", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	abortedExecID := "aborted-duplicate-prompt"
-	abortedExec := &RitualExecution{
-		ID: abortedExecID, RitualName: "swift-strike", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateAborted, CurrentStep: 0,
-	}
-	if err := db.Save(abortedExec).Error; err != nil {
-		t.Fatalf("failed to create aborted ritual: %v", err)
-	}
-
-	// A prior scan already raised the prompt; it is still pending.
-	pending := storage.Zhengming{
-		RequestID: "pending-abort-prompt", EdictID: edict.ID, Username: "testuser",
-		Project: "testproject", MinisterID: "secretary",
-		Questions: storage.ZhengmingQuestions{{Text: "aborted at step 0. What should we do? [exec:" + abortedExecID + "]"}},
-		Status:    storage.ZhengmingPending, Priority: storage.PriorityUrgent, TimeoutAt: time.Now().Add(time.Hour),
-	}
-	if err := db.Create(&pending).Error; err != nil {
-		t.Fatalf("failed to create pending zhengming: %v", err)
-	}
-
-	raised := 0
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			raised++
-			return "req-dup", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) { return "Pass", nil },
-	)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rg.promptForAbortedRituals(ctx)
-
-	if raised != 0 {
-		t.Errorf("raised %d duplicate abort prompts, want 0", raised)
-	}
-}
-
-// TestReconcileThenRecoveryPromptOnce verifies the e1012 end-to-end flow: an
-// execution orphaned by a restart is reconciled to `failed` at startup and then
-// offered for recovery exactly once. A second startup scan — a second daemon
-// restart while the first prompt is still unanswered — must not mint a
-// duplicate prompt, because the pending one carries the execution's marker.
-func TestReconcileThenRecoveryPromptOnce(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Orphaned by restart", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	// A daemon died mid-ritual: the row is `running` with a dead owner.
-	orphanID := "orphaned-by-restart"
-	orphan := &RitualExecution{
-		ID: orphanID, RitualName: "swift-strike", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateRunning,
-		CurrentStep: 1, OwnerPID: int64(1 << 30),
-	}
-	if err := db.Save(orphan).Error; err != nil {
-		t.Fatalf("failed to create orphaned ritual: %v", err)
-	}
-
-	raised := 0
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			raised++
-			// Persist the pending prompt exactly as the Court does, so the
-			// dedup marker is discoverable by a later scan.
-			req := storage.Zhengming{
-				RequestID: "req-orphan", EdictID: key.ID, Username: key.Username,
-				Project: key.Project, MinisterID: "secretary",
-				Questions: questions, Status: storage.ZhengmingPending,
-				Priority: priority, TimeoutAt: time.Now().Add(time.Hour),
-			}
-			if err := db.Create(&req).Error; err != nil {
-				return "", err
-			}
-			return "req-orphan", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			// The ruler has not answered yet — leave the prompt pending and
-			// the execution in `failed`.
-			return "", fmt.Errorf("zhengming not answered")
-		},
-	)
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	// Startup reconciliation moves the orphan out of `running`.
-	rg.reconcileOrphanedRituals()
-
-	var reconciled RitualExecution
-	if err := db.First(&reconciled, "id = ?", orphanID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if reconciled.State != RitualStateFailed {
-		t.Fatalf("orphan must be reconciled to %s, got %s", RitualStateFailed, reconciled.State)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rg.promptForAbortedRituals(ctx)
-
-	if raised != 1 {
-		t.Fatalf("reconciled execution must be offered for recovery once, got %d prompts", raised)
-	}
-
-	// A second restart scans again while the prompt is still pending: the
-	// [exec:...] marker must suppress a duplicate.
-	rg.promptForAbortedRituals(ctx)
-	if raised != 1 {
-		t.Errorf("a second scan must not raise a duplicate prompt, got %d total", raised)
-	}
-}
-
-// TestDoubleRestart_MintsNoPhantomPromptForHealthyRitual is the e1012
-// acceptance test for criterion 4: restarting the daemon twice in a row must
-// mint NO abort-recovery prompt for a healthy ritual. The old failure was that a
-// healthy in-flight execution was left `running` across a restart, aged past the
-// flatline window, and reaped by the ticker into a phantom "was aborted"
-// prompt. With the ownership stamp and the startup reconciler, the restart is
-// survivable: the first restart reconciles the orphan exactly once and the
-// second restart — while the first prompt is still pending — adds nothing.
-//
-// The ritual is "healthy" in the sense that matters here: it was running
-// normally when the process died, so there is no failure to report beyond the
-// single recovery offer. A second offer is the phantom.
-func TestDoubleRestart_MintsNoPhantomPromptForHealthyRitual(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-
-	edict := storage.Edict{Intent: "Healthy ritual interrupted by a crash", Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-
-	// The healthy, in-flight execution at the moment of the crash.
-	orphan := &RitualExecution{
-		ID: "healthy-mid-flight", RitualName: "swift-strike", EdictID: edict.ID,
-		Username: "testuser", Project: "testproject", State: RitualStateRunning,
-		CurrentStep: 1, OwnerPID: int64(1 << 30),
-	}
-	if err := db.Save(orphan).Error; err != nil {
-		t.Fatalf("failed to create in-flight ritual: %v", err)
-	}
-
-	raised := 0
-	mock := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			raised++
-			req := storage.Zhengming{
-				RequestID: fmt.Sprintf("req-%d", raised), EdictID: key.ID, Username: key.Username,
-				Project: key.Project, MinisterID: "secretary",
-				Questions: questions, Status: storage.ZhengmingPending,
-				Priority: priority, TimeoutAt: time.Now().Add(time.Hour),
-			}
-			if err := db.Create(&req).Error; err != nil {
-				return "", err
-			}
-			return req.RequestID, nil
-		},
-		func(ctx context.Context, requestID string) (string, error) {
-			// The ruler has not answered — the prompt stays pending, which is
-			// exactly the state a second restart must not duplicate.
-			return "", fmt.Errorf("zhengming not answered")
-		},
-	)
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return mock }, mock)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// First restart: reconcile then offer recovery.
-	rg.reconcileOrphanedRituals()
-	rg.promptForAbortedRituals(ctx)
-	if raised != 1 {
-		t.Fatalf("the first restart must offer recovery exactly once, got %d", raised)
-	}
-
-	var afterFirst RitualExecution
-	if err := db.First(&afterFirst, "id = ?", orphan.ID).Error; err != nil {
-		t.Fatalf("failed to find ritual: %v", err)
-	}
-	if afterFirst.State != RitualStateFailed {
-		t.Fatalf("the orphan must leave `running` on the first restart, got %s", afterFirst.State)
-	}
-
-	// Second restart: nothing left to reconcile, nothing new to prompt.
-	rg.reconcileOrphanedRituals()
-	rg.promptForAbortedRituals(ctx)
-	if raised != 1 {
-		t.Errorf("a second restart minted a phantom prompt: %d total, want 1", raised)
-	}
-
-	var pending int64
-	if err := db.Model(&storage.Zhengming{}).
-		Where("edict_id = ? AND username = ? AND project = ? AND status = ?",
-			edict.ID, "testuser", "testproject", storage.ZhengmingPending).
-		Count(&pending).Error; err != nil {
-		t.Fatalf("failed to count pending prompts: %v", err)
-	}
-	if pending != 1 {
-		t.Errorf("two restarts must leave exactly one pending prompt, got %d", pending)
-	}
-
-	// The invariant itself, asserted directly: no execution of this edict is
-	// left `running` after startup.
-	var stillRunning int64
-	if err := db.Model(&RitualExecution{}).
-		Where("edict_id = ? AND username = ? AND project = ? AND state = ?",
-			edict.ID, "testuser", "testproject", RitualStateRunning).
-		Count(&stillRunning).Error; err != nil {
-		t.Fatalf("failed to count running executions: %v", err)
-	}
-	if stillRunning != 0 {
-		t.Errorf("the startup invariant was violated: %d executions still `running`", stillRunning)
-	}
-}
-
-// --- Superseded abort prompt retirement (e1010) ---
-
-// createSupersedeEdict inserts an edict scoped to the recovery test DB.
-func createSupersedeEdict(t *testing.T, db *gorm.DB, intent string) storage.Edict {
-	t.Helper()
-	edict := storage.Edict{Intent: intent, Username: "testuser", Project: "testproject"}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-	return edict
-}
-
-// createAbortPrompt inserts a pending zhengming carrying the abort marker for
-// execID, returning its request ID.
-func createAbortPrompt(t *testing.T, db *gorm.DB, edictID uint, execID string) string {
-	t.Helper()
-	req := storage.Zhengming{
-		RequestID:  "abort-prompt-" + execID,
-		EdictID:    edictID,
-		Username:   "testuser",
-		Project:    "testproject",
-		MinisterID: "secretary",
-		Questions: storage.ZhengmingQuestions{{
-			Text: "Ritual \"swift-strike\" was aborted at step 0. What should we do? " + abortPromptMarker(execID),
-		}},
-		Status:    storage.ZhengmingPending,
-		Priority:  storage.PriorityUrgent,
-		TimeoutAt: time.Now().Add(time.Hour),
-	}
-	if err := db.Create(&req).Error; err != nil {
-		t.Fatalf("failed to create abort prompt: %v", err)
-	}
-	return req.RequestID
-}
-
-// createRitualExec inserts a ritual execution row.
-func createRitualExec(t *testing.T, db *gorm.DB, id string, edictID uint, ritual string, state RitualState, createdAt time.Time) {
-	t.Helper()
-	exec := &RitualExecution{
-		ID: id, RitualName: ritual, EdictID: edictID,
-		Username: "testuser", Project: "testproject", State: state,
-		CreatedAt: createdAt,
-	}
-	if err := db.Save(exec).Error; err != nil {
-		t.Fatalf("failed to create ritual execution: %v", err)
-	}
-}
-
-// statusOfZhengming reads a request's status, answer, and disposition reason.
-func statusOfZhengming(t *testing.T, db *gorm.DB, requestID string) (storage.ZhengmingStatus, string, string) {
-	t.Helper()
-	var req storage.Zhengming
-	if err := db.First(&req, "request_id = ?", requestID).Error; err != nil {
-		t.Fatalf("failed to find zhengming: %v", err)
-	}
-	return req.Status, req.Answer, req.DispositionReason
-}
-
-// TestRetireSupersededAbortPrompts_LaterCompletedExecution covers acceptance 2
-// and 3: an abort prompt for an execution later superseded by a completed run
-// of the same edict+ritual is dismissed, with a reason naming the superseder.
-func TestRetireSupersededAbortPrompts_LaterCompletedExecution(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	edict := createSupersedeEdict(t, db, "superseded by a later completed run")
-	base := time.Now().Add(-time.Hour)
-
-	createRitualExec(t, db, "exec-aborted", edict.ID, "swift-strike", RitualStateAborted, base)
-	createRitualExec(t, db, "exec-done", edict.ID, "swift-strike", RitualStateCompleted, base.Add(time.Minute))
-	reqID := createAbortPrompt(t, db, edict.ID, "exec-aborted")
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	rg.retireSupersededAbortPrompts(context.Background())
-
-	status, answer, reason := statusOfZhengming(t, db, reqID)
-	if status != storage.ZhengmingDismissed {
-		t.Errorf("status = %q, want %q", status, storage.ZhengmingDismissed)
-	}
-	if !strings.Contains(reason, "superseded by execution exec-done") {
-		t.Errorf("disposition_reason = %q, want it to name the superseding execution", reason)
-	}
-	if answer != "" {
-		t.Errorf("answer = %q, want empty: a Court retirement must not claim the Ruler spoke", answer)
-	}
-}
-
-// TestRetireSupersededAbortPrompts_DifferentRitualStaysPending covers
-// acceptance 3's negative half: only a different ritual's completion, and no
-// seal, leaves the prompt first-class work in progress.
-func TestRetireSupersededAbortPrompts_DifferentRitualStaysPending(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	edict := createSupersedeEdict(t, db, "different ritual is irrelevant")
-	base := time.Now().Add(-time.Hour)
-
-	createRitualExec(t, db, "exec-aborted", edict.ID, "swift-strike", RitualStateAborted, base)
-	createRitualExec(t, db, "exec-other", edict.ID, "other-ritual", RitualStateCompleted, base.Add(time.Minute))
-	reqID := createAbortPrompt(t, db, edict.ID, "exec-aborted")
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	rg.retireSupersededAbortPrompts(context.Background())
-
-	status, _, _ := statusOfZhengming(t, db, reqID)
-	if status != storage.ZhengmingPending {
-		t.Errorf("status = %q, want pending: a different ritual's completion does not supersede", status)
-	}
-}
-
-// TestRetireSupersededAbortPrompts_SealedEdict covers the seal cause.
-func TestRetireSupersededAbortPrompts_SealedEdict(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	edict := createSupersedeEdict(t, db, "sealed edict supersedes")
-	reqID := createAbortPrompt(t, db, edict.ID, "exec-aborted")
-
-	seal := storage.Seal{
-		SealID: "seal-ruler", EdictID: edict.ID, Username: "testuser",
-		Project: "testproject", MinisterID: "ruler", Realm: "earth", SealedAt: time.Now(),
-	}
-	if err := db.Create(&seal).Error; err != nil {
-		t.Fatalf("failed to create seal: %v", err)
-	}
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	rg.retireSupersededAbortPrompts(context.Background())
-
-	status, _, reason := statusOfZhengming(t, db, reqID)
-	if status != storage.ZhengmingDismissed {
-		t.Errorf("status = %q, want %q", status, storage.ZhengmingDismissed)
-	}
-	if !strings.Contains(reason, "edict sealed") {
-		t.Errorf("disposition_reason = %q, want it to name the seal", reason)
-	}
-}
-
-// TestRetireSupersededAbortPrompts_CancelledEdict covers the cancellation cause.
-func TestRetireSupersededAbortPrompts_CancelledEdict(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	now := time.Now()
-	edict := storage.Edict{Intent: "cancelled edict supersedes", Username: "testuser", Project: "testproject", CancelledAt: &now}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-	reqID := createAbortPrompt(t, db, edict.ID, "exec-aborted")
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	rg.retireSupersededAbortPrompts(context.Background())
-
-	status, _, reason := statusOfZhengming(t, db, reqID)
-	if status != storage.ZhengmingDismissed {
-		t.Errorf("status = %q, want %q", status, storage.ZhengmingDismissed)
-	}
-	if !strings.Contains(reason, "edict cancelled") {
-		t.Errorf("disposition_reason = %q, want it to name the cancellation", reason)
-	}
-}
-
-// TestRetireSupersededAbortPrompts_ActionableStaysPending covers acceptance 4:
-// neither sealed, cancelled, nor re-executed leaves a genuinely actionable
-// prompt pending.
-func TestRetireSupersededAbortPrompts_ActionableStaysPending(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	edict := createSupersedeEdict(t, db, "genuinely actionable")
-
-	createRitualExec(t, db, "exec-aborted", edict.ID, "swift-strike", RitualStateAborted, time.Now().Add(-time.Hour))
-	reqID := createAbortPrompt(t, db, edict.ID, "exec-aborted")
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	rg.retireSupersededAbortPrompts(context.Background())
-
-	status, _, _ := statusOfZhengming(t, db, reqID)
-	if status != storage.ZhengmingPending {
-		t.Errorf("status = %q, want pending: nothing superseded this prompt", status)
-	}
-}
-
-// TestRetireSupersededAbortPrompts_IgnoresNonAbortPrompts verifies the rule only
-// touches abort-recovery prompts; a normal zhengming carries no marker and must
-// never be retired by the supersede sweep.
-func TestRetireSupersededAbortPrompts_IgnoresNonAbortPrompts(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	now := time.Now()
-	edict := storage.Edict{Intent: "non-abort prompt", Username: "testuser", Project: "testproject", CancelledAt: &now}
-	if err := db.Create(&edict).Error; err != nil {
-		t.Fatalf("failed to create edict: %v", err)
-	}
-	req := storage.Zhengming{
-		RequestID: "plain-request", EdictID: edict.ID, Username: "testuser", Project: "testproject",
-		MinisterID: "secretary", Questions: storage.ZhengmingQuestions{{Text: "Proceed with the plan?"}},
-		Status: storage.ZhengmingPending, Priority: storage.PriorityNormal, TimeoutAt: time.Now().Add(time.Hour),
-	}
-	if err := db.Create(&req).Error; err != nil {
-		t.Fatalf("failed to create zhengming: %v", err)
-	}
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	rg.retireSupersededAbortPrompts(context.Background())
-
-	status, _, _ := statusOfZhengming(t, db, req.RequestID)
-	if status != storage.ZhengmingPending {
-		t.Errorf("status = %q, want pending: a markerless prompt is never superseded", status)
-	}
-}
-
-// TestRetireSupersededAbortPrompts_Idempotent covers acceptance 6: re-running
-// the retirement writes nothing twice.
-func TestRetireSupersededAbortPrompts_Idempotent(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	edict := createSupersedeEdict(t, db, "idempotent retirement")
-	reqID := createAbortPrompt(t, db, edict.ID, "exec-aborted")
-
-	seal := storage.Seal{
-		SealID: "seal-ruler", EdictID: edict.ID, Username: "testuser",
-		Project: "testproject", MinisterID: "ruler", Realm: "earth", SealedAt: time.Now(),
-	}
-	if err := db.Create(&seal).Error; err != nil {
-		t.Fatalf("failed to create seal: %v", err)
-	}
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	rg.retireSupersededAbortPrompts(context.Background())
-
-	_, firstAnswer, firstReason := statusOfZhengming(t, db, reqID)
-
-	// Second pass must be a no-op: nothing is pending, so nothing is written.
-	rg.retireSupersededAbortPrompts(context.Background())
-	status, secondAnswer, secondReason := statusOfZhengming(t, db, reqID)
-	if status != storage.ZhengmingDismissed {
-		t.Errorf("status = %q, want %q", status, storage.ZhengmingDismissed)
-	}
-	if firstReason == "" {
-		t.Errorf("first pass recorded no disposition_reason")
-	}
-	if firstAnswer != secondAnswer || firstReason != secondReason {
-		t.Errorf("request changed on re-run: (%q,%q) -> (%q,%q)", firstAnswer, firstReason, secondAnswer, secondReason)
-	}
-}
-
-// TestPromptForAbortedRituals_DoesNotReRaiseSupersededExecution covers
-// acceptance 1 and 6's second half: once the abort is retired, the boot pass
-// must not raise a fresh prompt for the same dead execution.
-func TestPromptForAbortedRituals_DoesNotReRaiseSupersededExecution(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	edict := createSupersedeEdict(t, db, "do not re-raise")
-	base := time.Now().Add(-time.Hour)
-
-	createRitualExec(t, db, "exec-aborted", edict.ID, "swift-strike", RitualStateAborted, base)
-	createRitualExec(t, db, "exec-done", edict.ID, "swift-strike", RitualStateCompleted, base.Add(time.Minute))
-
-	raised := 0
-	chancellor := newMockZhengmingMinister(
-		func(ctx context.Context, key storage.EdictKey, questions storage.ZhengmingQuestions, priority storage.ZhengmingPriority, callerMinisterID string) (string, error) {
-			raised++
-			return "req", nil
-		},
-		func(ctx context.Context, requestID string) (string, error) { return "Pass", nil },
-	)
-	rg := newTestRitualGuard(t, db, func(id string) Minister {
-		if id == "secretary" {
-			return chancellor
-		}
-		return nil
-	}, chancellor)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rg.promptForAbortedRituals(ctx)
-
-	if raised != 0 {
-		t.Errorf("raised %d prompts for a superseded execution, want 0", raised)
-	}
-
-	var pending int64
-	db.Model(&storage.Zhengming{}).Where("status = ?", storage.ZhengmingPending).Count(&pending)
-	if pending != 0 {
-		t.Errorf("found %d pending prompts, want 0", pending)
-	}
-}
-
-// TestPromptForAbortedRituals_RetiresSupersededPromptWithNoAbortedRows is the
-// regression guard for the trap this pass exists to avoid: a superseded
-// prompt's execution is by definition `completed`, so it is OUTSIDE the
-// aborted/stopped/failed filter the boot loop scans. If retirement were gated
-// behind that scan (or its len==0 early return), this prompt would survive -
-// which is precisely how a stale prompt blocked ascent before e1010.
-func TestPromptForAbortedRituals_RetiresSupersededPromptWithNoAbortedRows(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	edict := createSupersedeEdict(t, db, "retire even with zero aborted rows")
-
-	// A sealed edict whose abort prompt is still pending. No aborted/stopped/
-	// failed execution rows exist at all.
-	seal := storage.Seal{
-		SealID: "seal-ruler", EdictID: edict.ID, Username: "testuser",
-		Project: "testproject", MinisterID: "ruler", Realm: "earth", SealedAt: time.Now(),
-	}
-	if err := db.Create(&seal).Error; err != nil {
-		t.Fatalf("failed to create seal: %v", err)
-	}
-	reqID := createAbortPrompt(t, db, edict.ID, "exec-aborted")
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rg.promptForAbortedRituals(ctx)
-
-	status, _, reason := statusOfZhengming(t, db, reqID)
-	if status != storage.ZhengmingDismissed {
-		t.Errorf("status = %q, want %q: boot retirement must not be gated on the aborted scan", status, storage.ZhengmingDismissed)
-	}
-	if !strings.Contains(reason, "edict sealed") {
-		t.Errorf("disposition_reason = %q, want it to name the seal", reason)
-	}
-}
-
-// TestPromptForAbortedRituals_IntentSealDoesNotAutoCompleteOrRetire verifies
-// e713: a live (ruler, intent) seal on an open edict must NOT auto-complete an
-// aborted ritual and must NOT retire its pending abort-recovery zhengming.
-func TestPromptForAbortedRituals_IntentSealDoesNotAutoCompleteOrRetire(t *testing.T) {
-	db := setupRecoveryTestDB(t)
-	edict := createSupersedeEdict(t, db, "open edict with intent seal")
-
-	sealSvc := storage.NewSealService(db)
-	if err := sealSvc.GrantSeal(edict.Key(), "ruler", "intent", storage.JSON{}); err != nil {
-		t.Fatalf("grant ruler intent seal: %v", err)
-	}
-
-	exec := &RitualExecution{
-		ID:         "exec-intent-only",
-		RitualName: "swift-strike",
-		EdictID:    edict.ID,
-		Username:   "testuser",
-		Project:    "testproject",
-		State:      RitualStateAborted,
-		CreatedAt:  time.Now().Add(-time.Minute),
-	}
-	if err := db.Create(exec).Error; err != nil {
-		t.Fatalf("create aborted execution: %v", err)
-	}
-	reqID := createAbortPrompt(t, db, edict.ID, exec.ID)
-
-	rg := newTestRitualGuard(t, db, func(id string) Minister { return nil }, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rg.promptForAbortedRituals(ctx)
-
-	var updated RitualExecution
-	if err := db.First(&updated, "id = ?", exec.ID).Error; err != nil {
-		t.Fatalf("reload execution: %v", err)
-	}
-	if updated.State == RitualStateCompleted {
-		t.Errorf("aborted ritual on edict with only (ruler, intent) seal must NOT be auto-completed")
-	}
-
-	status, _, reason := statusOfZhengming(t, db, reqID)
-	if status != storage.ZhengmingPending {
-		t.Errorf("abort prompt status = %q (reason %q), want pending: (ruler, intent) seal is not ascension", status, reason)
+	if prev.State != RitualStateCompleted {
+		t.Errorf("previous recovering execution state = %q, want completed", prev.State)
 	}
 }

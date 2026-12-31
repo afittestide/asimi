@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
 
 	"github.com/afittestide/asimi/storage"
@@ -236,9 +237,10 @@ func (s *Court) edictRetirementReason(req *storage.Zhengming) (class, reason str
 
 // supersededByExecMarker maps a request ID to the reason it is superseded: its
 // exec marker was replaced by a newer pending request's marker for the same
-// (edict_id, minister_id). Markers are matched the way promptExecID does.
-// Markerless prompts are never grouped, and a lone marker is never superseded —
-// that is why the same-edict clusters without markers keep their gates.
+// (edict_id, minister_id). Markers are matched the way zhengmingExecMarker
+// does. Markerless prompts are never grouped, and a lone marker is never
+// superseded — that is why the same-edict clusters without markers keep their
+// gates.
 func supersededByExecMarker(pending []storage.Zhengming) map[string]string {
 	groups := make(map[edictMinister][]*storage.Zhengming, len(pending))
 	for i := range pending {
@@ -259,12 +261,12 @@ func supersededByExecMarker(pending []storage.Zhengming) map[string]string {
 			return group[i].RequestID < group[j].RequestID
 		})
 		for i := 0; i < len(group)-1; i++ {
-			marker := promptExecID(group[i])
+			marker := zhengmingExecMarker(group[i])
 			if marker == "" {
 				continue
 			}
 			for j := i + 1; j < len(group); j++ {
-				newer := promptExecID(group[j])
+				newer := zhengmingExecMarker(group[j])
 				if newer == "" || newer == marker {
 					continue
 				}
@@ -274,4 +276,21 @@ func supersededByExecMarker(pending []storage.Zhengming) map[string]string {
 		}
 	}
 	return out
+}
+
+// zhengmingExecMarkerPattern extracts an execution ID from a zhengming
+// question that carries an [exec:<id>] marker. A request raised by a released
+// binary may still carry one; matching its shape is all this legacy read path
+// needs.
+var zhengmingExecMarkerPattern = regexp.MustCompile(`\[exec:([^\]]+)\]`)
+
+// zhengmingExecMarker returns the execution ID a request's questions refer to,
+// or "" when no question carries an exec marker.
+func zhengmingExecMarker(req *storage.Zhengming) string {
+	for _, q := range req.Questions {
+		if m := zhengmingExecMarkerPattern.FindStringSubmatch(q.Text); len(m) >= 2 {
+			return m[1]
+		}
+	}
+	return ""
 }

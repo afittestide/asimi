@@ -133,11 +133,6 @@ func runHeadlessModeImpl() int {
 	// Event-driven run (--event): feed the event to the court like any
 	// other event publisher and wait for every triggered ritual to reach a
 	// terminal state.
-	if err := c.WaitForRecovery(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "asimi: failed waiting for recovery: %v\n", err)
-		return 1
-	}
-
 	matched := c.MatchingRituals(storage.EventWebhook, eventPayload)
 	if len(matched) == 0 {
 		eventType, _ := eventPayload["type"].(string)

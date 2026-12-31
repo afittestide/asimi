@@ -3959,18 +3959,20 @@ type mockCourtClient struct {
 	ensureWorktreeFn   func(uint) (string, error)
 	ensuredWorktreeIDs []uint
 
-	setIntentFn             func(uint, string) error
-	snapshot                court.Snapshot
-	getZhengmingFn          func(string) (*storage.Zhengming, error)
-	dismissZhengmingFn      func(string, string) error
-	dismissedZhengming      []dismissedZhengming
-	submitPromptTarget      string
-	submitPromptMsg         string
-	submitPromptChanID      string
-	submitPromptEdictKey    storage.EdictKey
-	submitPromptCalls       int
-	resetMinisterSessionIDs []string
-	restoreMinisterSessions []string
+	setIntentFn                    func(uint, string) error
+	snapshot                       court.Snapshot
+	getZhengmingFn                 func(string) (*storage.Zhengming, error)
+	dismissZhengmingFn             func(string, string) error
+	dismissedZhengming             []dismissedZhengming
+	submitPromptTarget             string
+	submitPromptMsg                string
+	submitPromptChanID             string
+	submitPromptEdictKey           storage.EdictKey
+	submitPromptCalls              int
+	resetMinisterSessionIDs        []string
+	restoreMinisterSessions        []string
+	restoreMinisterSessionChannels []string
+	restoreMinisterSessionErr      error
 
 	// `:!` shell command harness (issues #169/#170): shellCalls records
 	// every RunShellCommand; runShellFn overrides the default blocking
@@ -4193,7 +4195,12 @@ func (m *mockCourtClient) ResetMinisterSession(id string, channelID ...string) {
 
 func (m *mockCourtClient) RestoreMinisterSession(tabType string, msgs []schemas.ChatMessage, channelID ...string) error {
 	m.restoreMinisterSessions = append(m.restoreMinisterSessions, tabType)
-	return nil
+	channel := ""
+	if len(channelID) > 0 {
+		channel = channelID[0]
+	}
+	m.restoreMinisterSessionChannels = append(m.restoreMinisterSessionChannels, channel)
+	return m.restoreMinisterSessionErr
 }
 
 func (m *mockCourtClient) SessionSeams() ([]config.Seam, error) {
@@ -6427,11 +6434,14 @@ func TestHandleSessionSelected_SwitchesToSessionTab(t *testing.T) {
 
 func TestHandleSessionSelected_EmptyTabTypeStaysOnCurrentTab(t *testing.T) {
 	model := newTestModel(t)
+	mock := &mockCourtClient{}
+	model.court = mock
 	model.tabs.DismissWelcome()
 
-	// Start on the chancellor tab
-	model.tabs.SwitchToTabType("secretary")
-	require.Equal(t, "secretary", string(model.tabs.ActiveTab().Type))
+	// Start on a non-secretary tab so a switch to the default would be visible
+	model.tabs.SwitchToTabType("forge")
+	require.Equal(t, "forge", string(model.tabs.ActiveTab().Type))
+	before := len(model.tabs.tabs)
 
 	// Session with no TabType — should not switch
 	session := &court.Session{
@@ -6440,8 +6450,14 @@ func TestHandleSessionSelected_EmptyTabTypeStaysOnCurrentTab(t *testing.T) {
 	}
 	model.handleSessionSelected(session)
 
-	assert.Equal(t, "secretary", string(model.tabs.ActiveTab().Type),
+	assert.Equal(t, "forge", string(model.tabs.ActiveTab().Type),
 		"empty TabType should not cause a tab switch")
+	assert.Len(t, model.tabs.tabs, before, "empty TabType should not open a tab")
+
+	// The history is filed under the resolved secretary type with no channel,
+	// never under the active forge tab's target.
+	assert.Equal(t, []string{"secretary"}, mock.restoreMinisterSessions)
+	assert.Equal(t, []string{""}, mock.restoreMinisterSessionChannels)
 }
 
 func TestHandleSessionSelected_NilSessionIsNoOp(t *testing.T) {
@@ -8152,6 +8168,8 @@ func TestHandleSessionSelected_RitualTabRestoration(t *testing.T) {
 	// Should have called RestoreMinisterSession
 	require.Len(t, mock.restoreMinisterSessions, 1)
 	assert.Equal(t, "chancellor", mock.restoreMinisterSessions[0])
+	require.Len(t, mock.restoreMinisterSessionChannels, 1)
+	assert.Equal(t, "e647", mock.restoreMinisterSessionChannels[0])
 
 	// Should have submitted the pending prompt
 	assert.Equal(t, 1, mock.submitPromptCalls)
@@ -8199,6 +8217,8 @@ func TestHandleSessionSelected_NormalResumeUnchanged(t *testing.T) {
 	// Should have called RestoreMinisterSession
 	require.Len(t, mock.restoreMinisterSessions, 1)
 	assert.Equal(t, "chancellor", mock.restoreMinisterSessions[0])
+	require.Len(t, mock.restoreMinisterSessionChannels, 1)
+	assert.Equal(t, "chancellor", mock.restoreMinisterSessionChannels[0])
 
 	// Should NOT have submitted a prompt
 	assert.Equal(t, 0, mock.submitPromptCalls)
@@ -8258,6 +8278,8 @@ func TestHandleSessionSelected_RitualTabRestoration_ShowsUserMessage(t *testing.
 		}
 	}
 	assert.True(t, foundOriginal, "expected original session messages to be rebuilt in chat")
+	require.Len(t, mock.restoreMinisterSessionChannels, 1)
+	assert.Equal(t, "e647", mock.restoreMinisterSessionChannels[0])
 
 	// Pending fields should be cleared
 	assert.Empty(t, model.pendingPrompt)
@@ -8298,6 +8320,8 @@ func TestHandleSessionSelected_EdictRestoreChatAction(t *testing.T) {
 	// Should have called RestoreMinisterSession with channelID
 	require.Len(t, mock.restoreMinisterSessions, 1)
 	assert.Equal(t, "chancellor", mock.restoreMinisterSessions[0])
+	require.Len(t, mock.restoreMinisterSessionChannels, 1)
+	assert.Equal(t, "e647", mock.restoreMinisterSessionChannels[0])
 
 	// Should NOT have submitted a prompt (Chat action restores without submitting)
 	assert.Equal(t, 0, mock.submitPromptCalls,
@@ -9062,6 +9086,105 @@ func TestMaybeScheduleRenderTick_NilChat(t *testing.T) {
 	cmd := model.maybeScheduleRenderTick(nil)
 	assert.Nil(t, cmd, "nil chat should not schedule a render tick")
 	assert.False(t, model.renderTickPending, "renderTickPending should remain false")
+}
+
+// TestRenderTickInterval_PacedByMeasuredFlushCost covers edict 1189's cadence
+// remedy: a tick must never re-arm faster than a flush can be served. The
+// configured interval stays the floor, and a flush that takes longer than the
+// floor pushes the next tick out past it.
+func TestRenderTickInterval_PacedByMeasuredFlushCost(t *testing.T) {
+	const floor = 100 * time.Millisecond
+
+	assert.Equal(t, floor, renderTickInterval(floor, 0),
+		"with no measured flush cost the configured floor stands")
+	assert.Equal(t, floor, renderTickInterval(floor, 20*time.Millisecond),
+		"a flush cheaper than the floor must not stretch the cadence")
+	assert.Equal(t, 234*time.Millisecond, renderTickInterval(floor, 117*time.Millisecond),
+		"a 117 ms flush (the live median) must pace the next tick past its own cost, not re-arm at 100 ms")
+	assert.Equal(t, 600*time.Millisecond, renderTickInterval(floor, 300*time.Millisecond),
+		"a 300 ms flush (the live max) must not re-arm at the floor either")
+}
+
+// TestRenderTickInterval_NeverFasterThanFlush proves the invariant the pacing
+// exists for: whatever the floor, the next tick is never scheduled before the
+// last flush finished.
+func TestRenderTickInterval_NeverFasterThanFlush(t *testing.T) {
+	for _, floor := range []time.Duration{time.Millisecond, 100 * time.Millisecond, time.Second} {
+		for _, cost := range []time.Duration{0, time.Millisecond, 37 * time.Millisecond, 117 * time.Millisecond, 308 * time.Millisecond} {
+			got := renderTickInterval(floor, cost)
+			require.GreaterOrEqual(t, got, floor, "the configured interval is the floor")
+			if cost > 0 {
+				require.GreaterOrEqual(t, got, cost,
+					"a tick must never re-arm faster than the flush it follows (floor=%v cost=%v)", floor, cost)
+			}
+		}
+	}
+}
+
+// TestMaybeScheduleRenderTick_PacesByRecordedFlushCost proves the wiring, not
+// just the helper: maybeScheduleRenderTick must schedule with the paced
+// interval, so a recorded flush cost dominates the configured floor.
+func TestMaybeScheduleRenderTick_PacesByRecordedFlushCost(t *testing.T) {
+	model := newTestModel(t)
+	model.config.UI.TickInterval = time.Millisecond
+	model.lastFlushCost = 60 * time.Millisecond
+	chat := model.tabs.Content().Chat
+	chat.contentDirty = true
+	model.renderTickPending = false
+
+	cmd := model.maybeScheduleRenderTick(chat)
+	require.NotNil(t, cmd, "dirty chat without pending tick must schedule a render tick")
+
+	start := time.Now()
+	cmdMsg := cmd()
+	assert.IsType(t, chatRenderTickMsg{}, cmdMsg)
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		t.Fatalf("scheduled tick fired after %v: the recorded 60 ms flush cost must pace the next tick, not the 1 ms floor", elapsed)
+	}
+}
+
+// TestChatRenderTickMsg_FlushCostPacesNextTick is the end-to-end cadence
+// invariant: the cost measured by the tick handler is what the next scheduled
+// tick waits off — a tick never re-arms faster than the flush it follows.
+func TestChatRenderTickMsg_FlushCostPacesNextTick(t *testing.T) {
+	model := newTestModel(t)
+	model.config.UI.TickInterval = time.Millisecond
+	model.renderTickPending = true
+	// A transcript-shaped chat whose flush measurably costs more than the 1 ms
+	// floor, so the pacing bound is the measured cost and not the floor.
+	chat := model.tabs.Content().Chat
+	*chat = *buildLiveShapedChat(120)
+	chat.contentDirty = true
+
+	newModel, _ := model.Update(chatRenderTickMsg{})
+	m := newModel.(TUIModel)
+	require.Greater(t, m.lastFlushCost, time.Millisecond,
+		"the tick handler must record a measured flush cost above the 1 ms floor")
+
+	m.renderTickPending = false
+	chat.contentDirty = true
+	cmd := m.maybeScheduleRenderTick(chat)
+	require.NotNil(t, cmd, "dirty chat after a flush must schedule the next tick")
+
+	start := time.Now()
+	cmd()
+	elapsed := time.Since(start)
+	assert.GreaterOrEqual(t, elapsed, m.lastFlushCost,
+		"the next tick (%v) re-armed faster than the flush (%v) that preceded it", elapsed, m.lastFlushCost)
+}
+
+// TestChatRenderTickMsg_RecordsFlushCost asserts the tick handler records the
+// measured flush cost that paces the next tick.
+func TestChatRenderTickMsg_RecordsFlushCost(t *testing.T) {
+	model := newTestModel(t)
+	model.renderTickPending = true
+	model.lastFlushCost = 0
+
+	newModel, _ := model.Update(chatRenderTickMsg{})
+	m := newModel.(TUIModel)
+	assert.False(t, m.renderTickPending, "the tick handler must clear renderTickPending")
+	assert.Greater(t, m.lastFlushCost, time.Duration(0),
+		"the tick handler must record the measured flush cost for the next tick's pacing")
 }
 
 func TestToolCallScheduledMsg_DebouncedRenderScheduling(t *testing.T) {

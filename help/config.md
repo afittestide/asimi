@@ -4,9 +4,10 @@ Asimi can be configured through configuration files and environment variables.
 
 ## Configuration Files
 
-Asimi looks for configuration in this order:
-  1. .agents/asimi.conf        (project-level)
+Asimi looks for configuration in this order (later overrides earlier):
+  1. built-in defaults
   2. ~/.config/asimi/asimi.conf (user-level)
+  3. .agents/asimi.conf        (project-level)
 
 ## Basic Configuration
 

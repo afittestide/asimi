@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/afittestide/asimi/court"
+	"github.com/afittestide/asimi/internal/ministers"
 	"github.com/afittestide/asimi/storage"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -283,11 +284,21 @@ func (m *TUIModel) handleSessionSelected(session *court.Session) tea.Cmd {
 		return nil
 	}
 
+	tabType := session.TabType
+	if tabType == "" {
+		tabType = ministers.Secretary
+	}
 	if m.creatingTab == "" {
-		// Normal resume: clear edict key, switch to session's tab type
+		// Normal resume: clear the edict key. A session with no TabType keeps
+		// the current tab (no switch); otherwise reuse an empty tab of the
+		// session's type, preferring the active one, before opening a new tab.
 		m.currentEdictKey = storage.EdictKey{}
 		if session.TabType != "" {
-			m.tabs.SwitchToTabType(TabType(session.TabType))
+			if i, ok := m.tabs.ReusableTab(TabType(tabType)); ok {
+				m.tabs.SwitchTo(i)
+			} else {
+				m.tabs.OpenMinisterTab(tabType)
+			}
 		}
 	} else {
 		// Edict tab restore: set edict key, stay on the tab
@@ -303,15 +314,23 @@ func (m *TUIModel) handleSessionSelected(session *court.Session) tea.Cmd {
 	// This must happen before the first rebuild tick so the final batch can
 	// submit the pending prompt in the same order as before.
 	if m.court != nil {
-		tabType := session.TabType
-		if tabType == "" {
-			tabType = "secretary"
-		}
+		// An edict restore always uses the edict tab's channel. A normal resume
+		// qualifies the channel only when the active tab is of the session's
+		// type; otherwise (e.g. an empty TabType resolved to secretary while a
+		// forge tab is active) it keeps the bare minister id so the history is
+		// not filed under an unrelated channel.
 		tab := m.tabs.ActiveTab()
-		if m.creatingTab == "" {
-			m.court.RestoreMinisterSession(tabType, session.GetMessages())
+		var err error
+		if m.creatingTab != "" || tab.Type == TabType(tabType) {
+			err = m.court.RestoreMinisterSession(tabType, session.GetMessages(), tab.Target)
 		} else {
-			m.court.RestoreMinisterSession(tabType, session.GetMessages(), tab.Target)
+			err = m.court.RestoreMinisterSession(tabType, session.GetMessages())
+		}
+		if err != nil {
+			// The transcript is still shown, but the next prompt will not
+			// have this history; say so rather than failing silently.
+			slog.Warn("failed to restore minister session", "tab_type", tabType, "error", err)
+			m.commandLine.AddToast(fmt.Sprintf("Could not restore %s session: %v", tabType, err), "error", 5*time.Second)
 		}
 	}
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -917,12 +918,8 @@ func TestAddMinisterTab_ToastReportsFinalLabel(t *testing.T) {
 	model := newTestModel(t)
 	model.tabs.DismissWelcome()
 	model.commandLine.ClearToasts()
-	defs, err := ministers.LoadMinisters()
-	require.NoError(t, err)
-	defsByID := ministers.LookupMap(defs)
-
 	// Secretary already has a default tab, so the new one is suffixed.
-	addMinisterTab(model, defsByID, ministers.Secretary)
+	addMinisterTab(model, ministers.Secretary)
 
 	toasts := model.commandLine.ActiveToasts()
 	require.Len(t, toasts, 1)
@@ -932,10 +929,108 @@ func TestAddMinisterTab_ToastReportsFinalLabel(t *testing.T) {
 	require.NotNil(t, model.tabs.TabByTarget("secretary-2"))
 
 	// A second duplicate advances the suffix, and the toast follows it.
-	addMinisterTab(model, defsByID, ministers.Secretary)
+	addMinisterTab(model, ministers.Secretary)
 	toasts = model.commandLine.ActiveToasts()
 	require.Len(t, toasts, 2)
 	assert.Equal(t, "Opened Secretary 3 tab", toasts[1].Message)
+}
+
+func runScrollTopCommand(t *testing.T, m TUIModel) TUIModel {
+	t.Helper()
+
+	chat := m.tabs.Content().Chat
+	require.NotNil(t, chat)
+	var b strings.Builder
+	for i := 0; i < 200; i++ {
+		b.WriteString("line of streamed AI output\n")
+	}
+	chat.AddAIChunk(b.String())
+	chat.FinalizeLastAIMessage()
+	chat.Viewport.GotoBottom()
+	require.True(t, chat.Viewport.AtBottom(), "seeded chat should start at the bottom")
+
+	newModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	m, ok := newModel.(TUIModel)
+	require.True(t, ok)
+	newModel, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	newModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	require.NotNil(t, cmd, "command mode enter should return a command")
+
+	// The enter path is a tea.Sequence, whose unexported sequenceMsg Update never
+	// sees here; feed its two messages — exit, then the command — in order.
+	newModel, _ = m.Update(ChangeModeMsg{NewMode: "insert"})
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	newModel, cmd = m.Update(commandReadyMsg{command: "1"})
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	require.NotNil(t, cmd)
+	newModel, cmd = m.Update(cmd())
+	m, ok = newModel.(TUIModel)
+	require.True(t, ok)
+	require.Nil(t, cmd)
+	return m
+}
+
+// TestHandleScrollTopCommandEntersScrollMode reproduces
+// https://github.com/afittestide/asimi/issues/203: `:1` must leave the chat
+// scroll-locked at the top so streaming cannot scroll it back down.
+func TestHandleScrollTopCommandEntersScrollMode(t *testing.T) {
+	model := newTestModel(t)
+	newModel, _ := model.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m, ok := newModel.(TUIModel)
+	require.True(t, ok)
+	require.Equal(t, ViewChat, m.tabs.Content().GetActiveView())
+
+	m = runScrollTopCommand(t, m)
+
+	chat := m.tabs.Content().Chat
+	require.Equal(t, "scroll", m.Mode, "after `:1` the TUI should enter SCROLL mode")
+	require.True(t, chat.IsScrollLocked(), "after `:1` the chat should be scroll-locked")
+
+	chat.AddAIChunk("more streamed output while the Ruler reads from the top")
+	chat.UpdateContent()
+	require.True(t, chat.Viewport.AtTop(),
+		"streamed content must not yank the chat away from the top while scroll-locked")
+}
+
+// TestCommandEnterEmitsExitBeforeCommand pins the enter path's ordering: the
+// exit message must reach Update before commandReadyMsg, so the command never
+// observes a stale mode or scroll lock.
+func TestCommandEnterEmitsExitBeforeCommand(t *testing.T) {
+	cl := NewCommandLineComponent()
+	cl.EnterCommandMode("1")
+
+	cmd, handled := cl.HandleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	require.True(t, handled)
+	require.NotNil(t, cmd)
+
+	msg := cmd()
+	_, isBatch := msg.(tea.BatchMsg)
+	require.False(t, isBatch,
+		"a batch loses the exit-before-command order; the enter path must return a tea.Sequence")
+
+	// tea.Sequence yields bubbletea's unexported sequenceMsg: a slice of
+	// commands run in order. Walk it with reflect to read that order.
+	v := reflect.ValueOf(msg)
+	require.Equal(t, reflect.Slice, v.Kind(), "expected a sequence of commands, got %T", msg)
+	require.Equal(t, 2, v.Len(), "expected exit then command, got %d steps", v.Len())
+
+	msgs := make([]tea.Msg, 0, v.Len())
+	for i := 0; i < v.Len(); i++ {
+		step, ok := v.Index(i).Interface().(tea.Cmd)
+		require.True(t, ok, "sequence step %d is not a command", i)
+		msgs = append(msgs, step())
+	}
+
+	require.Equal(t, ChangeModeMsg{NewMode: "insert"}, msgs[0], "the mode exit must be delivered first")
+	ready, ok := msgs[1].(commandReadyMsg)
+	require.True(t, ok, "the command must be delivered second, got %T", msgs[1])
+	require.Equal(t, "1", ready.command)
 }
 
 // TestHandleSwitchCommand_NoRepoInfo refuses loudly when the model has no repo
