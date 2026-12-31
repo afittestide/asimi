@@ -109,6 +109,31 @@ type TUIModel struct {
 
 	// Host command approval state (FIFO queue of commands awaiting approval)
 	pendingHostApprovals []*runners.ApprovalRequestMsg
+	// yesNoQueue is the single FIFO queue of every yes/no prompt the command
+	// line carries or holds, oldest first — consent gates included. The head is
+	// the question the line is showing: a yesNoResponseMsg carries no request
+	// id, so it resolves to the head and can never answer a question the
+	// Ruler is not looking at. The only difference between entries is the
+	// question text and the callback the answer triggers: a gate entry names
+	// the Court request it seals, a plain entry carries its handsoff
+	// auto-answer. A prompt arriving while another owns the line is queued,
+	// never displaced and never dropped. A consent gate is asked on the command
+	// line, never in the dialog, so it is deliberately absent from
+	// pendingZhengmingByChannel.
+	yesNoQueue []yesNoPrompt
+	// yesNoInFlight counts yes/no prompts whose answer the line is still
+	// working through: the line is showing one, or handsoff has returned its
+	// auto-answer. The next queued prompt is revealed only when that answer is
+	// handled, never earlier, so one prompt's answer cannot race the next onto
+	// the line and be read as its answer. A counter, not a bool: several
+	// prompts can be in flight at once and must not clear one another's mark.
+	yesNoInFlight int
+	// consentAnswerInFlight is set between a consent answer leaving the command
+	// line and its AnsweredMsg/AnsweringCancelMsg being handled. The next
+	// queued prompt is revealed only by that handler, so the answer that just
+	// left the line can never be read as the answer to the gate that replaced
+	// it.
+	consentAnswerInFlight bool
 	// Ritual enactment confirmation state
 	pendingRitualEnact *pendingRitualEnact
 	// Seal override confirmation state
@@ -125,10 +150,9 @@ type TUIModel struct {
 	trustDialog *TrustDialog
 	// Handsoff mode: auto-answer YESNO prompts and skip the $EDITOR review
 	// (printing the document in full instead). It does NOT auto-answer
-	// zhengming gates: m.handsoff is read only in enterYesNoOrAuto and in the
-	// EditorRequest case below, never in the ZhengmingPendingMsg case, which
-	// always presents a dialog. This comment used to claim otherwise, and that
-	// lie sat exactly where the e1138 incident was decided.
+	// zhengming gates: handsoff is honoured only when a plain prompt is
+	// revealed, and a gate entry is never auto-answered — the Ruler's consent
+	// is asked for real.
 	handsoff     bool
 	isolatedHost bool
 
@@ -374,15 +398,208 @@ func (m *TUIModel) popPendingHostApproval() *runners.ApprovalRequestMsg {
 	return pending
 }
 
-// enterYesNoOrAuto enters yes/no mode, unless handsoff mode is active.
-// When handsoff is on, it short-circuits with the given answer via a
-// yesNoResponseMsg instead of prompting the user.
-func (m *TUIModel) enterYesNoOrAuto(question string, autoAnswer bool) tea.Cmd {
-	if m.handsoff {
-		slog.Info("handsoff: auto-answering yesno", "question", question, "answer", autoAnswer)
-		return func() tea.Msg { return yesNoResponseMsg{answer: autoAnswer} }
+// yesNoPrompt is one entry in the yes/no queue. The only difference between
+// entries is the question text and the callback the answer triggers: a gate
+// entry (requestID != "") routes the answer to the Court as intent approval
+// or its dismissal; a plain entry dispatches to handleYesNoResponse's state
+// machine and carries its handsoff auto-answer.
+type yesNoPrompt struct {
+	question   string
+	autoAnswer bool
+	requestID  string // "" for a plain prompt; the Court request a gate seals
+	edictID    uint
+}
+
+// pendingGateCount reports how many consent gates await an answer behind the
+// one the command line is showing. A consent gate is a Ruler request even
+// though it is never a dialog, so the "more requests" toast must count it.
+func (m *TUIModel) pendingGateCount() int {
+	n := 0
+	for _, p := range m.yesNoQueue {
+		if p.requestID != "" {
+			n++
+		}
 	}
-	return m.commandLine.EnterYesNoMode(question)
+	if m.showingGate() {
+		return n - 1
+	}
+	return n
+}
+
+// showingGate reports whether the question the command line is showing right
+// now is a consent gate.
+func (m *TUIModel) showingGate() bool {
+	return len(m.yesNoQueue) > 0 && m.yesNoQueue[0].requestID != "" &&
+		m.yesNoInFlight == 0 &&
+		m.commandLine != nil && m.commandLine.IsInYesNoMode()
+}
+
+// gateOwnsAnswer reports whether the queue head is a consent gate that owns
+// the answer slot: the line is showing it, or its answer has left the line
+// (esc or enter exits yes/no mode before the answer message arrives) and is
+// on its way to the handler that retires it. A gate queued behind a plain
+// prompt whose answer is in flight does not own the slot, so that answer can
+// never be read as consent for it.
+func (m *TUIModel) gateOwnsAnswer() bool {
+	return len(m.yesNoQueue) > 0 && m.yesNoQueue[0].requestID != "" &&
+		m.yesNoInFlight == 0 && !m.consentAnswerInFlight
+}
+
+// commandLineIdle reports whether the command line is free to carry a yes/no
+// question: idle in the component's own sense and not inside a TUI mode that
+// owns the keyboard.
+func (m *TUIModel) commandLineIdle() bool {
+	if m.commandLine == nil || !m.commandLine.IsIdle() {
+		return false
+	}
+	switch m.Mode {
+	case "help", "models", "resume", "select", "scroll", "learning", "replace":
+		return false
+	}
+	return true
+}
+
+// enqueueConsentGate records an intent-approval gate in the yes/no queue and
+// shows it if the head may be shown now.
+func (m *TUIModel) enqueueConsentGate(msg court.ZhengmingPendingMsg) tea.Cmd {
+	if msg.RequestID == "" {
+		return nil
+	}
+	if m.showingGate() && m.yesNoQueue[0].requestID == msg.RequestID {
+		return nil
+	}
+	for _, p := range m.yesNoQueue {
+		if p.requestID == msg.RequestID {
+			return nil
+		}
+	}
+	m.yesNoQueue = append(m.yesNoQueue, yesNoPrompt{
+		question:  fmt.Sprintf("Seal edict %d's intent?", msg.EdictKey.ID),
+		requestID: msg.RequestID,
+		edictID:   msg.EdictKey.ID,
+	})
+	return m.showNextYesNo()
+}
+
+// showNextYesNo puts the queue head on the command line when the line is
+// free, and otherwise leaves it held. The two entries differ only in how
+// their answer is triggered: a plain prompt is auto-answered under handsoff
+// without touching the line, while a gate entry is never auto-answered — the
+// Ruler's consent is asked for real, and only once every answer in flight has
+// been handled.
+func (m *TUIModel) showNextYesNo() tea.Cmd {
+	if m.commandLine == nil || len(m.yesNoQueue) == 0 {
+		return nil
+	}
+	next := m.yesNoQueue[0]
+	if next.requestID != "" {
+		// A gate takes the line only when it is idle and no answer is still
+		// being handled, or the answer that just left the line could be read
+		// as consent for it.
+		if m.yesNoInFlight > 0 || m.consentAnswerInFlight || !m.commandLineIdle() {
+			return nil
+		}
+		return m.commandLine.EnterYesNoMode(next.question)
+	}
+	// A plain prompt under handsoff needs no line: its answer fires as soon
+	// as it reaches the head, even while another plain answer is in flight.
+	if m.handsoff {
+		m.yesNoQueue = m.yesNoQueue[1:]
+		m.yesNoInFlight++
+		slog.Info("handsoff: auto-answering yesno", "question", next.question, "answer", next.autoAnswer)
+		return func() tea.Msg { return yesNoResponseMsg{answer: next.autoAnswer} }
+	}
+	// An answer still in flight owns the line: never race the next prompt's
+	// question onto it. A line left in yes/no mode with nothing in flight
+	// holds only a stale question, so the head may take it; any other mode
+	// owns the keyboard and is waited out.
+	if m.yesNoInFlight > 0 || (!m.commandLineIdle() && !m.commandLine.IsInYesNoMode()) {
+		return nil
+	}
+	m.yesNoQueue = m.yesNoQueue[1:]
+	m.yesNoInFlight++
+	return m.commandLine.EnterYesNoMode(next.question)
+}
+
+// sweepRetiredGates drops consent gates the Court no longer holds as
+// pending — retired by a reconnect triage pass before the Ruler answered. A
+// gate that is gone from the Court must never be asked or answered: its queue
+// entry, its resume mark and its showing state all go, and the next queued
+// prompt takes the line if it was the one showing.
+func (m *TUIModel) sweepRetiredGates() tea.Cmd {
+	if m.court == nil || len(m.yesNoQueue) == 0 {
+		return nil
+	}
+	showingRetired := false
+	for _, p := range append([]yesNoPrompt(nil), m.yesNoQueue...) {
+		if p.requestID == "" {
+			continue
+		}
+		req, err := m.court.GetZhengming(p.requestID)
+		// An unreadable Court is not evidence of retirement: keep the gate
+		// rather than guess, and let the Ruler answer or dismiss it.
+		if err != nil || req.Status == storage.ZhengmingPending {
+			continue
+		}
+		if m.showingGate() && m.yesNoQueue[0].requestID == p.requestID {
+			showingRetired = true
+		}
+		delete(m.gateAnsweredRequests, p.requestID)
+		m.retireAnsweredGate(p.requestID)
+	}
+	if showingRetired && m.commandLine != nil && m.commandLine.IsInYesNoMode() {
+		return tea.Batch(m.commandLine.ExitYesNoMode(), m.showNextYesNo())
+	}
+	return m.showNextYesNo()
+}
+
+// removeGate forgets requestID in the yes/no queue without deciding what to
+// show next.
+func (m *TUIModel) removeGate(requestID string) {
+	for i, p := range m.yesNoQueue {
+		if p.requestID == requestID {
+			m.yesNoQueue = append(m.yesNoQueue[:i], m.yesNoQueue[i+1:]...)
+			break
+		}
+	}
+}
+
+// answerGate routes a command-line yes/no answer to the gate that is showing.
+// The line carries no request id, so the queue head is the only gate the
+// answer can belong to; the outcome then travels as AnsweredMsg or
+// AnsweringCancelMsg so cleanup, resume and the edict-action guard come from
+// the one handler.
+func (m *TUIModel) answerGate(msg yesNoResponseMsg) tea.Cmd {
+	if !m.gateOwnsAnswer() {
+		return nil
+	}
+	gate := m.yesNoQueue[0]
+	// The gate leaves the queue now; the next one is shown by the AnsweredMsg
+	// or AnsweringCancelMsg handler, so the answer that just left the line can
+	// never be delivered to the gate that replaces it.
+	m.consentAnswerInFlight = true
+	m.removeGate(gate.requestID)
+	if msg.dismissed {
+		// A dismissal is never an answer: no seal, no cancellation and no
+		// session resume — the edict stays untouched (client-contract §5.3).
+		delete(m.gateAnsweredRequests, gate.requestID)
+		return func() tea.Msg { return AnsweringCancelMsg{RequestID: gate.requestID} }
+	}
+	answers := []string{tools.AnswerCancelEdict}
+	if msg.answer {
+		answers = []string{tools.AnswerApproveIntent}
+	}
+	return func() tea.Msg { return AnsweredMsg{RequestID: gate.requestID, Answers: answers} }
+}
+
+// enterYesNoOrAuto enqueues a plain yes/no prompt and reveals it when it
+// reaches the head of the queue. When handsoff is on, the prompt is
+// auto-answered with the given answer via a yesNoResponseMsg instead of being
+// asked. While another prompt owns the line the question is queued behind it:
+// one prompt's answer must never be read as the answer to another.
+func (m *TUIModel) enterYesNoOrAuto(question string, autoAnswer bool) tea.Cmd {
+	m.yesNoQueue = append(m.yesNoQueue, yesNoPrompt{question: question, autoAnswer: autoAnswer})
+	return m.showNextYesNo()
 }
 
 // NewTUIModel creates a new TUI model
@@ -971,6 +1188,15 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, handledCmd
 	}
 
+	// On a rendered consent gate ctrl+c is a dismissal — the edict is left
+	// untouched and nothing is answered — and is exempt from the double-press
+	// quit for that gate only.
+	if keyStr == "ctrl+c" && m.prompt().RenderedDeliberateAnswer() {
+		var cmd tea.Cmd
+		*m.prompt(), cmd = m.prompt().Update(msg)
+		return m, cmd
+	}
+
 	if keyStr == "ctrl+c" {
 		return m.handleCtrlC()
 	}
@@ -1052,15 +1278,30 @@ func (m TUIModel) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// Route ESC to a rendered answering gate before any vi-mode handling. The
-	// PromptComponent binds esc to AnsweringCancelMsg, but the TUI otherwise
-	// consumes "esc" for vi-mode transitions before any key reaches the prompt —
-	// so the consent hint's "or esc to cancel" would be false, and a Ruler
-	// pressing esc would merely toggle vi mode while the gate stayed armed
-	// (e1138). While a gate is on screen, esc belongs to the gate.
+	// PromptComponent binds esc to AnsweringCancelMsg (a dismissal, never an
+	// answer), but the TUI otherwise consumes "esc" for vi-mode transitions
+	// before any key reaches the prompt — so Esc would merely toggle vi mode
+	// while the gate stayed armed (e1138). While a gate is on screen, esc
+	// belongs to the gate.
 	if keyStr == "esc" && m.prompt().ActiveAnsweringRequest() != "" {
 		var cmd tea.Cmd
 		*m.prompt(), cmd = m.prompt().Update(msg)
 		return m, cmd
+	}
+
+	// The deliberate keys of a rendered consent gate reach the dialog before
+	// vi-mode handling: handleViNormalMode intercepts Enter and drops y/n into
+	// its textarea arm, so a gate on screen in normal mode would silently
+	// refuse them. The event does not change m.Mode. Every other key still
+	// reaches its usual handler, so the dialog stays operable. A visible
+	// completion popup keeps the whole key set — including enter.
+	if m.prompt().RenderedDeliberateAnswer() && !m.showCompletionDialog {
+		switch keyStr {
+		case "y", "Y", "n", "N", "enter":
+			var cmd tea.Cmd
+			*m.prompt(), cmd = m.prompt().Update(msg)
+			return m, cmd
+		}
 	}
 
 	// Handle escape key for vi mode transitions BEFORE other escape handling
@@ -1687,9 +1928,21 @@ func (m TUIModel) handleCompletionDialog(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.completions.SelectPrev()
 		return m, nil
 	default:
-		// Any other key press updates the completion list
+		// Any other key press updates the completion list. The deliberate keys
+		// of a rendered gate belong to the popup, not the gate, while the
+		// popup is visible (requirement 7, e21): they reach the prompt's
+		// textarea exactly as they do for any other question.
 		var cmd tea.Cmd
-		*m.prompt(), cmd = m.prompt().Update(msg)
+		switch msg.String() {
+		case "y", "Y", "n", "N":
+			if m.prompt().RenderedDeliberateAnswer() {
+				m.prompt().TextArea, cmd = m.prompt().TextArea.Update(msg)
+				break
+			}
+			*m.prompt(), cmd = m.prompt().Update(msg)
+		default:
+			*m.prompt(), cmd = m.prompt().Update(msg)
+		}
 		if m.completionMode == "file" {
 			files, err := utils.GetFileTree(".")
 			if err == nil {
@@ -2016,6 +2269,129 @@ func (m *TUIModel) answerableGateOn(target string) string {
 	return ""
 }
 
+// handleYesNoResponse routes a yes/no answer for every prompt that is not a
+// consent gate: onboarding, ritual enactment, isolated-host approval, seal
+// override, edict cancel, host command approval and the update confirmation.
+// A dismissal is treated exactly like a "no" here — these prompts only ever
+// knew true and false, and a dismissal must never start anything.
+func (m TUIModel) handleYesNoResponse(msg yesNoResponseMsg) (tea.Model, tea.Cmd) {
+	// Check if this is a response to the onboarding model selection prompt
+	if m.pendingOnboarding {
+		m.pendingOnboarding = false
+		if msg.answer {
+			if onboardingState(m.config) == onboardingNeedsLogin {
+				return m, handleLoginCommand(&m, nil)
+			}
+			return m, handleModelsCommand(&m, nil)
+		}
+		// User declined — quit with a clear message
+		m.onboardingDeclined = true
+		if onboardingState(m.config) == onboardingNeedsLogin {
+			fmt.Fprintln(os.Stderr, "Asimi needs a provider to function. Run `asimi` again and use :login, or edit ~/.config/asimi/asimi.conf manually.")
+		} else {
+			fmt.Fprintln(os.Stderr, "Asimi needs a model to function. Run `asimi` again and use :model, or edit ~/.config/asimi/asimi.conf manually.")
+		}
+		return m, tea.Quit
+	}
+
+	// Check if this is a response to a ritual enactment request
+	if m.pendingRitualEnact != nil {
+		edictID := m.pendingRitualEnact.edictID
+		m.pendingRitualEnact = nil
+		if msg.answer {
+			// User confirmed - pre-create the ritual tab immediately
+			// for instant visual feedback, then delegate PublishEvent
+			// to the async tea.Cmd wrapper (same pattern as the
+			// "Implement" action path).
+			channelID := fmt.Sprintf("e%d", edictID)
+			m.addTab(ritualTabLabel(channelID), "ritual", channelID, func(tab *Tab) tea.Cmd {
+				chat := m.tabs.ChatByTab(channelID)
+				chat.AddMessage(fmt.Sprintf("%sPreparing ritual for edict %d…", ritualPrefix, edictID))
+				return nil
+			})
+			return m, enactRitualForEdict(&m, edictID, "swift-strike")
+		}
+		// No explicit "declined" message needed; the 📜 notification already shows
+		return m, nil
+	}
+
+	// Check if this is a response to the isolated-host approval prompt.
+	// The exit IS the enforcement: isolated-host mode runs commands on the
+	// host unconditionally, so declining host execution can only mean
+	// ending the session (zhengming c7add99da817a81e).
+	if m.pendingIsolatedHostApproval {
+		m.pendingIsolatedHostApproval = false
+		if msg.answer {
+			m.commandLine.AddToast("Host mode approved: commands run directly on the host", "info", 3*time.Second)
+			return m, nil
+		}
+		slog.Warn("isolated host mode declined: exiting the session")
+		return m, tea.Quit
+	}
+
+	// Check if this is a response to a seal override request
+	if m.pendingSealOverride != nil {
+		if msg.answer {
+			// User confirmed - proceed with sealing, then return to edicts list
+			edictID := m.pendingSealOverride.edictID
+			notes := m.pendingSealOverride.notes
+			m.pendingSealOverride = nil
+			return m, grantRulerSealCmd(&m, edictID, notes)
+		} else {
+			// User declined — go back to edicts list
+			m.pendingSealOverride = nil
+			return m, reloadEdictsListCmd(&m)
+		}
+	}
+
+	// Check if this is a response to an edict cancel request
+	if m.pendingEdictCancel != nil {
+		edictID := m.pendingEdictCancel.edictID
+		m.pendingEdictCancel = nil
+		if msg.answer {
+			return m, cancelEdictCmd(&m, edictID)
+		}
+		return m, reloadEdictsListCmd(&m)
+	}
+
+	// Check if this is a response to a host command approval request
+	if m.peekPendingHostApproval() != nil {
+		// Answer the head of the queue
+		pending := m.popPendingHostApproval()
+		pending.ResponseChan <- msg.answer
+		if msg.answer {
+			// User approved - update the emoji to ⚙️ (executing)
+			m.tabs.Content().Chat.UpdateLastToolCallEmoji(pending.Command, "⚙️")
+		} else {
+			// User denied - update the emoji to ⛔︎
+			m.tabs.Content().Chat.UpdateLastToolCallEmoji(pending.Command, "⛔︎")
+		}
+
+		// Promote the next queued command to the active prompt
+		if next := m.peekPendingHostApproval(); next != nil {
+			// Truncate the MIDDLE, not the head: `--force --grace-period=0`
+			// at the end of a long command must stay visible, or the ruler
+			// would answer yes to a command they cannot see. TruncateMiddle
+			// is rune-safe, so it never splits a multi-byte character.
+			displayCmd := utils.TruncateMiddle(next.Command, 50)
+			return m, m.enterYesNoOrAuto(fmt.Sprintf("Allow `%s` to run?", displayCmd), true)
+		}
+		return m, nil
+	}
+
+	// Otherwise, this is an update confirmation
+	if msg.answer {
+		// User confirmed update
+		return m, handleUpdateConfirm(&m)
+	}
+	// User declined
+	cancelMsg := NewChatMsgBuilder(systemPrefix)
+	cancelMsg.WriteLn("Update cancelled.")
+	cancelMsg.WriteLn("Please run :update again when ready")
+	m.tabs.Content().Chat.AddMessage(cancelMsg.String())
+	return m, nil
+}
+
 // retireAnsweredGate retires requestID everywhere it is still held open: the
 // channel maps, every tab's prompt, and the Chat-capture sentinel if it points
 // at this request. The Ruler acted on this request, so it must not stay listed
@@ -2039,6 +2415,12 @@ func (m *TUIModel) retireAnsweredGate(requestID string) {
 	// left to reconcile and no resize may resurrect its body (e1146).
 	delete(m.presentedGates, requestID)
 	delete(m.gateTabByRequest, requestID)
+	// A consent gate retires from its own queue whichever way it ended
+	// (answered or dismissed), so no stale entry can later be shown as the
+	// Ruler's question, and the answer that just left the line is no longer in
+	// flight.
+	m.consentAnswerInFlight = false
+	m.removeGate(requestID)
 }
 
 // friendlyConnError converts a raw RPC connection error string into a
@@ -3553,15 +3935,15 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Presenting it is what makes it answerable; the presentation is logged
 		// here (client side, visible by default) and, for daemon-delivered
 		// gates, on the row by the Court's delivery path.
-		presentZhengmingDialog(&m, msg)
+		presentCmd := presentZhengmingDialog(&m, msg)
 		slog.Info("zhengming gate presented to Ruler",
 			"request_id", msg.RequestID, "kind", string(msg.Kind), "minister_id", msg.MinisterID)
-		if n := m.prompt().PendingAnsweringCount(); n > 0 && m.commandLine != nil {
+		if n := m.prompt().PendingAnsweringCount() + m.pendingGateCount(); n > 0 && m.commandLine != nil {
 			m.commandLine.AddToast(
 				fmt.Sprintf("%d more Ruler request(s) awaiting an answer (ctrl+n/ctrl+p to switch, :gates to list)", n),
 				"info", 5*time.Second)
 		}
-		return m, nil
+		return m, presentCmd
 
 	case court.ZhengmingTriageMsg:
 		// A reconnect triage pass retired stale gates and delivered dialogs
@@ -3576,7 +3958,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 				chat.AddMessage(systemPrefix + msg.Text)
 			}
 		}
-		return m, nil
+		// Triage may have retired a consent gate the Ruler had not answered;
+		// drop it so the line never asks about a gate the Court has retired.
+		return m, m.sweepRetiredGates()
 
 	case AnsweredMsg:
 		m.retireAnsweredGate(msg.RequestID)
@@ -3592,6 +3976,9 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			gateCmd = resumeGateSession(&m, msg.RequestID, msg.Answers)
 		}
 		go m.handleAnsweringComplete(msg)
+		if next := m.showNextYesNo(); next != nil {
+			gateCmd = tea.Batch(gateCmd, next)
+		}
 		if gateCmd != nil {
 			return m, gateCmd
 		}
@@ -3603,8 +3990,10 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if _, ok := parseEdictActionRequestID(msg.RequestID); ok {
 			return m, reloadEdictsListCmd(&m)
 		}
-		go m.handleAnsweringComplete(AnsweredMsg{RequestID: msg.RequestID, Answers: []string{tools.AnswerChat}})
-		return m, nil
+		// A dismissal is never an answer: the request is retired through
+		// Court.DismissZhengming with a reason, never submitted as Chat.
+		go m.dismissZhengming(msg.RequestID)
+		return m, m.showNextYesNo()
 
 	case AnsweringChatMsg:
 		// Edict action menu "Chat" — open the edict's session, not a
@@ -3751,121 +4140,27 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.enterYesNoOrAuto(onboardingPromptText(state), false)
 
 	case yesNoResponseMsg:
-		// Check if this is a response to the onboarding model selection prompt
-		if m.pendingOnboarding {
-			m.pendingOnboarding = false
-			if msg.answer {
-				if onboardingState(m.config) == onboardingNeedsLogin {
-					return m, handleLoginCommand(&m, nil)
-				}
-				return m, handleModelsCommand(&m, nil)
-			}
-			// User declined — quit with a clear message
-			m.onboardingDeclined = true
-			if onboardingState(m.config) == onboardingNeedsLogin {
-				fmt.Fprintln(os.Stderr, "Asimi needs a provider to function. Run `asimi` again and use :login, or edit ~/.config/asimi/asimi.conf manually.")
-			} else {
-				fmt.Fprintln(os.Stderr, "Asimi needs a model to function. Run `asimi` again and use :model, or edit ~/.config/asimi/asimi.conf manually.")
-			}
-			return m, tea.Quit
+		// The answer can only belong to the question the line is showing:
+		// when a consent gate is the head and owns the answer slot, this
+		// answer is its consent — never the answer to anything queued behind
+		// it. The slot survives esc and enter clearing the question off the
+		// line, so the answer they emit still routes to the gate.
+		if m.gateOwnsAnswer() {
+			return m, m.answerGate(msg)
 		}
-
-		// Check if this is a response to a ritual enactment request
-		if m.pendingRitualEnact != nil {
-			edictID := m.pendingRitualEnact.edictID
-			m.pendingRitualEnact = nil
-			if msg.answer {
-				// User confirmed - pre-create the ritual tab immediately
-				// for instant visual feedback, then delegate PublishEvent
-				// to the async tea.Cmd wrapper (same pattern as the
-				// "Implement" action path).
-				channelID := fmt.Sprintf("e%d", edictID)
-				m.addTab(ritualTabLabel(channelID), "ritual", channelID, func(tab *Tab) tea.Cmd {
-					chat := m.tabs.ChatByTab(channelID)
-					chat.AddMessage(fmt.Sprintf("%sPreparing ritual for edict %d…", ritualPrefix, edictID))
-					return nil
-				})
-				return m, enactRitualForEdict(&m, edictID, "swift-strike")
-			}
-			// No explicit "declined" message needed; the 📜 notification already shows
-			return m, nil
+		// The prompt whose answer this is has now been handled; the queue's
+		// next prompt may take the line.
+		if m.yesNoInFlight > 0 {
+			m.yesNoInFlight--
 		}
-
-		// Check if this is a response to the isolated-host approval prompt.
-		// The exit IS the enforcement: isolated-host mode runs commands on the
-		// host unconditionally, so declining host execution can only mean
-		// ending the session (zhengming c7add99da817a81e).
-		if m.pendingIsolatedHostApproval {
-			m.pendingIsolatedHostApproval = false
-			if msg.answer {
-				m.commandLine.AddToast("Host mode approved: commands run directly on the host", "info", 3*time.Second)
-				return m, nil
-			}
-			slog.Warn("isolated host mode declined: exiting the session")
-			return m, tea.Quit
+		next, cmd := m.handleYesNoResponse(msg)
+		if nm, ok := next.(TUIModel); ok {
+			m = nm
 		}
-
-		// Check if this is a response to a seal override request
-		if m.pendingSealOverride != nil {
-			if msg.answer {
-				// User confirmed - proceed with sealing, then return to edicts list
-				edictID := m.pendingSealOverride.edictID
-				notes := m.pendingSealOverride.notes
-				m.pendingSealOverride = nil
-				return m, grantRulerSealCmd(&m, edictID, notes)
-			} else {
-				// User declined — go back to edicts list
-				m.pendingSealOverride = nil
-				return m, reloadEdictsListCmd(&m)
-			}
+		if revealCmd := m.showNextYesNo(); revealCmd != nil {
+			cmd = tea.Batch(cmd, revealCmd)
 		}
-
-		// Check if this is a response to an edict cancel request
-		if m.pendingEdictCancel != nil {
-			edictID := m.pendingEdictCancel.edictID
-			m.pendingEdictCancel = nil
-			if msg.answer {
-				return m, cancelEdictCmd(&m, edictID)
-			}
-			return m, reloadEdictsListCmd(&m)
-		}
-
-		// Check if this is a response to a host command approval request
-		if m.peekPendingHostApproval() != nil {
-			// Answer the head of the queue
-			pending := m.popPendingHostApproval()
-			pending.ResponseChan <- msg.answer
-			if msg.answer {
-				// User approved - update the emoji to ⚙️ (executing)
-				m.tabs.Content().Chat.UpdateLastToolCallEmoji(pending.Command, "⚙️")
-			} else {
-				// User denied - update the emoji to ⛔︎
-				m.tabs.Content().Chat.UpdateLastToolCallEmoji(pending.Command, "⛔︎")
-			}
-
-			// Promote the next queued command to the active prompt
-			if next := m.peekPendingHostApproval(); next != nil {
-				// Truncate the MIDDLE, not the head: `--force --grace-period=0`
-				// at the end of a long command must stay visible, or the ruler
-				// would answer yes to a command they cannot see. TruncateMiddle
-				// is rune-safe, so it never splits a multi-byte character.
-				displayCmd := utils.TruncateMiddle(next.Command, 50)
-				return m, m.enterYesNoOrAuto(fmt.Sprintf("Allow `%s` to run?", displayCmd), true)
-			}
-			return m, nil
-		}
-
-		// Otherwise, this is an update confirmation
-		if msg.answer {
-			// User confirmed update
-			return m, handleUpdateConfirm(&m)
-		}
-		// User declined
-		cancelMsg := NewChatMsgBuilder(systemPrefix)
-		cancelMsg.WriteLn("Update cancelled.")
-		cancelMsg.WriteLn("Please run :update again when ready")
-		m.tabs.Content().Chat.AddMessage(cancelMsg.String())
-		return m, nil
+		return m, cmd
 
 	case inputResponseMsg:
 		// Handle a gate dismissal reason from the :gates view
@@ -4070,9 +4365,14 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.commandLine.AddToast(fmt.Sprintf("Gate not dismissed: %v", msg.err), "warning", 4*time.Second)
 		} else {
 			m.commandLine.AddToast(fmt.Sprintf("Gate %s dismissed", msg.requestID), "info", 3*time.Second)
+			// The Court just retired this request: the TUI must forget it in
+			// every record, or a held consent gate would be asked about a gate
+			// that no longer exists and its answer would go nowhere.
+			delete(m.gateAnsweredRequests, msg.requestID)
+			m.retireAnsweredGate(msg.requestID)
 		}
 		// Return to the refreshed list either way.
-		return m, handleGatesCommand(&m, nil)
+		return m, tea.Batch(handleGatesCommand(&m, nil), m.showNextYesNo())
 
 	case edictSelectedMsg:
 		// Show the edict action menu for the selected edict
@@ -4159,6 +4459,11 @@ func (m TUIModel) handleCustomMessages(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.prompt().Style = m.prompt().Style.BorderForeground(globalTheme.PromptOffBorder)
 		}
 
+		// The line may just have come back to idle: the next queued yes/no
+		// prompt — gate or plain — takes it now.
+		if cmd := m.showNextYesNo(); cmd != nil {
+			return m, cmd
+		}
 		return m, nil
 
 	case commandReadyMsg:
@@ -5290,6 +5595,17 @@ func (m *TUIModel) handleAnsweringComplete(msg AnsweredMsg) {
 	}
 }
 
+// dismissZhengming retires a gate the Ruler dismissed (Esc / ctrl+c) without
+// answering it. Runs in a goroutine from the Update loop.
+func (m *TUIModel) dismissZhengming(requestID string) {
+	if m.court == nil {
+		return
+	}
+	if err := m.court.DismissZhengming(requestID, "court: dismissed by ruler"); err != nil {
+		slog.Error("failed to dismiss zhengming", "request_id", requestID, "error", err)
+	}
+}
+
 // openGateAnswering opens the existing answering dialog for a gate selected in
 // the :gates view, routed the way a native ZhengmingPendingMsg would be: the
 // gate's tab (or the minister's tab) receives it, so the answer flows through
@@ -5330,7 +5646,17 @@ func openGateAnswering(m *TUIModel, gate GateItem) tea.Cmd {
 // question's full body text into that tab's chat viewport (deduplicated per
 // RequestID) when a concise Summary is shown in the prompt, records the
 // pending request on the tab, and opens Answering mode.
-func presentZhengmingDialog(m *TUIModel, msg court.ZhengmingPendingMsg) {
+//
+// It is the single funnel every delivery path converges on, so the consent
+// branch lives here: an intent-approval gate is asked on the command line
+// where the Ruler already is, never in the dialog. Its tab is not created or
+// switched to, its body is not written, and it is never recorded on a prompt's
+// answering state — a typed message on the ritual tab must not become a
+// consent answer, bypassing the y-then-Enter that §5.3 makes normative.
+func presentZhengmingDialog(m *TUIModel, msg court.ZhengmingPendingMsg) tea.Cmd {
+	if msg.Kind.IsRulerConsent() {
+		return m.enqueueConsentGate(msg)
+	}
 	if m.tabs.IsWelcome() {
 		m.tabs.DismissWelcome()
 	}
@@ -5382,6 +5708,7 @@ func presentZhengmingDialog(m *TUIModel, msg court.ZhengmingPendingMsg) {
 		m.setPendingZhengming(target, msg.RequestID)
 	}
 	m.prompt().HandleZhengmingPending(msg)
+	return nil
 }
 
 // reconcileGateBody makes the tab hold the full body of a gate exactly when the
@@ -5502,8 +5829,7 @@ func (m *TUIModel) reconcilePresentedGates() {
 // pending there, the same steps the ZhengmingPendingMsg handler performs
 // for a native dialog.
 func deliverGateDialog(m *TUIModel, msg court.ZhengmingPendingMsg) tea.Cmd {
-	presentZhengmingDialog(m, msg)
-	return nil
+	return presentZhengmingDialog(m, msg)
 }
 
 // resumeGateSession is the Ruler's amendment (2026-11-17, reworded e1087):

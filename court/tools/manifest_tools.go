@@ -93,15 +93,16 @@ type RecordVerdictTool struct {
 func (t RecordVerdictTool) Name() string { return "record_verdict" }
 
 func (t RecordVerdictTool) Description() string {
-	return "Records test results for an edict or specific Ling. Input: JSON with 'edict_id', 'ling_id' (optional), 'passed' (boolean), and 'details' (optional)."
+	return "Records test results for an edict or specific Ling. Input: JSON with 'edict_id', 'ling_id' (optional), 'passed' (boolean), 'details' (optional), and 'edict_level' (optional boolean: record an edict-level verdict when there are no manifests, e.g. for manifest-less rituals like project-init)."
 }
 
 func (t RecordVerdictTool) Call(ctx context.Context, input string) (string, error) {
 	var params struct {
-		EdictID uint   `json:"edict_id"`
-		LingID  string `json:"ling_id"`
-		Passed  bool   `json:"passed"`
-		Details string `json:"details"`
+		EdictID    uint   `json:"edict_id"`
+		LingID     string `json:"ling_id"`
+		Passed     bool   `json:"passed"`
+		Details    string `json:"details"`
+		EdictLevel bool   `json:"edict_level"`
 	}
 	if err := json.Unmarshal([]byte(input), &params); err != nil {
 		return "", fmt.Errorf("invalid input: %w", err)
@@ -162,8 +163,17 @@ func (t RecordVerdictTool) Call(ctx context.Context, input string) (string, erro
 		recordedCount++
 	}
 
-	// If no manifests, record verdict for edict directly (for rituals like project-init)
+	// If no manifests matched, the edict-level fallback is explicit opt-in
+	// (e.g. project-init). Without it a second record_verdict after every
+	// manifest was already quenched would mint a stale edict-level verdict
+	// that latest-wins the ritual's check_verdicts_passed gate (e202).
 	if recordedCount == 0 {
+		if !params.EdictLevel {
+			// Nothing was recorded, but sealing still depends on existing
+			// state (e.g. a pre-seeded edict-level verdict), so check it.
+			sealed := t.sealIfComplete(key)
+			return fmt.Sprintf("no pending manifests for edict %d; nothing recorded — if this ritual records an edict-level verdict, pass edict_level=true (sealed=%v)", params.EdictID, sealed), nil
+		}
 		verdictID := GenerateID("verdict", fmt.Sprintf("%d", params.EdictID), "edict", fmt.Sprintf("%d", time.Now().UnixNano()))
 		verdict := storage.JudgeVerdict{
 			VerdictID:  verdictID,
@@ -263,10 +273,11 @@ func (t RecordVerdictTool) ParameterSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"edict_id": map[string]any{"type": "integer", "description": "The edict ID"},
-			"ling_id":  map[string]any{"type": "string", "description": "Optional Ling ID to record verdict for"},
-			"passed":   map[string]any{"type": "boolean", "description": "Whether the tests passed"},
-			"details":  map[string]any{"type": "string", "description": "Additional details about the verdict"},
+			"edict_id":    map[string]any{"type": "integer", "description": "The edict ID"},
+			"ling_id":     map[string]any{"type": "string", "description": "Optional Ling ID to record verdict for"},
+			"passed":      map[string]any{"type": "boolean", "description": "Whether the tests passed"},
+			"details":     map[string]any{"type": "string", "description": "Additional details about the verdict"},
+			"edict_level": map[string]any{"type": "boolean", "description": "Opt-in: record an edict-level verdict when no pending manifests exist (for manifest-less rituals like project-init). Without it, a no-manifest call records nothing and returns a diagnostic."},
 		},
 		"required": []string{"edict_id", "passed"},
 	}

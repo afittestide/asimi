@@ -152,15 +152,18 @@ func TestJudge_VerdictFlow(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, edict)
 
-	manifestID := stageManifestForTest(t, db, edict.Key(), "", "test.go", "TestFunc", "hash1")
+	// Stage the manifest in the tool's scope (base username/project) — the
+	// edict row itself carries no username, so edict.Key() would miss it.
+	key := storage.EdictKey{ID: edict.ID, Username: base.username, Project: base.project}
+	manifestID := stageManifestForTest(t, db, key, "", "test.go", "TestFunc", "hash1")
 
 	// Record a passing verdict (simulates what the ritual's record_verdict step does)
 	verdictID := GenerateID("verdict", manifestID, "auto")
 	verdict := storage.JudgeVerdict{
 		VerdictID:  verdictID,
 		ManifestID: manifestID,
-		Username:   edict.Key().Username,
-		Project:    edict.Key().Project,
+		Username:   key.Username,
+		Project:    key.Project,
 		TestSuite:  "auto",
 		Outcome:    storage.VerdictPassed,
 		Evidence:   storage.JSON{"reason": "no CI configured"},

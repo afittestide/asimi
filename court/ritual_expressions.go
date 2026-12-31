@@ -3,6 +3,7 @@ package court
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -1765,6 +1766,13 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 		exec.Data["pending_zhengming"] = requestID
 		answer, err := r.waitForZhengming(ctx, exec, requestID)
 		if err != nil {
+			if errors.Is(err, ErrZhengmingDismissed) {
+				// The Ruler dismissed the gate: the edict stays untouched and
+				// nothing is answered. A dismissal is not a step failure.
+				r.logger.Info("intent approval gate dismissed; edict left untouched",
+					"edict_id", thenKey.ID, "request_id", requestID)
+				return nil
+			}
 			return fmt.Errorf("waiting for ruler intent approval failed: %w", err)
 		}
 		switch answer.Answer {
@@ -1787,8 +1795,6 @@ func (r *RitualRunner) runThen(ctx context.Context, exec *RitualExecution, fn st
 				return fmt.Errorf("failed to cancel edict %d: %w", thenKey.ID, err)
 			}
 			r.emitEvent(thenKey, storage.EventEdictCancelled, storage.JSON{})
-			return nil
-		case tools.AnswerChat, "":
 			return nil
 		default:
 			// A freeform answer at the gate is a Ruler revision: it carries the

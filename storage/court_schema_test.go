@@ -807,6 +807,74 @@ func TestZhengmingKind_PersistsAndSurvivesReordering(t *testing.T) {
 	}
 }
 
+// TestDeliberateAnswerMapping pins the one place that decides what a
+// deliberate y and n commit. The consent gate is bound to the wire values
+// court dispatches on (asserted as literals: this package cannot import
+// court/tools); an unlabelled gate maps to its own first two options, with
+// those same strings as hint labels; fewer than two options yield no mapping.
+func TestDeliberateAnswerMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		kind                       ZhengmingKind
+		options                    []string
+		yes, no, yesLabel, noLabel string
+	}{
+		{
+			name:     "consent gate",
+			kind:     ZhengmingKindIntentApproval,
+			options:  []string{"something", "else"},
+			yes:      "Approve intent",
+			no:       "Cancel edict",
+			yesLabel: "approve the intent",
+			noLabel:  "cancel the edict",
+		},
+		{
+			name:     "unlabelled gate with two options",
+			kind:     ZhengmingKindUnspecified,
+			options:  []string{"Option A", "Option B"},
+			yes:      "Option A",
+			no:       "Option B",
+			yesLabel: "Option A",
+			noLabel:  "Option B",
+		},
+		{
+			name:    "unlabelled gate with fewer than two options",
+			kind:    ZhengmingKindUnspecified,
+			options: []string{"OnlyChoice"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yes, no, yesLabel, noLabel := DeliberateAnswerMapping(tc.kind, tc.options)
+			if yes != tc.yes || no != tc.no || yesLabel != tc.yesLabel || noLabel != tc.noLabel {
+				t.Errorf("DeliberateAnswerMapping(%q, %v) = (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+					tc.kind, tc.options, yes, no, yesLabel, noLabel,
+					tc.yes, tc.no, tc.yesLabel, tc.noLabel)
+			}
+		})
+	}
+}
+
+// TestDeliberateChoiceHint pins the shared choice wording: the pending choice
+// is named, and no dismissal key is claimed — that clause belongs to each
+// client (client-contract.md §5.3).
+func TestDeliberateChoiceHint(t *testing.T) {
+	got := DeliberateChoiceHint("approve the intent", "cancel the edict", "")
+	if got != "y approve the intent, n cancel the edict" {
+		t.Errorf("unset choice = %q", got)
+	}
+	if got := DeliberateChoiceHint("approve the intent", "cancel the edict", "y"); got != "y chosen: approve the intent" {
+		t.Errorf("pending y = %q", got)
+	}
+	if got := DeliberateChoiceHint("approve the intent", "cancel the edict", "n"); got != "n chosen: cancel the edict" {
+		t.Errorf("pending n = %q", got)
+	}
+	for _, pending := range []string{"", "y", "n"} {
+		if s := DeliberateChoiceHint("a", "b", pending); strings.Contains(s, "dismiss") || strings.Contains(strings.ToLower(s), "esc") {
+			t.Errorf("the shared wording must not name a dismissal key: %q", s)
+		}
+	}
+}
+
 // TestZhengmingKind_UnspecifiedIsNotAutoAnswerable pins the conservative rule:
 // a row with no kind and no recognisable legacy shape must not be guessed at.
 func TestZhengmingKind_UnspecifiedIsNotAutoAnswerable(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/storage"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
@@ -73,11 +74,14 @@ func TestAllManifestsQuenched_NoManifests_EdictLevelVerdict(t *testing.T) {
 	err = db.Create(&verdict).Error
 	assert.NoError(t, err)
 
-	// Use the tools RecordVerdictTool to check sealing
+	// Use the tools RecordVerdictTool to check sealing. No pending manifests,
+	// so the call records nothing — but the pre-seeded edict-level verdict
+	// above still seals the edict.
 	tool := tools.RecordVerdictTool{Ctx: toolContextForTest(base)}
 	input := fmt.Sprintf(`{"edict_id": %d, "passed": true, "details": "project-init complete"}`, edict.ID)
 	result, err := tool.Call(context.Background(), input)
 	assert.NoError(t, err)
+	assert.Contains(t, result, "no pending manifests")
 	assert.Contains(t, result, "sealed=true")
 }
 
@@ -95,8 +99,9 @@ func TestRecordVerdictTool_EdictLevelVerdict(t *testing.T) {
 	// Create the tool
 	tool := tools.RecordVerdictTool{Ctx: toolContextForTest(base)}
 
-	// Call with passed=true for edict with no manifests
-	input := fmt.Sprintf(`{"edict_id": %d, "passed": true, "details": "init complete"}`, edict.ID)
+	// Call with passed=true for edict with no manifests — the edict-level
+	// verdict is an explicit opt-in (e202)
+	input := fmt.Sprintf(`{"edict_id": %d, "passed": true, "details": "init complete", "edict_level": true}`, edict.ID)
 	result, err := tool.Call(ctx, input)
 	assert.NoError(t, err)
 	assert.Contains(t, result, "passed=true")
@@ -186,8 +191,8 @@ func TestRecordVerdictTool_EdictLevelFailed(t *testing.T) {
 	// Create the tool
 	tool := tools.RecordVerdictTool{Ctx: toolContextForTest(base)}
 
-	// Call with passed=false
-	input := fmt.Sprintf(`{"edict_id": %d, "passed": false, "details": "init failed"}`, edict.ID)
+	// Call with passed=false — edict-level is an explicit opt-in (e202)
+	input := fmt.Sprintf(`{"edict_id": %d, "passed": false, "details": "init failed", "edict_level": true}`, edict.ID)
 	result, err := tool.Call(ctx, input)
 	assert.NoError(t, err)
 	assert.Contains(t, result, "passed=false")
@@ -208,9 +213,9 @@ func TestRecordVerdictTool_EdictLevelFailedNotSealed(t *testing.T) {
 	edict, err := CreateEdictForTest(db, "Failed init edict")
 	assert.NoError(t, err)
 
-	// Record a failed edict-level verdict via the tool
+	// Record a failed edict-level verdict via the tool (explicit opt-in, e202)
 	tool := tools.RecordVerdictTool{Ctx: toolContextForTest(base)}
-	input := fmt.Sprintf(`{"edict_id": %d, "passed": false, "details": "init failed"}`, edict.ID)
+	input := fmt.Sprintf(`{"edict_id": %d, "passed": false, "details": "init failed", "edict_level": true}`, edict.ID)
 	result, err := tool.Call(context.Background(), input)
 	assert.NoError(t, err)
 	assert.Contains(t, result, "sealed=false")
@@ -225,19 +230,109 @@ func TestRecordVerdictTool_EdictLevelPassedThenFailed(t *testing.T) {
 	edict, err := CreateEdictForTest(db, "Retried init edict")
 	assert.NoError(t, err)
 
-	// First: passed verdict
+	// First: passed verdict (explicit opt-in, e202)
 	tool := tools.RecordVerdictTool{Ctx: toolContextForTest(base)}
-	input := fmt.Sprintf(`{"edict_id": %d, "passed": true, "details": "first pass"}`, edict.ID)
+	input := fmt.Sprintf(`{"edict_id": %d, "passed": true, "details": "first pass", "edict_level": true}`, edict.ID)
 	result, err := tool.Call(context.Background(), input)
 	assert.NoError(t, err)
 	assert.Contains(t, result, "sealed=true")
 
 	// Later: failed verdict (supersedes the passed one)
 	time.Sleep(10 * time.Millisecond)
-	inputFail := fmt.Sprintf(`{"edict_id": %d, "passed": false, "details": "fail"}`, edict.ID)
+	inputFail := fmt.Sprintf(`{"edict_id": %d, "passed": false, "details": "fail", "edict_level": true}`, edict.ID)
 	result, err = tool.Call(context.Background(), inputFail)
 	assert.NoError(t, err)
 	assert.Contains(t, result, "sealed=false")
+}
+
+// TestRecordVerdictTool_SecondCallAfterQuenchDoesNotMintEdictVerdict is the
+// e202 regression: a second record_verdict that arrives after every manifest
+// was already quenched must not mint a stale edict-level verdict row and must
+// not flip the edict's latest outcome. The edict-level fallback is now an
+// explicit opt-in (edict_level=true).
+func TestRecordVerdictTool_SecondCallAfterQuenchDoesNotMintEdictVerdict(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	base := NewMinisterBase(db, nil, nil, "testuser", "testproject", nil)
+
+	edict, err := CreateEdictForTest(db, "Feature edict")
+	assert.NoError(t, err)
+
+	key := storage.EdictKey{ID: edict.ID, Username: base.username, Project: base.project}
+	manifestID := stageManifestForTest(t, db, key, "", "feature.go", "TestFeature", "hash1")
+
+	tool := tools.RecordVerdictTool{Ctx: toolContextForTest(base)}
+
+	// First round: the verdict quenches the manifest and seals the edict.
+	input := fmt.Sprintf(`{"edict_id": %d, "passed": true}`, edict.ID)
+	result, err := tool.Call(context.Background(), input)
+	assert.NoError(t, err)
+	assert.Contains(t, result, "sealed=true")
+
+	// Second round (e.g. a re-run or duplicated ritual step): no pending
+	// manifests remain and edict_level is not set — nothing must be recorded.
+	time.Sleep(10 * time.Millisecond)
+	result, err = tool.Call(context.Background(), input)
+	assert.NoError(t, err)
+	assert.Contains(t, result, "no pending manifests for edict")
+	assert.Contains(t, result, "edict_level=true")
+	assert.NotContains(t, result, "Recorded verdict")
+
+	// No edict-level verdict row was minted.
+	var edictVerdicts []storage.JudgeVerdict
+	err = db.Where("manifest_id = '' AND test_suite = 'edict'").Find(&edictVerdicts).Error
+	assert.NoError(t, err)
+	assert.Empty(t, edictVerdicts, "second record_verdict must not mint an edict-level verdict")
+
+	// The manifest's verdict is still the only verdict and remains passed.
+	var verdicts []storage.JudgeVerdict
+	err = db.Where("manifest_id = ?", manifestID).Find(&verdicts).Error
+	assert.NoError(t, err)
+	require.Len(t, verdicts, 1)
+	assert.Equal(t, storage.VerdictPassed, verdicts[0].Outcome)
+
+	// The edict's latest outcome must still be passed: no failed row was
+	// minted, so nothing flipped the latest-wins ordering.
+	var failedCount int64
+	err = db.Model(&storage.JudgeVerdict{}).
+		Where("username = ? AND project = ? AND outcome = ?", key.Username, key.Project, storage.VerdictFailed).
+		Count(&failedCount).Error
+	assert.NoError(t, err)
+	assert.Zero(t, failedCount, "no failed verdict may exist for the edict")
+}
+
+// TestRecordVerdictTool_EdictLevelOptInStillRecords verifies the explicit
+// opt-in still records a genuine first verdict for a manifest-less ritual
+// (e.g. project-init) — the e202 change makes the fallback opt-in, not gone.
+func TestRecordVerdictTool_EdictLevelOptInStillRecords(t *testing.T) {
+	db := setupMinisterTestDB(t)
+	base := NewMinisterBase(db, nil, nil, "testuser", "testproject", nil)
+
+	edict, err := CreateEdictForTest(db, "Manifest-less ritual")
+	assert.NoError(t, err)
+
+	tool := tools.RecordVerdictTool{Ctx: toolContextForTest(base)}
+
+	// Without the flag: nothing is recorded, a diagnostic is returned.
+	input := fmt.Sprintf(`{"edict_id": %d, "passed": true}`, edict.ID)
+	result, err := tool.Call(context.Background(), input)
+	assert.NoError(t, err)
+	assert.Contains(t, result, "no pending manifests for edict")
+	var count int64
+	db.Model(&storage.JudgeVerdict{}).Count(&count)
+	assert.Zero(t, count)
+
+	// With the flag: the edict-level verdict is recorded and seals.
+	time.Sleep(10 * time.Millisecond)
+	inputOptIn := fmt.Sprintf(`{"edict_id": %d, "passed": true, "edict_level": true}`, edict.ID)
+	result, err = tool.Call(context.Background(), inputOptIn)
+	assert.NoError(t, err)
+	assert.Contains(t, result, "Recorded verdict")
+	assert.Contains(t, result, "sealed=true")
+
+	var verdict storage.JudgeVerdict
+	err = db.Where("manifest_id = '' AND test_suite = 'edict'").First(&verdict).Error
+	assert.NoError(t, err, "opt-in edict-level verdict should be recorded")
+	assert.Equal(t, storage.VerdictPassed, verdict.Outcome)
 }
 
 // TestListPendingManifestsTool_Format tests the Format method of ListPendingManifestsTool

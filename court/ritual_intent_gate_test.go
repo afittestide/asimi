@@ -72,7 +72,7 @@ func newIntentGateFixture(t *testing.T, intent string) *intentGateFixture {
 		return "zm-510", nil
 	}
 	runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
-		return tools.AnswerChat, nil
+		return "", ErrZhengmingDismissed
 	}
 	f.runner = runner
 
@@ -635,8 +635,8 @@ func revisionRun(t *testing.T, edited string, gateAnswers ...string) (*RitualExe
 			Update("intent", text).Error
 	}
 	// Every gate raises the same request ID; gateAnswers decides what the
-	// Ruler says at each, and a bare Chat dismissal (the fallback) answers
-	// nothing, so a loop with no more answers simply ends.
+	// Ruler says at each, and a dismissal (the fallback) answers nothing, so a
+	// loop with no more answers simply ends.
 	runner.requestZhengming = func(ctx context.Context, k storage.EdictKey, questions storage.ZhengmingQuestions, kind storage.ZhengmingKind, priority storage.ZhengmingPriority, caller string) (string, error) {
 		return "zm-610", nil
 	}
@@ -646,7 +646,8 @@ func revisionRun(t *testing.T, edited string, gateAnswers ...string) (*RitualExe
 			gateAnswers = gateAnswers[1:]
 			return answer, nil
 		}
-		return tools.AnswerChat, nil
+		// No answer remains: the gate was dismissed, which answers nothing.
+		return "", ErrZhengmingDismissed
 	}
 	stepState = &exec.stepStates[1]
 	require.NoError(t, runner.Run(ctx, exec))
@@ -747,21 +748,21 @@ func TestRulerRevision_KeepsTheRulersBytesAndRecovery(t *testing.T) {
 // the same carrier is treated as a revision by the same full loop: a freeform
 // answer at the gate records ruler_revised_intent (without a byte count, since
 // the gate saved no text of its own), never step_failed, and the scheduled call
-// is settled with the ✎ notice. A bare Chat dismissal is not a revision and
-// records neither.
+// is settled with the ✎ notice. A dismissal is not a revision: it answers
+// nothing and records neither.
 func TestRulerRevision_CoversTheFreeformCarrierToo(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
-		answer       string
+		answers      []string
 		wantRevision bool
 	}{
-		{"freeform answer", "please shorten the scope", true},
-		{"bare Chat dismissal", tools.AnswerChat, false},
+		{"freeform answer", []string{"please shorten the scope"}, true},
+		{"dismissal", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// No $EDITOR save: the gate is what answers, so the revision can
 			// only come from the freeform carrier.
-			exec, stepMsgs, other, db, _ := revisionRun(t, "", tc.answer)
+			exec, stepMsgs, other, db, _ := revisionRun(t, "", tc.answers...)
 
 			var revised, failed []storage.TianEvent
 			var all []storage.TianEvent
@@ -783,8 +784,9 @@ func TestRulerRevision_CoversTheFreeformCarrierToo(t *testing.T) {
 			}
 
 			if !tc.wantRevision {
-				assert.Empty(t, revised, "a Chat dismissal answers nothing and records no revision")
-				assert.Empty(t, settled, "a Chat dismissal settles no scheduled call with a ✎ notice")
+				assert.Empty(t, revised, "a dismissal answers nothing and records no revision")
+				assert.Empty(t, settled, "a dismissal settles no scheduled call with a ✎ notice")
+				assert.Empty(t, failed, "a dismissal is not a step failure")
 				return
 			}
 
@@ -801,11 +803,11 @@ func TestRulerRevision_CoversTheFreeformCarrierToo(t *testing.T) {
 
 			notice, _ := ev.Payload["message"].(string)
 			assert.Contains(t, notice, "revised the intent")
-			assert.Contains(t, notice, tc.answer, "the Ruler's own words must survive to the notice")
+			assert.Contains(t, notice, tc.answers[0], "the Ruler's own words must survive to the notice")
 			assert.NotContains(t, notice, "Failed")
 
 			require.Len(t, settled, 1, "the scheduled call must be settled by the ✎ notice")
-			assert.Contains(t, settled[0].Message, tc.answer)
+			assert.Contains(t, settled[0].Message, tc.answers[0])
 
 			// The step's retry accounting is unchanged: one answer, one retry.
 			// (Its status and message at the instant of the revision are pinned

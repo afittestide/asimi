@@ -295,6 +295,45 @@ func (k ZhengmingKind) IsRulerConsent() bool {
 	return k == ZhengmingKindIntentApproval
 }
 
+// IsDeliberateAnswer reports whether a gate of this kind is answered
+// deliberately: chosen with y or n and committed with Enter, never by a bare
+// Enter. It holds for the Ruler consent gate and for an unlabelled gate, which
+// fails closed. It decides only that the gate is deliberate — the answer
+// values stay with the kind (kind-bound consent answers, or the gate's own
+// options for an unlabelled gate).
+func (k ZhengmingKind) IsDeliberateAnswer() bool {
+	return k.IsRulerConsent() || k == ZhengmingKindUnspecified
+}
+
+// DeliberateAnswerMapping returns what a deliberate y and n commit for a gate
+// of kind, together with the hint labels naming those choices. The Ruler
+// consent gate is bound to the wire values court dispatches on; any other
+// gate maps to its own first two options, never an invented wire constant. A
+// gate with fewer than two options has no mapping at all.
+func DeliberateAnswerMapping(kind ZhengmingKind, options []string) (yes, no, yesLabel, noLabel string) {
+	if kind.IsRulerConsent() {
+		return "Approve intent", "Cancel edict", "approve the intent", "cancel the edict"
+	}
+	if len(options) >= 2 {
+		return options[0], options[1], options[0], options[1]
+	}
+	return "", "", "", ""
+}
+
+// DeliberateChoiceHint words a deliberate gate's choices for display: what y
+// and n commit (their labels) and which choice, if any, is pending. It says
+// nothing about dismissal — key routing is the client's own contract
+// (client-contract.md §5.3), so each client states its own dismissal key.
+func DeliberateChoiceHint(yesLabel, noLabel, pending string) string {
+	switch pending {
+	case "y":
+		return fmt.Sprintf("y chosen: %s", yesLabel)
+	case "n":
+		return fmt.Sprintf("n chosen: %s", noLabel)
+	}
+	return fmt.Sprintf("y %s, n %s", yesLabel, noLabel)
+}
+
 // IsAutoAnswerable reports whether automation may answer a gate of this kind.
 // The empty kind is deliberately not auto-answerable: an unlabelled gate might
 // be a consent gate written by an older build, and guessing is forbidden.
