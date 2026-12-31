@@ -784,11 +784,20 @@ func (m *MinisterBase) sendResult(task *Task, result Result) {
 	}
 }
 
-// streamTask creates a session (or reuses existing) and streams the task through the LLM.
+// streamTask creates a session (or reuses the task's existing session) and
+// streams the task through the LLM.
 // This is the unified version used by all ministers via MinisterBase.
-// excludeTools is a list of tool names to exclude from the session (e.g. consult_minister to prevent recursion).
-// TODO: Too many params. Maybe we need a `Task` type?
-func (m *MinisterBase) streamTask(ctx context.Context, work string, key storage.EdictKey, scratchpad string, notify internal.NotifyFunc, existingSession *Session, channelID string, excludeTools []string) (*Session, string, error) {
+// task.ExcludeTools lists tool names to exclude from the session (e.g. consult_minister to prevent recursion).
+func (m *MinisterBase) streamTask(ctx context.Context, task Task) (*Session, string, error) {
+	work, key, scratchpad, notify, existingSession, channelID, excludeTools :=
+		task.Work, task.EdictKey, task.Scratchpad, task.Notify, task.Session, task.ChannelID, task.ExcludeTools
+	if notify == nil {
+		notify = m.notify
+	}
+	if channelID == "" && existingSession != nil {
+		channelID = existingSession.ChannelID()
+	}
+
 	var session *Session
 	var output string
 	var err error
@@ -881,7 +890,16 @@ func (m *MinisterBase) processTask(ctx context.Context, task *Task) {
 
 	if m.Model() != nil {
 		notify(StreamStartMsg{ChannelID: channelID, EdictID: task.EdictKey.ID})
-		session, output, taskErr = m.streamTask(ctx, task.Work, task.EdictKey, task.Scratchpad, notify, task.Session, task.ChannelID, task.ExcludeTools)
+		streamTask := Task{
+			EdictKey:     task.EdictKey,
+			Work:         task.Work,
+			Scratchpad:   task.Scratchpad,
+			Session:      task.Session,
+			Notify:       notify,
+			ChannelID:    channelID,
+			ExcludeTools: task.ExcludeTools,
+		}
+		session, output, taskErr = m.streamTask(ctx, streamTask)
 		notify(StreamDoneMsg{ChannelID: channelID})
 	} else if m.taskFallback != nil {
 		sealed, taskErr = m.taskFallback(ctx, task)
