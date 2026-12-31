@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/afittestide/asimi/internal/utils"
@@ -17,10 +19,13 @@ type ReplaceTextInput struct {
 	NewText string `json:"new_text"`
 }
 
-// ReplaceTextTool is a tool for replacing text in a file
-// TODO: add a glob pattern fieldto limit the tools reach. i,e. "*.md"
+// ReplaceTextTool is a tool for replacing text in a file.
+// Pattern optionally limits the tool's reach to file names matching the
+// glob (path.Match semantics, matched against the base name); when unset
+// the tool may touch any file within the project root.
 type ReplaceTextTool struct {
 	ProjectRoot string
+	Pattern     string
 }
 
 func (t ReplaceTextTool) Name() string {
@@ -42,6 +47,16 @@ func (t ReplaceTextTool) Call(ctx context.Context, input string) (string, error)
 	// Validate that the path is within the project root
 	if err := ValidatePathWithinProject(params.Path, root); err != nil {
 		return "", err
+	}
+
+	if t.Pattern != "" {
+		matched, err := path.Match(t.Pattern, filepath.Base(params.Path))
+		if err != nil {
+			return "", fmt.Errorf("invalid pattern %q: %w", t.Pattern, err)
+		}
+		if !matched {
+			return "", fmt.Errorf("access denied: path '%s' does not match pattern '%s'", params.Path, t.Pattern)
+		}
 	}
 
 	resolvedPath := ResolvePath(params.Path, root)
