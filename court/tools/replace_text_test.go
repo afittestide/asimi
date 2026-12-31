@@ -169,6 +169,74 @@ func TestReplaceTextTool_NoMatch(t *testing.T) {
 	})
 }
 
+// TestReplaceTextTool_PatternGate verifies the Pattern field limits the
+// tool's reach to matching file names (edict 35).
+func TestReplaceTextTool_PatternGate(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+
+	os.WriteFile("doc.md", []byte("hello doc"), 0644)
+	os.WriteFile("notes.txt", []byte("hello notes"), 0644)
+
+	tool := ReplaceTextTool{ProjectRoot: tmpDir, Pattern: "*.md"}
+
+	t.Run("matching path is allowed", func(t *testing.T) {
+		result, err := tool.Call(context.Background(), `{"path": "doc.md", "old_text": "hello", "new_text": "goodbye"}`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(result, "Successfully") {
+			t.Errorf("expected success message, got %q", result)
+		}
+		content, _ := os.ReadFile("doc.md")
+		if string(content) != "goodbye doc" {
+			t.Errorf("doc.md = %q, want 'goodbye doc'", string(content))
+		}
+	})
+
+	t.Run("non-matching path is rejected naming pattern and path", func(t *testing.T) {
+		_, err := tool.Call(context.Background(), `{"path": "notes.txt", "old_text": "hello", "new_text": "goodbye"}`)
+		if err == nil {
+			t.Fatal("expected error for path not matching pattern")
+		}
+		if !strings.Contains(err.Error(), "*.md") || !strings.Contains(err.Error(), "notes.txt") {
+			t.Errorf("error should name pattern and path, got %q", err.Error())
+		}
+		content, _ := os.ReadFile("notes.txt")
+		if string(content) != "hello notes" {
+			t.Errorf("notes.txt = %q, want untouched", string(content))
+		}
+	})
+
+	t.Run("malformed pattern is rejected", func(t *testing.T) {
+		bad := ReplaceTextTool{ProjectRoot: tmpDir, Pattern: "[a-"}
+		_, err := bad.Call(context.Background(), `{"path": "doc.md", "old_text": "hello", "new_text": "goodbye"}`)
+		if err == nil {
+			t.Fatal("expected error for malformed pattern")
+		}
+		if !strings.Contains(err.Error(), "invalid pattern") {
+			t.Errorf("error should mention invalid pattern, got %q", err.Error())
+		}
+		content, _ := os.ReadFile("doc.md")
+		if string(content) != "goodbye doc" {
+			// doc.md was already rewritten by the matching subtest; ensure no
+			// further mutation occurred under a bad pattern.
+			t.Errorf("doc.md = %q, want 'goodbye doc' (untouched)", string(content))
+		}
+	})
+
+	t.Run("unset pattern is unrestricted", func(t *testing.T) {
+		unrestricted := ReplaceTextTool{ProjectRoot: tmpDir}
+		result, err := unrestricted.Call(context.Background(), `{"path": "notes.txt", "old_text": "hello", "new_text": "goodbye"}`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(result, "Successfully") {
+			t.Errorf("expected success message, got %q", result)
+		}
+	})
+}
+
 func TestReplaceTextTool_Interface(t *testing.T) {
 	tool := ReplaceTextTool{}
 
