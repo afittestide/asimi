@@ -17,6 +17,7 @@ import (
 	"github.com/afittestide/asimi/court/tools"
 	"github.com/afittestide/asimi/internal"
 	"github.com/afittestide/asimi/internal/config"
+	"github.com/afittestide/asimi/internal/ministers"
 	"github.com/afittestide/asimi/internal/repo"
 	"github.com/afittestide/asimi/internal/runners"
 	"github.com/afittestide/asimi/internal/types"
@@ -105,6 +106,11 @@ type Court struct {
 
 	ministers   map[string]Minister
 	ritualGuard *RitualGuard
+
+	// ministerDefs holds the MinisterDefs the ministers were constructed
+	// from, keyed by minister ID — the authority for per-minister `model:`
+	// resolution (edict 34, issue #229).
+	ministerDefs map[string]ministers.MinisterDef
 
 	// ministerLabels maps a minister id to its English Title (def.Label()) for
 	// export headings. Derived from the same defs the ministers were built
@@ -338,7 +344,9 @@ func NewCourt(db *gorm.DB, cfg *config.CourtConfig, runner runners.Runner, logge
 
 	// Construct all ministers from the YAML defs — each gets its own base.
 	s.ministerLabels = make(map[string]string, len(defs))
+	s.ministerDefs = make(map[string]ministers.MinisterDef, len(defs))
 	for _, def := range defs {
+		s.ministerDefs[def.ID] = def
 		m := NewMinister(def, newBase())
 		s.ministers[m.ID()] = m
 		s.ministerLabels[m.ID()] = def.Label()
@@ -977,9 +985,9 @@ func (s *Court) hostTimeouts() runners.HostTimeouts {
 
 // ConfigureModel sets the LLM client for all ministers.
 // This should be called once the LLM client is initialized.
-func (s *Court) ConfigureModel(client LLMProvider, config *SessionConfig, repoInfo repo.RepoInfo) {
+func (s *Court) ConfigureModel(client LLMProvider, config *SessionConfig, repoInfo repo.RepoInfo) error {
 	if s == nil {
-		return
+		return nil
 	}
 	s.llmClient = client
 	// Stamp the authoritative repoInfo onto the session config before anyone
@@ -1024,11 +1032,23 @@ func (s *Court) ConfigureModel(client LLMProvider, config *SessionConfig, repoIn
 	if repoInfo.ProjectRoot != "" {
 		s.rerootToolsAndRunner(repoInfo)
 	}
+	// Validate that every minister pinned to its own `model:` names a
+	// provider that is actually configured — an unconfigured provider must
+	// fail here, at load, instead of at the first request (edict 34, ling 3).
+	if config != nil {
+		if err := ValidateMinisterProviders(client, defsFromMap(s.ministerDefs)); err != nil {
+			return err
+		}
+	}
 	for _, minister := range s.Ministers() {
 		if base, ok := minister.(interface {
 			SetMinisterConfig(LLMProvider, *SessionConfig, repo.RepoInfo)
 		}); ok {
-			base.SetMinisterConfig(client, config, repoInfo)
+			ministerCfg := config
+			if def, has := s.ministerDefs[minister.ID()]; has {
+				ministerCfg = MinisterModelConfig(&def, config)
+			}
+			base.SetMinisterConfig(client, ministerCfg, repoInfo)
 		}
 	}
 	// Propagate sandbox config, project slug, and repoInfo to the
@@ -1094,13 +1114,22 @@ func (s *Court) ConfigureModel(client LLMProvider, config *SessionConfig, repoIn
 	}
 
 	s.logger.Info("court model configured", "ministers", s.ministerIDs())
+	return nil
 }
 
 // propagateModelToSessions broadcasts the resolved provider/model and
 // reasoning-effort level to every live minister session so the attached
 // ATIF recorder can emit model_change / thinking_level_change events.
+// A minister whose def pins a `model:` keeps it: the broadcast carries each
+// minister's effective config (MinisterModelConfig), not the raw configured
+// one — otherwise every handshake would retarget a pinned minister's live
+// session to the configured model (edict 34, ling 2).
 func (s *Court) propagateModelToSessions(config *SessionConfig) {
 	for _, minister := range s.Ministers() {
+		ministerCfg := config
+		if def, has := s.ministerDefs[minister.ID()]; has {
+			ministerCfg = MinisterModelConfig(&def, config)
+		}
 		gs, ok := minister.(interface{ GetSessions() map[string]*Session })
 		if !ok {
 			continue
@@ -1109,7 +1138,9 @@ func (s *Court) propagateModelToSessions(config *SessionConfig) {
 			if sess == nil {
 				continue
 			}
-			sess.UpdateModel(config.LLM.Provider, config.LLM.Model)
+			if ministerCfg != nil {
+				sess.UpdateModel(ministerCfg.LLM.Provider, ministerCfg.LLM.Model)
+			}
 			sess.UpdateReasoningEffort(config.LLM.ReasoningEffort)
 		}
 	}
@@ -1213,8 +1244,7 @@ func (s *Court) SetContext(ctx context.Context, params types.SetContextParams) e
 		RepoInfo: repoInfo,
 	}
 
-	s.ConfigureModel(bifrostClient, sessionCfg, repoInfo)
-	return nil
+	return s.ConfigureModel(bifrostClient, sessionCfg, repoInfo)
 }
 
 // ListModels delegates to the configured LLM provider (bifrost) to list

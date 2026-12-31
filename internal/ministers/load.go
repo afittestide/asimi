@@ -12,11 +12,66 @@ import (
 //go:embed userconf/ministers.yaml
 var builtinMinistersYAML []byte
 
+// ministersFileVersion is the ministers.yaml version this binary understands
+// (edict 34, issue #229). A file declaring a newer version fails at load.
+const ministersFileVersion = 1
+
+// ministersFile is the 1.0 document shape: `version: 1` followed by a
+// `ministers:` sequence of minister mappings. A bare list of minister
+// mappings is accepted as a legacy form and read as version 1.
+type ministersFile struct {
+	Version   int           `yaml:"version"`
+	Ministers []MinisterDef `yaml:"ministers"`
+}
+
+// parseMinistersFile decodes a ministers.yaml document. The 1.0 shape is
+// `version: 1` followed by a `ministers:` sequence of minister mappings; a
+// missing `version` is read as 1. A bare top-level list is the legacy form,
+// also read as version 1 — removing that support after 1.0 is a deliberate
+// breaking change. A version newer than ministersFileVersion fails naming
+// the file.
+func parseMinistersFile(data []byte, path string) ([]MinisterDef, error) {
+	// Legacy form first: a bare top-level list of minister mappings. All
+	// user/project override files written before 1.0 are bare lists.
+	var legacy []MinisterDef
+	if err := yaml.Unmarshal(data, &legacy); err == nil && legacy != nil {
+		return legacy, nil
+	}
+
+	var doc ministersFile
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if doc.Version > ministersFileVersion {
+		return nil, fmt.Errorf("%s: unsupported ministers.yaml version %d (this binary understands version %d)", path, doc.Version, ministersFileVersion)
+	}
+	// A mapping without `version` is read as version 1, so no normalization is
+	// needed here.
+	return doc.Ministers, nil
+}
+
+// validateMinisters checks every def's `model` field, naming the minister
+// and the file in any error.
+func validateMinisters(defs []MinisterDef, path string) error {
+	for _, d := range defs {
+		if d.Model == "" {
+			continue
+		}
+		if _, err := SplitMinisterModel(d.Model); err != nil {
+			return fmt.Errorf("%s: minister %q: %w", path, d.ID, err)
+		}
+	}
+	return nil
+}
+
 // LoadMinisters parses the embedded builtin ministers YAML.
 func LoadMinisters() ([]MinisterDef, error) {
-	var defs []MinisterDef
-	if err := yaml.Unmarshal(builtinMinistersYAML, &defs); err != nil {
-		return nil, fmt.Errorf("failed to parse builtin ministers YAML: %w", err)
+	defs, err := parseMinistersFile(builtinMinistersYAML, "userconf/ministers.yaml")
+	if err != nil {
+		return nil, err
+	}
+	if err := validateMinisters(defs, "userconf/ministers.yaml"); err != nil {
+		return nil, err
 	}
 	return defs, nil
 }
@@ -63,7 +118,10 @@ func LoadAllMinisters(projectDir string) ([]MinisterDef, error) {
 }
 
 // mergeMinistersFromFile loads minister defs from a YAML file and merges
-// them into the map by id.
+// them into the map by id. An override is a full replacement of the builtin
+// MinisterDef: every field (title, kanji, role, greeting, extra_tools,
+// permissions, model) is taken from the override, and unset fields become
+// empty — they do not inherit the builtin's values.
 func mergeMinistersFromFile(path string, byID map[string]MinisterDef) error {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -73,9 +131,12 @@ func mergeMinistersFromFile(path string, byID map[string]MinisterDef) error {
 		return err
 	}
 
-	var defs []MinisterDef
-	if err := yaml.Unmarshal(data, &defs); err != nil {
-		return fmt.Errorf("parsing %s: %w", path, err)
+	defs, err := parseMinistersFile(data, path)
+	if err != nil {
+		return err
+	}
+	if err := validateMinisters(defs, path); err != nil {
+		return err
 	}
 	for _, d := range defs {
 		byID[d.ID] = d

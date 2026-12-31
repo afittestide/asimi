@@ -3321,15 +3321,30 @@ func TestExtractDetail_MirrorsProductionKeys(t *testing.T) {
 
 // --- Ling ignition (edict 847) ---
 
-// recordingProvider is an LLMProvider that records the last user prompt seen.
+// recordingProvider is an LLMProvider that records the last user prompt seen,
+// plus each request's provider/model pair (edict 34: proving which provider
+// and model a session actually ran on).
 type recordingProvider struct {
 	mu               sync.Mutex
 	prompts          []string
+	providerModels   []providerModel
 	listModelsResp   *schemas.BifrostListModelsResponse
 	lastListProvider schemas.ModelProvider
 }
 
+// providerModel is one recorded (provider, model) request pair.
+type providerModel struct {
+	provider string
+	model    string
+}
+
 func (p *recordingProvider) record(req *schemas.BifrostChatRequest) {
+	p.mu.Lock()
+	p.providerModels = append(p.providerModels, providerModel{
+		provider: string(req.Provider),
+		model:    req.Model,
+	})
+	p.mu.Unlock()
 	for _, m := range req.Input {
 		if m.Role == schemas.ChatMessageRoleUser && m.Content != nil && m.Content.ContentStr != nil {
 			p.mu.Lock()
@@ -3345,6 +3360,14 @@ func (p *recordingProvider) promptsSnapshot() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string{}, p.prompts...)
+}
+
+// providerModelsSnapshot returns a copy of the recorded provider/model pairs,
+// in request order (edict 34).
+func (p *recordingProvider) providerModelsSnapshot() []providerModel {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]providerModel{}, p.providerModels...)
 }
 
 func (p *recordingProvider) ChatCompletionRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
