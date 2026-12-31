@@ -21,8 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`just prune` reclaims what the court can regenerate, and the openpgp tag has one home** — the new `just prune` recipe clears the regenerable build output (`clean`'s files, `asimi_linux`, `dist/`), the dead worktrees and `asimi/*` branches (`just prune-branches`), and the project's shared Go build cache at `<root>/.gocache` (with `GOCACHE` set explicitly, never the user's default cache); it refuses to run inside the sandbox, reports what it reclaimed, never names `heaven/`, `intent/`, `agent/` or `.agents`, and never runs `git clean` or a force flag (a static invariant test and a real throwaway-repo run pin both the deletion set and the protected set). The `containers_image_openpgp` build tag is now stated once in the Justfile as a top-level `GOFLAGS` export that appends to an inherited `GOFLAGS` (the host's `-p=2` throttle survives) instead of being repeated per recipe, so `test-race` inherits it; the shipped-artifact builds keep `CGO_ENABLED=0` and `GOOS=linux` explicit (`hello-harbor`, `.goreleaser.yml`) and nothing exports either globally, since a global `CGO_ENABLED=0` would kill the `-race` gate and the SQLite cgo tests. The shared-cache TODO in `clean-sandbox` is gone (e1191)
 
-The remaining commits in `v0.19.3..HEAD` carry no user-notable change of their own: `f1d8c4db` is a fast-forward merge of `origin/main` and `2c6355b5` is the pull pick of e1149 — named here so the release arithmetic closes
-
 ## [0.19.3] - 2026-12-22
 
 ### Added
