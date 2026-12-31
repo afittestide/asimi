@@ -1812,7 +1812,8 @@ func TestGetInfrastructureTemplates_SlugSubstitution(t *testing.T) {
 	confContent, err := os.ReadFile(filepath.Join(projectRoot, ".agents", "asimi.conf"))
 	require.NoError(t, err)
 	assert.Contains(t, string(confContent), `image_name = "localhost/asimi/sandbox/myorg/myrepo:latest"`)
-	assert.Contains(t, string(confContent), `project = "myorg/myrepo"`)
+	assert.NotContains(t, string(confContent), `project = `,
+		"scope comes from the checkout, never from a committed [court] project")
 }
 
 func TestGetInfrastructureTemplates_SlugSubstitutionLowercasesImage(t *testing.T) {
@@ -1828,11 +1829,12 @@ func TestGetInfrastructureTemplates_SlugSubstitutionLowercasesImage(t *testing.T
 	require.NoError(t, err)
 
 	// The slug is canonical lowercase at its source, so the runner uses it
-	// verbatim for both the image_name and project without any ToLower.
+	// verbatim for the image_name without any ToLower.
 	confContent, err := os.ReadFile(filepath.Join(projectRoot, ".agents", "asimi.conf"))
 	require.NoError(t, err)
 	assert.Contains(t, string(confContent), `image_name = "localhost/asimi/sandbox/myorg/myproject:latest"`)
-	assert.Contains(t, string(confContent), `project = "myorg/myproject"`)
+	assert.NotContains(t, string(confContent), `project = `,
+		"scope comes from the checkout, never from a committed [court] project")
 }
 
 func TestGetInfrastructureTemplates_TemplateFilesListSorted(t *testing.T) {

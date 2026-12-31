@@ -11,8 +11,9 @@ touch.
 
 Asimi looks for configuration in this order (later overrides earlier):
 
-1. `.agents/asimi.conf` — **project-level**
+1. built-in defaults
 2. `~/.config/asimi/asimi.conf` — **user-level**
+3. `.agents/asimi.conf` — **project-level**
 
 After first run, your user file is loaded with all the defaults.
 
@@ -40,7 +41,6 @@ Court behavior is configured under `[court]`:
 
 ```toml
 [court]
-poll_interval = "5s"               # Ritual Guard polling interval
 step_idle_timeout = "5m"           # Max *silence* before aborting a step
 runner_flatline_timeout = "15m"    # Stop/remove idle per-edict containers (0 disables)
 max_parallel_lings = 3             # Concurrent ready lings per edict (default: 3; 0 disables ignition)
