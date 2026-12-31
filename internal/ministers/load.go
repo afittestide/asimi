@@ -45,10 +45,8 @@ func parseMinistersFile(data []byte, path string) ([]MinisterDef, error) {
 	if doc.Version > ministersFileVersion {
 		return nil, fmt.Errorf("%s: unsupported ministers.yaml version %d (this binary understands version %d)", path, doc.Version, ministersFileVersion)
 	}
-	if doc.Version == 0 {
-		// A mapping without `version` — read as version 1.
-		doc.Version = ministersFileVersion
-	}
+	// A mapping without `version` is read as version 1, so no normalization is
+	// needed here.
 	return doc.Ministers, nil
 }
 
