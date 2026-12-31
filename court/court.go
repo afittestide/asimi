@@ -1323,7 +1323,11 @@ func (s *Court) nextEdictID() (uint, error) {
 // GetEdictStatus derives EdictDraft) and publishes storage.EventEdictDrafted.
 // intent may be empty for title-first drafts; the drafting ritual authors or
 // reviews it through the Chancellor before presenting it to the Ruler.
-func (s *Court) CreateDraftEdict(summary, issueRef, intent, sessionID string) (*storage.Edict, error) {
+func (s *Court) CreateDraftEdict(summary, issueRef, intent, kind, sessionID string) (*storage.Edict, error) {
+	parsedKind, err := storage.ParseEdictKind(kind)
+	if err != nil {
+		return nil, err
+	}
 	id, err := s.nextEdictID()
 	if err != nil {
 		return nil, fmt.Errorf("allocate edict id: %w", err)
@@ -1335,6 +1339,7 @@ func (s *Court) CreateDraftEdict(summary, issueRef, intent, sessionID string) (*
 		Summary:   summary,
 		IssueRef:  issueRef,
 		Intent:    intent,
+		Kind:      parsedKind,
 		SessionID: sessionID,
 	}
 	if err := s.db.Create(&edict).Error; err != nil {
@@ -1344,6 +1349,7 @@ func (s *Court) CreateDraftEdict(summary, issueRef, intent, sessionID string) (*
 		"id":      edict.ID,
 		"summary": summary,
 		"intent":  intent,
+		"kind":    string(parsedKind),
 	})
 	return &edict, nil
 }
@@ -1387,6 +1393,7 @@ func (s *Court) createEdict(issueRef, intent, sessionID string) (*storage.Edict,
 		Project:   s.config.Project,
 		IssueRef:  issueRef,
 		Intent:    intent,
+		Kind:      storage.EdictKindStrike,
 		SessionID: sessionID,
 	}
 	if err := s.db.Create(&edict).Error; err != nil {
@@ -1407,6 +1414,7 @@ func CreateEdictForTest(db *gorm.DB, intent string) (*storage.Edict, error) {
 	edict := storage.Edict{
 		ID:     maxID + 1,
 		Intent: intent,
+		Kind:   storage.EdictKindStrike,
 	}
 	if err := db.Create(&edict).Error; err != nil {
 		return nil, fmt.Errorf("failed to create edict: %w", err)

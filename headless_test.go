@@ -958,7 +958,7 @@ func TestHeadlessSink_HandsoffOff_NoAutoEnact(t *testing.T) {
 
 // TestHeadlessSink_HandsoffOn_AutoEnacts verifies that when handsoff is
 // true, EventEdictCreated triggers auto-enact (edict tracked in enactedSet).
-// With nil court, enactSwiftStrike is a no-op but enactedSet is set before
+// With nil court, enactRitual is a no-op but enactedSet is set before
 // the call.
 func TestHeadlessSink_HandsoffOn_AutoEnacts(t *testing.T) {
 	sink := newHeadlessSink(nil)

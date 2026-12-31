@@ -497,6 +497,72 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	assert.NotContains(t, act, "a chancellor finding",
 		"the Ruler's text is not a finding to address")
 
+	// --- kind: the edict's altitude; anything but castle renders strike -----
+	strikeInstruction := "Write the complete draft intent for edict"
+	castleWording := "Describe the castle"
+	draftsAt := func(kind string, includeKind bool, data storage.JSON, stepStates []RitualStepState) string {
+		d := storage.JSON{
+			"edict": map[string]interface{}{"intent": ""},
+		}
+		for k, v := range data {
+			d[k] = v
+		}
+		inputs := map[string]string{"edict_id": "42"}
+		if includeKind {
+			inputs["kind"] = kind
+		}
+		d["inputs"] = inputs
+		e := &RitualExecution{ID: "exec-kind", RitualName: "drafting", EdictID: 42, Data: d, stepStates: stepStates}
+		return runner.expandTemplate(drafting.Steps[0].Act, e)
+	}
+
+	// strike renders today's strike wording.
+	rendered := draftsAt("strike", true, nil, nil)
+	assert.Contains(t, rendered, strikeInstruction, "kind=strike must render the strike instruction")
+	assert.Contains(t, rendered, "using replace_edict", "kind=strike must render the strike instruction")
+	assert.NotContains(t, rendered, castleWording, "kind=strike must not render castle wording")
+	assert.NotContains(t, rendered, "{{", "kind=strike render must not be a raw template on error")
+
+	// A missing or unknown kind hits the same guard: rejected with a clear
+	// message instead of drafting at strike level.
+	rendered = draftsAt("", false, nil, nil)
+	assert.Contains(t, rendered, "not strike or castle", "absent kind must be rejected with a clear message")
+	assert.NotContains(t, rendered, strikeInstruction, "absent kind must not draft at strike level")
+	assert.NotContains(t, rendered, castleWording, "absent kind must not render castle wording")
+	assert.NotContains(t, rendered, "{{", "absent kind render must not be a raw template on error")
+
+	// kind=castle renders the high-level wording only.
+	castle := draftsAt("castle", true, nil, nil)
+	assert.Contains(t, castle, castleWording, "kind=castle must render the high-level wording")
+	assert.NotContains(t, castle, strikeInstruction, "kind=castle must not render the strike instruction")
+	assert.NotContains(t, castle, "{{", "kind=castle render must not be a raw template on error")
+
+	// Revision pass: the same kind guard wraps the revision wording, so a
+	// castle revision stays high-level, a strike revision is the full draft,
+	// and a missing kind is told not to revise.
+	reviewed := []RitualStepState{
+		{Name: "drafting", Status: "completed"},
+		{Name: "reviewing", Status: "completed", Message: "found something"},
+	}
+	revise := storage.JSON{
+		"edict": map[string]interface{}{"intent": "The current draft."},
+		"error": "a chancellor finding",
+	}
+	for _, tc := range []struct {
+		name, kind, want, notWant string
+		includeKind               bool
+	}{
+		{"castle", "castle", "Revise the high-level draft", "Revise the full draft", true},
+		{"strike", "strike", "Revise the full draft", "Revise the high-level draft", true},
+		{"absent kind", "", "Do not revise", "Revise the full draft", false},
+	} {
+		got := draftsAt(tc.kind, tc.includeKind, revise, reviewed)
+		assert.Contains(t, got, tc.want, "kind="+tc.name+" revision wording")
+		assert.NotContains(t, got, tc.notWant, "kind="+tc.name+" must not take the other branch")
+		assert.Contains(t, got, "a chancellor finding", "kind="+tc.name+" must hand over the findings")
+		assert.NotContains(t, got, "{{", "kind="+tc.name+" revision must not be a raw template on error")
+	}
+
 	// One-shot: a successful drafting step clears the flag. This source check is
 	// a SUPPLEMENT, not the proof — the behaviour is asserted by
 	// TestRulerEditedFlagIsClearedBySuccessfulStep below, which runs a real step
@@ -509,6 +575,77 @@ func TestDraftingActPreservesRulerText(t *testing.T) {
 	require.Contains(t, text, `delete(exec.Data, "ruler_edited")`,
 		"the Ruler-edit flag must be cleared exactly where a stale .error is cleared (supplement to the behavioural test)")
 	assert.Contains(t, text, `delete(exec.Data, "error")`)
+}
+
+// TestReviewingActCastleCompletenessBar asserts the one-line review bar added
+// for a castle draft — completeness means the castle is stated, not the plan —
+// and that the rest of the reviewing act (bar, seals, loop back to drafting)
+// is untouched for strike, absent, and unknown kinds.
+func TestReviewingActCastleCompletenessBar(t *testing.T) {
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	var drafting *RitualDef
+	var reviewing RitualStep
+	var found bool
+	for _, r := range builtins {
+		if r.Name != "drafting" {
+			continue
+		}
+		drafting = r
+		for _, s := range r.Steps {
+			if s.Name == "reviewing" {
+				reviewing, found = s, true
+			}
+		}
+	}
+	require.NotNil(t, drafting, "the drafting ritual must exist")
+	require.True(t, found, "the drafting ritual must have a reviewing step")
+
+	db := setupRitualTestDB(t)
+	runner := NewRitualRunner(NewRitualRegistry(), nil, nil, db, nil, slog.Default(), repo.RepoInfo{})
+	reviewAt := func(kind string, includeKind bool) string {
+		inputs := map[string]string{"edict_id": "42"}
+		if includeKind {
+			inputs["kind"] = kind
+		}
+		e := &RitualExecution{ID: "exec-review-kind", RitualName: "drafting", EdictID: 42, Data: storage.JSON{
+			"inputs": inputs,
+			"edict":  map[string]interface{}{"intent": "The draft."},
+		}}
+		return runner.expandTemplate(reviewing.Act, e)
+	}
+
+	castleBar := "completeness means the castle is stated"
+	rendered := reviewAt("strike", true)
+	assert.Contains(t, rendered, "Check for clarity, completeness, scope and alignment",
+		"kind=strike must keep the existing review bar")
+	assert.Contains(t, rendered, "Call record_precedent ONCE",
+		"kind=strike must keep the reviewing instructions")
+	assert.NotContains(t, rendered, castleBar, "kind=strike must not render the castle review bar")
+	assert.NotContains(t, rendered, "{{", "kind=strike render must not be a raw template on error")
+
+	// A missing or unknown kind hits the same guard: rejected before review.
+	rendered = reviewAt("", false)
+	assert.Contains(t, rendered, "not strike or castle", "absent kind must be rejected with a clear message")
+	assert.NotContains(t, rendered, castleBar, "absent kind must not render the castle review bar")
+	assert.NotContains(t, rendered, "{{", "absent kind render must not be a raw template on error")
+
+	castle := reviewAt("castle", true)
+	assert.Contains(t, castle, castleBar, "kind=castle must state that completeness means the castle, not the plan")
+	assert.Contains(t, castle, "Check for clarity, completeness, scope and alignment",
+		"kind=castle must keep the existing review bar alongside the castle line")
+	assert.Contains(t, castle, "Do NOT call replace_edict or new_edict",
+		"kind=castle must keep the rest of the reviewing instructions")
+	assert.Contains(t, castle, "The draft.", "kind=castle must still hand over the draft")
+	assert.NotContains(t, castle, "{{", "kind=castle render must not be a raw template on error")
+
+	// The seals and the loop back to drafting are the same for both kinds.
+	assert.Equal(t, "drafting", drafting.Steps[0].Name)
+	assert.Equal(t, "goto", reviewing.OnFailure)
+	assert.Equal(t, "drafting", reviewing.OnFailureTarget)
+	assert.Contains(t, reviewing.Then, "the precedent is approved")
+	assert.Contains(t, reviewing.Then, "record the chancellor's intent seal")
+	assert.Contains(t, reviewing.Then, "request ruler intent approval")
 }
 
 // TestRulerEditedFlagIsClearedBySuccessfulStep asserts the one-shot nature of
@@ -537,7 +674,7 @@ func TestRulerEditedFlagIsClearedBySuccessfulStep(t *testing.T) {
 	require.NoError(t, db.Create(&storage.Edict{ID: key.ID, Username: key.Username, Project: key.Project, Intent: "x"}).Error)
 
 	ctx := context.Background()
-	exec, err := runner.Start(ctx, "drafting", key, nil, func(any) {})
+	exec, err := runner.Start(ctx, "drafting", key, map[string]string{"edict_id": fmt.Sprintf("%d", key.ID), "kind": "strike"}, func(any) {})
 	require.NoError(t, err)
 	exec.Data["ruler_edited"] = true
 	exec.Data["error"] = "a stale failure"
@@ -627,7 +764,7 @@ func revisionRun(t *testing.T, edited string, gateAnswers ...string) (*RitualExe
 	}
 
 	ctx := context.Background()
-	exec, err := runner.Start(ctx, "drafting", key, nil, notify)
+	exec, err := runner.Start(ctx, "drafting", key, map[string]string{"edict_id": fmt.Sprintf("%d", key.ID), "kind": "strike"}, notify)
 	require.NoError(t, err)
 	runner.updateDraftIntent = func(k storage.EdictKey, text string) error {
 		return db.Model(&storage.Edict{}).

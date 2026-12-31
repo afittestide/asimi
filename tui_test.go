@@ -4227,7 +4227,7 @@ func TestPendingRitualEnact_YesPreCreatesTabAndReturnsAsyncCmd(t *testing.T) {
 	model.court = mock
 
 	// Simulate the state set by EventEdictCreated handler
-	model.pendingRitualEnact = &pendingRitualEnact{edictID: 42, intent: "Fix the bug"}
+	model.pendingRitualEnact = &pendingRitualEnact{edict: &storage.Edict{ID: 42}}
 
 	// User answers "yes"
 	msg := yesNoResponseMsg{answer: true}
@@ -4280,7 +4280,7 @@ func TestPendingRitualEnact_NoDoesNotPublishEvent(t *testing.T) {
 	model := newTestModel(t)
 	model.court = mock
 
-	model.pendingRitualEnact = &pendingRitualEnact{edictID: 7, intent: "Some task"}
+	model.pendingRitualEnact = &pendingRitualEnact{edict: &storage.Edict{ID: 7}}
 
 	// User answers "no"
 	msg := yesNoResponseMsg{answer: false}
@@ -4303,7 +4303,7 @@ func TestPendingRitualEnact_EscClearsPendingState(t *testing.T) {
 	model := newTestModel(t)
 	model.court = mock
 
-	model.pendingRitualEnact = &pendingRitualEnact{edictID: 5, intent: "Do something"}
+	model.pendingRitualEnact = &pendingRitualEnact{edict: &storage.Edict{ID: 5}}
 
 	// Esc also sends answer:false via the CommandLine component
 	msg := yesNoResponseMsg{answer: false}
@@ -4400,7 +4400,11 @@ func TestEventWorktreeMergeFailed_NeverReportsPlainSuccess(t *testing.T) {
 }
 
 func TestEventEdictCreated_EntersYesNoMode(t *testing.T) {
-	mock := &mockCourtClient{}
+	mock := &mockCourtClient{
+		getEdictFn: func(id uint) (*storage.Edict, error) {
+			return &storage.Edict{ID: id, Intent: "Add new feature", Kind: storage.EdictKindCastle}, nil
+		},
+	}
 	model := newTestModel(t)
 	model.court = mock
 
@@ -4419,17 +4423,78 @@ func TestEventEdictCreated_EntersYesNoMode(t *testing.T) {
 	updated, ok := newModel.(TUIModel)
 	require.True(t, ok)
 
-	// YESNO mode should be entered
+	// YESNO mode should be entered, and the prompt must name the ritual the
+	// confirm handler will enact for this edict's kind.
 	assert.True(t, updated.commandLine.IsInYesNoMode(), "expected command line to be in yes/no mode")
-	assert.Contains(t, updated.commandLine.yesNoQuestion, "swift-strike")
+	assert.Contains(t, updated.commandLine.yesNoQuestion, "castle-siege")
 	assert.Contains(t, updated.commandLine.yesNoQuestion, "13")
 
 	// pendingRitualEnact should be set
 	require.NotNil(t, updated.pendingRitualEnact)
-	assert.Equal(t, uint(13), updated.pendingRitualEnact.edictID)
+	assert.Equal(t, uint(13), updated.pendingRitualEnact.edict.ID)
 
 	// A command should be returned (mode change)
 	assert.NotNil(t, cmd)
+}
+
+// TestEventSealGranted_RulerIntentApprovalAsksToEnact verifies the happy flow's
+// second question: once the Ruler approves the intent, the edict is read and
+// the ritual its kind selects is offered for enactment.
+func TestEventSealGranted_RulerIntentApprovalAsksToEnact(t *testing.T) {
+	mock := &mockCourtClient{
+		getEdictFn: func(id uint) (*storage.Edict, error) {
+			return &storage.Edict{ID: id, Intent: "Do it", Kind: storage.EdictKindCastle}, nil
+		},
+	}
+	model := newTestModel(t)
+	model.court = mock
+
+	eventMsg := court.EventNotificationMsg{
+		ChannelID: "secretary",
+		EventType: storage.EventSealGranted,
+		EdictKey:  storage.EdictKey{ID: 21, Username: "test", Project: "test"},
+		Payload: map[string]interface{}{
+			"minister_id": "ruler",
+			"realm":       "intent",
+		},
+	}
+
+	newModel, cmd := model.handleCustomMessages(eventMsg)
+	updated, ok := newModel.(TUIModel)
+	require.True(t, ok)
+	assert.True(t, updated.commandLine.IsInYesNoMode(), "expected yes/no mode after intent approval")
+	assert.Contains(t, updated.commandLine.yesNoQuestion, "castle-siege")
+	assert.Contains(t, updated.commandLine.yesNoQuestion, "21")
+	require.NotNil(t, updated.pendingRitualEnact)
+	assert.Equal(t, uint(21), updated.pendingRitualEnact.edict.ID)
+	assert.NotNil(t, cmd)
+
+	nextModel, confirmCmd := updated.handleCustomMessages(yesNoResponseMsg{answer: true})
+	_, ok = nextModel.(TUIModel)
+	require.True(t, ok)
+	require.NotNil(t, confirmCmd, "confirm must return the enact command")
+	_ = confirmCmd()
+	require.Len(t, mock.publishedEvents, 1)
+	assert.Equal(t, storage.EventRitualEnacted, mock.publishedEvents[0].eventType)
+	assert.Equal(t, "castle-siege", mock.publishedEvents[0].payload["ritual_name"])
+}
+
+// TestRitualForEdict pins the single resolver: strike → swift-strike, castle →
+// castle-siege.
+func TestRitualForEdict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind storage.EdictKind
+		want string
+	}{
+		{"strike", storage.EdictKindStrike, "swift-strike"},
+		{"castle", storage.EdictKindCastle, "castle-siege"},
+		{"absent kind", "", "swift-strike"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ritualForEdict(&storage.Edict{Kind: tc.kind}))
+		})
+	}
 }
 
 // TestRenderMainContent_WelcomeScreenShown verifies that the welcome screen
@@ -6232,7 +6297,11 @@ func TestDispatchEdictAction_Status(t *testing.T) {
 }
 
 func TestDispatchEdictAction_Implement(t *testing.T) {
-	mock := &mockCourtClient{}
+	mock := &mockCourtClient{
+		getEdictFn: func(id uint) (*storage.Edict, error) {
+			return &storage.Edict{ID: id, Intent: "Test intent", Kind: storage.EdictKindCastle}, nil
+		},
+	}
 	model := newTestModel(t)
 	model.court = mock
 
@@ -6261,6 +6330,12 @@ func TestDispatchEdictAction_Implement(t *testing.T) {
 		}
 	}
 	assert.True(t, foundReload, "expected edictsLoadedMsg for reload in Implement action")
+
+	// The dispatch enacts the ritual the edict's kind selects; a castle edict
+	// is used so a hard-coded swift-strike would fail.
+	require.Len(t, mock.publishedEvents, 1)
+	assert.Equal(t, storage.EventRitualEnacted, mock.publishedEvents[0].eventType)
+	assert.Equal(t, "castle-siege", mock.publishedEvents[0].payload["ritual_name"])
 }
 
 func TestDispatchEdictAction_Implement_NoDuplicateTab(t *testing.T) {
@@ -8888,7 +8963,7 @@ func TestHandsoff_SwiftStrikeAutoEnacts(t *testing.T) {
 
 	// pendingRitualEnact should be set (the state is set before the prompt)
 	require.NotNil(t, updated.pendingRitualEnact)
-	assert.Equal(t, uint(13), updated.pendingRitualEnact.edictID)
+	assert.Equal(t, uint(13), updated.pendingRitualEnact.edict.ID)
 
 	// A command should be returned — the auto-answer yesNoResponseMsg
 	assert.NotNil(t, cmd)

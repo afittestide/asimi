@@ -973,8 +973,8 @@ func abortRitualOnClose(model *TUIModel) {
 	model.court.CancelTab(tab.Target)
 }
 
-// handleContinueCommand resumes a paused ritual or enacts a fresh swift-strike
-// for an active (non-sealed, non-cancelled) edict.
+// handleContinueCommand resumes a paused ritual or enacts a fresh ritual for
+// an active (non-sealed, non-cancelled) edict, chosen from the edict's kind.
 func handleContinueCommand(model *TUIModel, args []string) tea.Cmd {
 	tab := model.tabs.ActiveTab()
 	if tab.Type != "ritual" || !isRitualChannel(tab.Target) {
@@ -1023,7 +1023,7 @@ func handleContinueCommand(model *TUIModel, args []string) tea.Cmd {
 		}
 	}
 
-	return enactRitualForEdict(model, uint(edictID), "swift-strike")
+	return enactRitualForEdict(model, edict)
 }
 
 // handleAbortCommand aborts a paused ritual on the current tab.
@@ -1300,8 +1300,14 @@ func handleEdictCommand(model *TUIModel, args []string) tea.Cmd {
 		return handleEdictSeal(model, edictID, notes)
 
 	case "enact":
-		// :edict <id> enact — enact a ritual (default: swift-strike)
-		return enactRitualForEdict(model, edictID, "swift-strike")
+		// :edict <id> enact — enact the ritual this edict's kind selects
+		edict, err := model.court.GetEdict(edictID)
+		if err != nil {
+			return func() tea.Msg {
+				return showSystemMsg(fmt.Sprintf("Edict not found: %d", edictID))
+			}
+		}
+		return enactRitualForEdict(model, edict)
 
 	case "resume":
 		// :edict <id> resume — resume linked session
@@ -1459,8 +1465,21 @@ func handleEdictSeal(model *TUIModel, edictID uint, notes string) tea.Cmd {
 	return grantRulerSealCmd(model, edictID, notes)
 }
 
-// enactRitualForEdict publishes EventRitualEnacted for the given edict and ritual
-func enactRitualForEdict(model *TUIModel, edictID uint, ritualName string) tea.Cmd {
+// ritualForEdict returns the Earth ritual that implements the edict: a strike
+// edict runs swift-strike, a castle edict runs castle-siege. The kind is read
+// from the edict, never re-derived from the intent's shape or clause count.
+func ritualForEdict(edict *storage.Edict) string {
+	if edict.Kind == storage.EdictKindCastle {
+		return "castle-siege"
+	}
+	return "swift-strike"
+}
+
+// enactRitualForEdict publishes EventRitualEnacted for the ritual the edict's
+// kind selects
+func enactRitualForEdict(model *TUIModel, edict *storage.Edict) tea.Cmd {
+	ritualName := ritualForEdict(edict)
+	edictID := edict.ID
 	return func() tea.Msg {
 		key := model.court.EdictKey(edictID)
 		payload := storage.JSON{

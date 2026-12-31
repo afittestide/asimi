@@ -6637,9 +6637,43 @@ func TestDraftGuard_AbortsEarthRitualsAllowsDrafting(t *testing.T) {
 	}
 
 	// drafting is allowed on a draft edict.
-	execDraft, err := runner.Start(context.Background(), "drafting", draft.Key(), inputs, nil)
+	draftInputs := map[string]string{"edict_id": fmt.Sprintf("%d", draft.ID), "kind": "strike"}
+	execDraft, err := runner.Start(context.Background(), "drafting", draft.Key(), draftInputs, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RitualStatePending, execDraft.State)
+}
+
+// TestDraftingStart_RequiresKind verifies the drafting ritual refuses to start
+// without a kind: the input is required and carries no default, so no path may
+// start drafting without naming the edict's altitude.
+func TestDraftingStart_RequiresKind(t *testing.T) {
+	db := setupRitualTestDB(t)
+	require.NoError(t, db.AutoMigrate(&storage.Edict{}, &storage.Zhengming{}, &storage.Seal{}))
+
+	draft := storage.Edict{ID: 202, Username: "testuser", Project: "testproject", Summary: "Draft", Intent: "Draft intent"}
+	require.NoError(t, db.Create(&draft).Error)
+
+	registry := NewRitualRegistry()
+	builtins, err := LoadEmbeddedRituals()
+	require.NoError(t, err)
+	for _, r := range builtins {
+		registry.Register(r)
+	}
+	runner := NewRitualRunner(registry, nil, nil, db, nil, nil, repo.RepoInfo{})
+
+	// A caller that omits kind is refused; no default may quietly supply strike.
+	_, err = runner.Start(context.Background(), draftingRitual, draft.Key(),
+		map[string]string{"edict_id": fmt.Sprintf("%d", draft.ID)}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `required input "kind" not provided`)
+
+	// Supplying the kind is accepted, for either kind.
+	for _, kind := range []string{"strike", "castle"} {
+		exec, err := runner.Start(context.Background(), draftingRitual, draft.Key(),
+			map[string]string{"edict_id": fmt.Sprintf("%d", draft.ID), "kind": kind}, nil)
+		require.NoError(t, err, "kind=%s must start", kind)
+		assert.Equal(t, RitualStatePending, exec.State)
+	}
 }
 
 func TestDraftingRitual_PopulatedAndTitleFirstFlows(t *testing.T) {
@@ -6694,7 +6728,7 @@ func TestDraftingRitual_PopulatedAndTitleFirstFlows(t *testing.T) {
 		runner.waitZhengming = func(ctx context.Context, requestID string) (string, error) {
 			return tools.AnswerApproveIntent, nil
 		}
-		exec, err := runner.Start(ctx, draftingRitual, edict.Key(), map[string]string{"edict_id": fmt.Sprintf("%d", edict.ID)}, nil)
+		exec, err := runner.Start(ctx, draftingRitual, edict.Key(), map[string]string{"edict_id": fmt.Sprintf("%d", edict.ID), "kind": "strike"}, nil)
 		require.NoError(t, err)
 		require.NoError(t, runner.Run(ctx, exec))
 		return exec
@@ -7207,7 +7241,7 @@ func TestDraftingRitual_RulerRevisionFeedbackLoop(t *testing.T) {
 		return tools.AnswerApproveIntent, nil
 	}
 
-	exec, err := runner.Start(ctx, "drafting", edict.Key(), map[string]string{"edict_id": "350"}, nil)
+	exec, err := runner.Start(ctx, "drafting", edict.Key(), map[string]string{"edict_id": "350", "kind": "strike"}, nil)
 	require.NoError(t, err)
 	require.NoError(t, runner.Run(ctx, exec))
 

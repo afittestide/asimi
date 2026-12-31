@@ -23,6 +23,13 @@ Feature: Continue Command — Resume or Enact Swift-Strike
     When the Ruler types ":continue"
     Then EventRitualEnacted is published with ritual "swift-strike" for edict 647
 
+  Scenario: Enact castle-siege for a castle edict when not paused
+    Given the ritual is not paused
+    And the edict is active (not sealed, not cancelled)
+    And the edict carries kind "castle"
+    When the Ruler types ":continue"
+    Then EventRitualEnacted is published with ritual "castle-siege" for edict 647
+
   # --- Edge cases ---
 
   Scenario: Warn on sealed edict

@@ -69,10 +69,17 @@ func registerContinueStepDefs(ctx *godog.ScenarioContext, t *testing.T) {
 
 	ctx.Step(`^the edict is active \(not sealed, not cancelled\)$`, func() error {
 		s.mock.getEdictFn = func(edictID uint) (*storage.Edict, error) {
-			return &storage.Edict{ID: edictID, Intent: "Test intent"}, nil
+			return &storage.Edict{ID: edictID, Intent: "Test intent", Kind: storage.EdictKindStrike}, nil
 		}
 		s.mock.sealsFn = func() ([]storage.Seal, error) {
 			return nil, nil
+		}
+		return nil
+	})
+
+	ctx.Step(`^the edict carries kind "([^"]*)"$`, func(kind string) error {
+		s.mock.getEdictFn = func(edictID uint) (*storage.Edict, error) {
+			return &storage.Edict{ID: edictID, Intent: "Test intent", Kind: storage.EdictKind(kind)}, nil
 		}
 		return nil
 	})

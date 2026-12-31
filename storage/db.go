@@ -694,6 +694,29 @@ func PostGormMigrate(db *gorm.DB, slugUser string) error {
 	if err := backfillZhengmingKind(db); err != nil {
 		return err
 	}
+
+	// Backfill edicts.kind for rows written before the column existed. Every
+	// draft written so far is a strike. Idempotent: it only touches rows whose
+	// kind is still empty, and creation is strict so no current writer leaves
+	// the column empty.
+	if err := backfillEdictKind(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// backfillEdictKind assigns EdictKindStrike to legacy edict rows that carry no
+// kind. Idempotent: only rows whose kind is NULL or empty are touched, and only
+// the empty value is rewritten, so a kind fixed at creation is never disturbed.
+func backfillEdictKind(db *gorm.DB) error {
+	if !db.Migrator().HasTable("edicts") {
+		return nil
+	}
+	res := db.Exec(`UPDATE edicts SET kind = ? WHERE kind IS NULL OR kind = ''`, string(EdictKindStrike))
+	if res.Error != nil {
+		return fmt.Errorf("backfill edicts.kind: %w", res.Error)
+	}
+	slog.Debug("post-GORM migration: backfilled edicts.kind", "rows_affected", res.RowsAffected)
 	return nil
 }
 

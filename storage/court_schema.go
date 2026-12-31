@@ -185,6 +185,31 @@ const (
 	EdictCancelled      EdictStatus = "cancelled"
 )
 
+// EdictKind names the altitude of an edict's intent. It is fixed when the
+// edict is created and echoed by edict_drafted as the drafting ritual's kind
+// input; it also selects the Earth ritual that implements the edict (strike →
+// swift-strike, castle → castle-siege).
+type EdictKind string
+
+const (
+	// EdictKindStrike is a detailed intent: the plan is already stated.
+	EdictKindStrike EdictKind = "strike"
+	// EdictKindCastle states only the why and what; the how is left to the
+	// minister of War, who plans the work.
+	EdictKindCastle EdictKind = "castle"
+)
+
+// ParseEdictKind validates a kind supplied at creation time. Creation is
+// strict: a caller that supplies no kind, or a value that is neither strike nor
+// castle, gets an error rather than a quiet strike.
+func ParseEdictKind(s string) (EdictKind, error) {
+	switch EdictKind(s) {
+	case EdictKindStrike, EdictKindCastle:
+		return EdictKind(s), nil
+	}
+	return "", fmt.Errorf("invalid edict kind %q: must be %q or %q", s, EdictKindStrike, EdictKindCastle)
+}
+
 // Edict represents a high-level task/issue being processed by the Court
 // Status is derived from seals and zhengming tables - see EdictStatus type
 // Primary key is composite: (id, username, project)
@@ -196,6 +221,7 @@ type Edict struct {
 	IssueRef    string     `gorm:"column:issue_ref"`
 	Summary     string     `gorm:"column:summary"`
 	Intent      string     `gorm:"column:intent"`
+	Kind        EdictKind  `gorm:"column:kind"`         // fixed at creation
 	CancelledAt *time.Time `gorm:"column:cancelled_at"` // NULL = not cancelled, timestamp = cancelled at this time
 	CreatedAt   time.Time  `gorm:"column:created_at;autoCreateTime"`
 	UpdatedAt   time.Time  `gorm:"column:updated_at;autoUpdateTime"`
